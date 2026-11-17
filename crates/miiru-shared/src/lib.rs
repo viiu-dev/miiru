@@ -196,6 +196,23 @@ fn hex_to_rgba(hex: &str, opacity_pct: u32, fallback: (u8, u8, u8)) -> String {
     format!("rgba({r}, {g}, {b}, {alpha:.2})")
 }
 
+/// How automatic speed controls behave inside detected Opening / Ending segments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OpEdSpeedMode {
+    /// Follow the regular non-dialogue fast-forward setting inside OP/ED gaps.
+    #[default]
+    MatchSilence,
+    /// Never auto-fast-forward openings or endings, even when silence fast-forward is enabled.
+    DoNotFastForward,
+    /// Use a dedicated playback speed (`op_ed_speed_rate`) during detected openings and endings.
+    CustomSpeed,
+}
+
+fn default_op_ed_speed_rate() -> f64 {
+    3.0
+}
+
 /// Playback and streaming cache preferences, plus mining media defaults.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GeneralPreferences {
@@ -217,6 +234,10 @@ pub struct GeneralPreferences {
     pub fast_forward_silence_rate: f64,
     #[serde(default = "default_silence_min_gap_ms")]
     pub fast_forward_min_gap_ms: u64,
+    #[serde(default)]
+    pub op_ed_speed_mode: OpEdSpeedMode,
+    #[serde(default = "default_op_ed_speed_rate")]
+    pub op_ed_speed_rate: f64,
     pub ankiconnect_url: String,
     pub mining_audio_padding_ms: u64,
     pub mining_screenshot_format: String,
@@ -236,6 +257,8 @@ impl Default for GeneralPreferences {
             auto_fast_forward_silence: false,
             fast_forward_silence_rate: default_silence_ff_rate(),
             fast_forward_min_gap_ms: default_silence_min_gap_ms(),
+            op_ed_speed_mode: OpEdSpeedMode::MatchSilence,
+            op_ed_speed_rate: default_op_ed_speed_rate(),
             ankiconnect_url: "http://127.0.0.1:8765".to_string(),
             mining_audio_padding_ms: 250,
             mining_screenshot_format: "webp".to_string(),
@@ -1598,6 +1621,54 @@ pub fn should_fast_forward_silence(
     }
 }
 
+/// Computes an automatic override playback rate (e.g. `Some(2.0)` or `Some(3.0)`) for the
+/// current playback timestamp based on OP/ED speed preferences and non-dialogue gap settings.
+/// Returns `None` when normal user playback speed should be used.
+pub fn compute_auto_playback_rate(
+    track: &subtitles::SubtitleTrack,
+    segments: &[subtitles::SkipSegment],
+    cur_media_ms: u64,
+    offset_ms: i64,
+    duration_ms: u64,
+    prefs: &GeneralPreferences,
+) -> Option<f64> {
+    let in_op_ed = segments.iter().find(|seg| {
+        let start_m = (seg.start_ms as i64 - offset_ms).max(0) as u64;
+        let end_m = (seg.end_ms as i64 - offset_ms).max(0) as u64;
+        cur_media_ms >= start_m && cur_media_ms < end_m
+    });
+
+    if let Some(seg) = in_op_ed {
+        let end_m = (seg.end_ms as i64 - offset_ms).max(0) as u64;
+        match prefs.op_ed_speed_mode {
+            OpEdSpeedMode::DoNotFastForward => return None,
+            OpEdSpeedMode::CustomSpeed => {
+                let target = prefs.op_ed_speed_rate.clamp(1.1, 8.0);
+                if cur_media_ms + 300 < end_m {
+                    return Some(target);
+                }
+                return None;
+            }
+            OpEdSpeedMode::MatchSilence => {}
+        }
+    }
+
+    if prefs.auto_fast_forward_silence
+        && should_fast_forward_silence(
+            &track.cues,
+            cur_media_ms,
+            offset_ms,
+            duration_ms,
+            prefs.fast_forward_min_gap_ms,
+            300,
+        )
+    {
+        Some(prefs.fast_forward_silence_rate.clamp(1.1, 8.0))
+    } else {
+        None
+    }
+}
+
 /// Extracts a clean human-readable anime title from a torrent or filename.
 pub fn clean_anime_title(raw: &str) -> String {
     extract_anime_title_candidates(raw)
@@ -1978,5 +2049,62 @@ Dialogue: 0,0:23:05.00,0:23:15.00,Ending,,0,0,0,,ED lyrics
         let segs = subtitles::detect_op_ed_segments_for_duration(&track, 24 * 60 * 1000);
         assert!(segs.iter().any(|s| s.kind == subtitles::SkipKind::Opening && s.start_ms == 9_000 && s.end_ms == 100_000));
         assert!(segs.iter().any(|s| s.kind == subtitles::SkipKind::Ending));
+    }
+
+    #[test]
+    fn op_ed_speed_mode_controls_playback_rate_in_opening_and_ending() {
+        let ass = "\
+[Script Info]
+Title: test
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:05.00,0:00:09.00,Default,,0,0,0,,Cold open
+Dialogue: 0,0:01:40.00,0:01:45.00,Default,,0,0,0,,Main dialogue
+Dialogue: 0,0:01:55.00,0:02:00.00,Default,,0,0,0,,After 10s silence
+";
+        let track = subtitles::parse_subtitle_content(
+            "1",
+            "ep1.ass",
+            Some("ja".into()),
+            "ep1.ass",
+            ass,
+            true,
+        );
+        let segs = subtitles::detect_op_ed_segments_for_duration(&track, 24 * 60 * 1000);
+
+        let mut prefs = GeneralPreferences::default();
+        prefs.auto_fast_forward_silence = true;
+        prefs.fast_forward_silence_rate = 2.0;
+        prefs.fast_forward_min_gap_ms = 3_000;
+
+        // Inside Opening gap (9s..100s) -> MatchSilence speeds up to 2.0x
+        assert_eq!(
+            compute_auto_playback_rate(&track, &segs, 40_000, 0, 24 * 60 * 1000, &prefs),
+            Some(2.0)
+        );
+
+        // DoNotFastForward skips OP speedup while still speeding up later episode silence (110s)
+        prefs.op_ed_speed_mode = OpEdSpeedMode::DoNotFastForward;
+        assert_eq!(
+            compute_auto_playback_rate(&track, &segs, 40_000, 0, 24 * 60 * 1000, &prefs),
+            None
+        );
+        assert_eq!(
+            compute_auto_playback_rate(&track, &segs, 110_000, 0, 24 * 60 * 1000, &prefs),
+            Some(2.0)
+        );
+
+        // CustomSpeed overrides OP rate (even if silence FF is off) and restores 300ms before OP ends
+        prefs.auto_fast_forward_silence = false;
+        prefs.op_ed_speed_mode = OpEdSpeedMode::CustomSpeed;
+        prefs.op_ed_speed_rate = 3.5;
+        assert_eq!(
+            compute_auto_playback_rate(&track, &segs, 40_000, 0, 24 * 60 * 1000, &prefs),
+            Some(3.5)
+        );
+        assert_eq!(
+            compute_auto_playback_rate(&track, &segs, 99_800, 0, 24 * 60 * 1000, &prefs),
+            None
+        );
     }
 }

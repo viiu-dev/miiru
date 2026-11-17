@@ -2,7 +2,8 @@ mod mining;
 
 use leptos::{html, prelude::*};
 use miiru_shared::{
-    theme::ThemeId, AppSettings, FlareSolverrManageStatus, TrackerConfig, TrackerKind,
+    theme::ThemeId, AppSettings, FlareSolverrManageStatus, OpEdSpeedMode, TrackerConfig,
+    TrackerKind,
 };
 use wasm_bindgen::{closure::Closure, JsCast};
 use web_sys::{Blob, BlobPropertyBag, FileReader, HtmlAnchorElement, HtmlInputElement, Url};
@@ -1284,7 +1285,7 @@ pub fn SettingsPage(
                                         prop:value=move || format!("{:.2}", settings.get().general.fast_forward_silence_rate)
                                         on:change=move |ev| {
                                             if let Ok(rate) = event_target_value(&ev).parse::<f64>() {
-                                                settings.update(|s| s.general.fast_forward_silence_rate = rate.clamp(1.1, 4.0));
+                                                settings.update(|s| s.general.fast_forward_silence_rate = rate.clamp(1.1, 8.0));
                                             }
                                         }
                                     >
@@ -1294,6 +1295,8 @@ pub fn SettingsPage(
                                         <option value="2.00">"2.0x"</option>
                                         <option value="2.50">"2.5x"</option>
                                         <option value="3.00">"3.0x"</option>
+                                        <option value="3.50">"3.5x"</option>
+                                        <option value="4.00">"4.0x"</option>
                                     </select>
                                 </label>
 
@@ -1316,6 +1319,53 @@ pub fn SettingsPage(
                                         }
                                     />
                                 </label>
+
+                                <label class="field">
+                                    <span class="field-label">"Opening / Ending Speed"</span>
+                                    <select
+                                        class="select"
+                                        prop:value=move || match settings.get().general.op_ed_speed_mode {
+                                            OpEdSpeedMode::MatchSilence => "match_silence",
+                                            OpEdSpeedMode::DoNotFastForward => "do_not_fast_forward",
+                                            OpEdSpeedMode::CustomSpeed => "custom_speed",
+                                        }
+                                        on:change=move |ev| {
+                                            let mode = match event_target_value(&ev).as_str() {
+                                                "do_not_fast_forward" => OpEdSpeedMode::DoNotFastForward,
+                                                "custom_speed" => OpEdSpeedMode::CustomSpeed,
+                                                _ => OpEdSpeedMode::MatchSilence,
+                                            };
+                                            settings.update(|s| s.general.op_ed_speed_mode = mode);
+                                        }
+                                    >
+                                        <option value="match_silence">"Follow non-dialogue setting"</option>
+                                        <option value="do_not_fast_forward">"Do not fast-forward OP / ED (normal speed)"</option>
+                                        <option value="custom_speed">"Custom speed for OP / ED"</option>
+                                    </select>
+                                </label>
+
+                                <Show when=move || settings.get().general.op_ed_speed_mode == OpEdSpeedMode::CustomSpeed>
+                                    <label class="field">
+                                        <span class="field-label">"Custom Opening / Ending Speed"</span>
+                                        <select
+                                            class="select"
+                                            prop:value=move || format!("{:.2}", settings.get().general.op_ed_speed_rate)
+                                            on:change=move |ev| {
+                                                if let Ok(rate) = event_target_value(&ev).parse::<f64>() {
+                                                    settings.update(|s| s.general.op_ed_speed_rate = rate.clamp(1.1, 8.0));
+                                                }
+                                            }
+                                        >
+                                            <option value="1.50">"1.5x"</option>
+                                            <option value="2.00">"2.0x"</option>
+                                            <option value="2.50">"2.5x"</option>
+                                            <option value="3.00">"3.0x"</option>
+                                            <option value="3.50">"3.5x"</option>
+                                            <option value="4.00">"4.0x"</option>
+                                            <option value="5.00">"5.0x"</option>
+                                        </select>
+                                    </label>
+                                </Show>
                             </div>
 
                             <div class="action-row">

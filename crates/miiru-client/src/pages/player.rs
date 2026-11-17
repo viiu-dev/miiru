@@ -9,7 +9,8 @@ use std::{
 use gloo_timers::future::TimeoutFuture;
 use leptos::{html, prelude::*};
 use miiru_shared::{
-    clean_anime_title, format_bytes, group_torrent_videos, is_archive_filename,
+    clean_anime_title, compute_auto_playback_rate, format_bytes, group_torrent_videos,
+    is_archive_filename,
     mining::MiningCaptureRequest,
     normalize_anime_group_key, parse_episode_number, parse_season_number, rank_jimaku_entries,
     rank_jimaku_files_with_season,
@@ -17,9 +18,9 @@ use miiru_shared::{
         detect_op_ed_segments_for_duration, parse_subtitle_content, SkipKind, SubtitleCue,
         SubtitleTrack,
     },
-    should_fast_forward_silence, suggest_anime_search_queries, AppSettings, EmbeddedSubtitleInfo,
-    FavouriteRecord, JimakuEntry, JimakuFile, MinedWordRecord, PlaybackHeartbeat,
-    SubtitleArchiveEntry, UpsertFavouriteRequest, WatchSessionRecord,
+    suggest_anime_search_queries, AppSettings, EmbeddedSubtitleInfo, FavouriteRecord, JimakuEntry,
+    JimakuFile, MinedWordRecord, PlaybackHeartbeat, SubtitleArchiveEntry, UpsertFavouriteRequest,
+    WatchSessionRecord,
 };
 use wasm_bindgen::{closure::Closure, JsCast};
 use web_sys::{FileReader, HtmlElement, HtmlInputElement};
@@ -48,6 +49,12 @@ fn suggest_anime_search_query(raw: &str) -> String {
         return cleaned;
     }
     raw.trim().to_string()
+}
+
+fn format_speed_pill(rate: f64) -> String {
+    let formatted = format!("{rate:.2}");
+    let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
+    format!("{trimmed}x")
 }
 
 fn build_known_word_index(words: Vec<String>) -> Arc<BTreeMap<char, Vec<String>>> {
@@ -376,7 +383,7 @@ pub fn PlayerPage(
     let show_transcript = RwSignal::new(false);
     let last_hovered_cue = RwSignal::new(Option::<SubtitleCue>::None);
     let loop_cue = RwSignal::new(Option::<SubtitleCue>::None);
-    let silence_ff_active = RwSignal::new(false);
+    let auto_ff_rate = RwSignal::new(Option::<f64>::None);
     let dismissed_op_skip = RwSignal::new(false);
     let dismissed_ed_skip = RwSignal::new(false);
     let known_anki_raw_words = RwSignal::new(Vec::<String>::new());
@@ -748,13 +755,11 @@ pub fn PlayerPage(
             .flatten()
             .is_some();
 
-        let should_ff = !v.paused()
-            && !is_looping
-            && gen_cfg.auto_fast_forward_silence
-            && subtitle_track
+        let auto_rate = if !v.paused() && !is_looping {
+            subtitle_track
                 .try_get_untracked()
                 .flatten()
-                .is_some_and(|track| {
+                .and_then(|track| {
                     let cur_media_ms = (cur_sec * 1000.0).round().max(0.0) as u64;
                     let dur_val = duration.try_get_untracked().unwrap_or(0.0);
                     let dur_ms = if dur_val.is_finite() && dur_val > 0.0 {
@@ -762,30 +767,37 @@ pub fn PlayerPage(
                     } else {
                         0
                     };
-                    should_fast_forward_silence(
-                        &track.cues,
+                    let segs = detect_op_ed_segments_for_duration(&track, dur_ms);
+                    compute_auto_playback_rate(
+                        &track,
+                        &segs,
                         cur_media_ms,
                         offset,
                         dur_ms,
-                        gen_cfg.fast_forward_min_gap_ms,
-                        300,
+                        &gen_cfg,
                     )
-                });
+                })
+        } else {
+            None
+        };
 
-        if should_ff {
-            let target_rate = gen_cfg.fast_forward_silence_rate.clamp(1.1, 4.0);
+        if let Some(target_rate) = auto_rate {
             if (v.playback_rate() - target_rate).abs() > 0.02 {
                 v.set_playback_rate(target_rate);
             }
-            if silence_ff_active.try_get_untracked() != Some(true) {
-                silence_ff_active.try_set(true);
+            if auto_ff_rate
+                .try_get_untracked()
+                .flatten()
+                .is_none_or(|prev| (prev - target_rate).abs() > 0.02)
+            {
+                auto_ff_rate.try_set(Some(target_rate));
             }
         } else {
             if (v.playback_rate() - base_rate).abs() > 0.02 {
                 v.set_playback_rate(base_rate);
             }
-            if silence_ff_active.try_get_untracked() == Some(true) {
-                silence_ff_active.try_set(false);
+            if auto_ff_rate.try_get_untracked().flatten().is_some() {
+                auto_ff_rate.try_set(None);
             }
         }
     });
@@ -1422,7 +1434,7 @@ pub fn PlayerPage(
         bump_controls();
         if loop_cue.try_get_untracked().flatten().is_some() {
             loop_cue.try_set(None);
-            let _ = show_mining_toast.try_run((true, "Cue loop stopped.".into()));
+            let _ = show_mining_toast.try_run((true, "Loop off".into()));
             return;
         }
         let Some(track) = subtitle_track.try_get_untracked().flatten() else {
@@ -1478,7 +1490,7 @@ pub fn PlayerPage(
         send_heartbeat_now();
         let _ = show_mining_toast.try_run((
             true,
-            format!("Subtitle offset synced ({:+.2}s).", new_offset as f64 / 1000.0),
+            format!("Synced {:+.2}s", new_offset as f64 / 1000.0),
         ));
     };
 
@@ -1579,7 +1591,7 @@ pub fn PlayerPage(
             should_autoplay.try_set(true);
             show_mined_modal.try_set(false);
             loop_cue.try_set(None);
-            silence_ff_active.try_set(false);
+            auto_ff_rate.try_set(None);
             dismissed_op_skip.try_set(false);
             dismissed_ed_skip.try_set(false);
             selected_file_id.try_set(fid);
@@ -2231,13 +2243,13 @@ pub fn PlayerPage(
                         />
 
                         <Show when=move || is_buffering.get()>
-                            <div class="player-buffering-badge">"Buffering..."</div>
+                            <div class="player-buffering-badge">"Buffering"</div>
                         </Show>
 
                         <div role="status" aria-live="polite">
                             {move || {
                                 let status = if mining_busy.get() {
-                                    Some(("mining-toast", "Syncing Anki…".to_string()))
+                                    Some(("mining-toast", "Syncing…".to_string()))
                                 } else {
                                     mining_status.get().map(|(ok, message)| {
                                         let class = if ok {
@@ -2256,37 +2268,34 @@ pub fn PlayerPage(
                             <button
                                 type="button"
                                 class="loop-badge"
-                                title="Looping current cue — press L or Space to stop"
+                                title="Looping current cue (press L or Space to stop)"
                                 on:click=move |ev| {
                                     ev.stop_propagation();
                                     loop_cue.set(None);
                                 }
                             >
-                                <IconRepeat size=13 />
-                                <span>"Looping Cue (L / Space to stop)"</span>
+                                <IconRepeat size=12 />
+                                <span>"Loop"</span>
                             </button>
                         </Show>
 
-                        <Show when=move || silence_ff_active.get()>
-                            <div class="silence-ff-badge">
-                                {move || format!(
-                                    "Fast-Forwarding Silence ({:.2}x)",
-                                    settings.get().general.fast_forward_silence_rate
-                                )}
-                            </div>
-                        </Show>
+                        {move || {
+                            auto_ff_rate.get().map(|rate| view! {
+                                <div class="silence-ff-badge" title="Automatic fast-forward speed">
+                                    {format_speed_pill(rate)}
+                                </div>
+                            })
+                        }}
 
                         {move || {
                             active_skip_overlay.get().map(|(kind, target_ms, is_fallback)| {
                                 let label = match kind {
-                                    SkipKind::Opening => {
-                                        if is_fallback { "Skip Intro (+85s)" } else { "Skip Opening" }
-                                    }
+                                    SkipKind::Opening => "Skip OP",
                                     SkipKind::Ending => {
                                         if is_fallback && next_episode_fid.get().is_some() {
-                                            "Skip to Next Episode"
+                                            "Next Ep"
                                         } else {
-                                            "Skip Ending"
+                                            "Skip ED"
                                         }
                                     }
                                 };
@@ -2295,12 +2304,6 @@ pub fn PlayerPage(
                                         class="skip-segment-overlay"
                                         on:click=move |ev| ev.stop_propagation()
                                     >
-                                        <span class="skip-segment-tag">
-                                            {match kind {
-                                                SkipKind::Opening => "OP",
-                                                SkipKind::Ending => "ED",
-                                            }}
-                                        </span>
                                         <button
                                             type="button"
                                             class="btn btn-primary btn-sm"
@@ -2318,13 +2321,13 @@ pub fn PlayerPage(
                                                 }
                                             }
                                         >
-                                            <IconSkipForward size=13 />
+                                            <IconSkipForward size=12 />
                                             <span>{label}</span>
                                         </button>
                                         <button
                                             type="button"
                                             class="btn btn-ghost btn-sm skip-segment-dismiss"
-                                            title="Dismiss skip prompt"
+                                            title="Dismiss"
                                             on:click=move |_| match kind {
                                                 SkipKind::Opening => dismissed_op_skip.set(true),
                                                 SkipKind::Ending => dismissed_ed_skip.set(true),
