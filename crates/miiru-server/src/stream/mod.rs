@@ -368,7 +368,7 @@ fn build_stream_info(
     handle: &Arc<ManagedTorrent>,
     preferred_file_id: Option<usize>,
 ) -> Result<ActiveStreamInfo> {
-    let files: Vec<StreamFileEntry> = handle.with_metadata(|m| {
+    let mut files: Vec<StreamFileEntry> = handle.with_metadata(|m| {
         m.file_infos
             .iter()
             .enumerate()
@@ -395,17 +395,11 @@ fn build_stream_info(
             .collect()
     })?;
 
+    files.sort_by(|a, b| miiru_shared::natural_cmp(&a.name, &b.name));
+
     let selected_file_id = preferred_file_id
         .filter(|fid| files.iter().any(|f| f.file_id == *fid))
-        .or_else(|| {
-            files
-                .iter()
-                .filter(|f| f.is_video)
-                .max_by_key(|f| f.length)
-                .map(|f| f.file_id)
-        })
-        .or_else(|| files.first().map(|f| f.file_id))
-        .unwrap_or(0);
+        .unwrap_or_else(|| miiru_shared::select_initial_video_file(&files));
 
     let stats = handle.stats();
     let download_speed_bps = stats

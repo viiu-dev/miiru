@@ -1,9 +1,17 @@
-use leptos::prelude::*;
+use leptos::{html, prelude::*};
 use miiru_shared::{
-    theme::ThemeId, AppSettings, TrackerConfig, TrackerKind,
+    theme::ThemeId, AppSettings, FlareSolverrManageStatus, TrackerConfig, TrackerKind,
 };
+use wasm_bindgen::{closure::Closure, JsCast};
+use web_sys::{Blob, BlobPropertyBag, FileReader, HtmlAnchorElement, HtmlInputElement, Url};
 
-use crate::api;
+use crate::{
+    api,
+    icons::{
+        IconCaptions, IconCheck, IconDownload, IconEye, IconEyeOff, IconPalette, IconPlay,
+        IconPlus, IconRadio, IconRefreshCw, IconSliders, IconSquare, IconTrash2, IconUpload,
+    },
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
@@ -11,13 +19,18 @@ pub enum SettingsTab {
     Trackers,
     Subtitles,
     General,
+    Backup,
 }
 
 #[component]
-pub fn SettingsPage(settings: RwSignal<AppSettings>) -> impl IntoView {
+pub fn SettingsPage(
+    settings: RwSignal<AppSettings>,
+    saved_settings: RwSignal<AppSettings>,
+) -> impl IntoView {
     let active_tab = RwSignal::new(SettingsTab::Themes);
     let saving = RwSignal::new(false);
     let save_banner = RwSignal::new(Option::<(bool, String)>::None);
+    let import_input_ref = NodeRef::<html::Input>::new();
 
     // Custom tracker form state
     let new_tracker_name = RwSignal::new(String::new());
@@ -27,12 +40,25 @@ pub fn SettingsPage(settings: RwSignal<AppSettings>) -> impl IntoView {
     let new_tracker_categories = RwSignal::new(String::new());
     let new_tracker_flare = RwSignal::new(false);
 
-    // FlareSolverr & Jimaku test states
+    // FlareSolverr & Jimaku test / manage states
     let flare_test_status = RwSignal::new(Option::<(bool, String)>::None);
     let flare_testing = RwSignal::new(false);
+    let flare_manage_status = RwSignal::new(Option::<FlareSolverrManageStatus>::None);
+    let flare_manage_busy = RwSignal::new(false);
+    let flare_manage_err = RwSignal::new(Option::<String>::None);
+
     let jimaku_test_status = RwSignal::new(Option::<(bool, String)>::None);
     let jimaku_testing = RwSignal::new(false);
     let show_jimaku_key = RwSignal::new(false);
+
+    let has_unsaved = Memo::new(move |_| settings.get() != saved_settings.get());
+
+    // Fetch local FlareSolverr status when opening Settings
+    leptos::task::spawn_local(async move {
+        if let Ok(st) = api::fetch_flaresolverr_status().await {
+            flare_manage_status.set(Some(st));
+        }
+    });
 
     let persist_settings = move |updated: AppSettings, msg: &'static str| {
         saving.set(true);
@@ -40,6 +66,7 @@ pub fn SettingsPage(settings: RwSignal<AppSettings>) -> impl IntoView {
         leptos::task::spawn_local(async move {
             match api::save_settings(&updated).await {
                 Ok(saved) => {
+                    saved_settings.set(saved.clone());
                     settings.set(saved);
                     save_banner.set(Some((true, msg.to_string())));
                 }
@@ -53,6 +80,70 @@ pub fn SettingsPage(settings: RwSignal<AppSettings>) -> impl IntoView {
 
     let save_current = move |_| {
         persist_settings(settings.get_untracked(), "Settings saved to server.");
+    };
+
+    let export_json = move |_| {
+        let current = settings.get_untracked();
+        let Ok(pretty) = serde_json::to_string_pretty(&current) else {
+            save_banner.set(Some((false, "Failed serializing settings.".to_string())));
+            return;
+        };
+        let parts = js_sys::Array::new();
+        parts.push(&wasm_bindgen::JsValue::from_str(&pretty));
+        let opts = BlobPropertyBag::new();
+        opts.set_type("application/json");
+        let Ok(blob) = Blob::new_with_str_sequence_and_options(&parts, &opts) else {
+            return;
+        };
+        let Ok(url) = Url::create_object_url_with_blob(&blob) else {
+            return;
+        };
+        if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+            if let Ok(el) = doc.create_element("a") {
+                if let Ok(anchor) = el.dyn_into::<HtmlAnchorElement>() {
+                    anchor.set_href(&url);
+                    anchor.set_download("miiru-settings.json");
+                    anchor.click();
+                }
+            }
+        }
+        let _ = Url::revoke_object_url(&url);
+    };
+
+    let on_import_file = move |ev: leptos::ev::Event| {
+        let target: HtmlInputElement = event_target(&ev);
+        let Some(files) = target.files() else {
+            return;
+        };
+        let Some(file) = files.get(0) else {
+            return;
+        };
+        let Ok(reader) = FileReader::new() else {
+            return;
+        };
+        let reader_clone = reader.clone();
+        let onload = Closure::wrap(Box::new(move |_e: web_sys::Event| {
+            if let Ok(result) = reader_clone.result() {
+                if let Some(text) = result.as_string() {
+                    match serde_json::from_str::<AppSettings>(&text) {
+                        Ok(imported) => {
+                            settings.set(imported.clone());
+                            persist_settings(imported, "Imported settings saved to server.");
+                        }
+                        Err(e) => {
+                            save_banner.set(Some((
+                                false,
+                                format!("Invalid settings JSON file: {e}"),
+                            )));
+                        }
+                    }
+                }
+            }
+        }) as Box<dyn FnMut(web_sys::Event)>);
+        reader.set_onload(Some(onload.as_ref().unchecked_ref()));
+        onload.forget();
+        let _ = reader.read_as_text(&file);
+        target.set_value("");
     };
 
     let add_custom_tracker = move |ev: leptos::ev::SubmitEvent| {
@@ -112,35 +203,52 @@ pub fn SettingsPage(settings: RwSignal<AppSettings>) -> impl IntoView {
         <div class="page-container">
             <div class="settings-shell">
                 <aside class="settings-sidebar card">
-                    <h2 class="sidebar-title">"Settings"</h2>
+                    <div class="sidebar-title-row">
+                        <h2 class="sidebar-title">"Settings"</h2>
+                        <Show when=move || has_unsaved.get()>
+                            <span class="badge badge-warning">"Unsaved"</span>
+                        </Show>
+                    </div>
                     <nav class="settings-tabs" aria-label="Settings sections">
                         <button
                             type="button"
                             class=move || if active_tab.get() == SettingsTab::Themes { "settings-tab active" } else { "settings-tab" }
                             on:click=move |_| active_tab.set(SettingsTab::Themes)
                         >
-                            "Themes"
+                            <IconPalette size=15 />
+                            <span>"Themes"</span>
                         </button>
                         <button
                             type="button"
                             class=move || if active_tab.get() == SettingsTab::Trackers { "settings-tab active" } else { "settings-tab" }
                             on:click=move |_| active_tab.set(SettingsTab::Trackers)
                         >
-                            "Trackers & FlareSolverr"
+                            <IconRadio size=15 />
+                            <span>"Trackers & FlareSolverr"</span>
                         </button>
                         <button
                             type="button"
                             class=move || if active_tab.get() == SettingsTab::Subtitles { "settings-tab active" } else { "settings-tab" }
                             on:click=move |_| active_tab.set(SettingsTab::Subtitles)
                         >
-                            "Subtitles (Jimaku.cc)"
+                            <IconCaptions size=15 />
+                            <span>"Subtitles (Jimaku.cc)"</span>
                         </button>
                         <button
                             type="button"
                             class=move || if active_tab.get() == SettingsTab::General { "settings-tab active" } else { "settings-tab" }
                             on:click=move |_| active_tab.set(SettingsTab::General)
                         >
-                            "General & Mining"
+                            <IconSliders size=15 />
+                            <span>"General & Player"</span>
+                        </button>
+                        <button
+                            type="button"
+                            class=move || if active_tab.get() == SettingsTab::Backup { "settings-tab active" } else { "settings-tab" }
+                            on:click=move |_| active_tab.set(SettingsTab::Backup)
+                        >
+                            <IconDownload size=15 />
+                            <span>"Backup & Restore"</span>
                         </button>
                     </nav>
 
@@ -151,7 +259,8 @@ pub fn SettingsPage(settings: RwSignal<AppSettings>) -> impl IntoView {
                             disabled=move || saving.get()
                             on:click=save_current
                         >
-                            {move || if saving.get() { "Saving..." } else { "Save All Settings" }}
+                            <IconCheck size=15 />
+                            <span>{move || if saving.get() { "Saving..." } else { "Save All Settings" }}</span>
                         </button>
                     </div>
                 </aside>
@@ -311,7 +420,8 @@ pub fn SettingsPage(settings: RwSignal<AppSettings>) -> impl IntoView {
                                                                     }
                                                                 }
                                                             >
-                                                                "Delete"
+                                                                <IconTrash2 size=13 />
+                                                                <span>"Delete"</span>
                                                             </button>
                                                         </Show>
                                                     </div>
@@ -384,7 +494,7 @@ pub fn SettingsPage(settings: RwSignal<AppSettings>) -> impl IntoView {
                         <section class="card">
                             <h2 class="section-title">"Add Custom Tracker"</h2>
                             <p class="page-subtitle">
-                                "For Custom RSS feeds, you can include {query} in the URL (e.g. https://subsplease.org/rss/?q={query}). For Torznab (e.g. Jackett / Prowlarr), enter the Torznab API endpoint and optional API key."
+                                "For Custom RSS feeds, include {query} in the URL (e.g. https://subsplease.org/rss/?q={query}). For Torznab (Jackett / Prowlarr), enter the Torznab API endpoint and optional API key."
                             </p>
                             <form class="form-grid" on:submit=add_custom_tracker>
                                 <label class="field">
@@ -447,7 +557,8 @@ pub fn SettingsPage(settings: RwSignal<AppSettings>) -> impl IntoView {
                                         <span>"Route through FlareSolverr"</span>
                                     </label>
                                     <button class="btn btn-primary" type="submit">
-                                        "+ Add Tracker"
+                                        <IconPlus size=15 />
+                                        <span>"Add Tracker"</span>
                                     </button>
                                 </div>
                             </form>
@@ -456,8 +567,145 @@ pub fn SettingsPage(settings: RwSignal<AppSettings>) -> impl IntoView {
                         <section class="card">
                             <h2 class="section-title">"FlareSolverr (Cloudflare Verification)"</h2>
                             <p class="page-subtitle">
-                                "Run FlareSolverr locally (e.g. Docker port 8191) to bypass Cloudflare challenges automatically when a tracker requires verification."
+                                "Install and run FlareSolverr automatically alongside Miiru, or point to an existing FlareSolverr instance."
                             </p>
+
+                            <div class="service-box">
+                                <div class="service-status-row">
+                                    <div>
+                                        <strong>"Local FlareSolverr Service"</strong>
+                                        <div class="text-sub service-msg">
+                                            {move || {
+                                                flare_manage_status
+                                                    .get()
+                                                    .map(|s| s.message)
+                                                    .unwrap_or_else(|| "Checking local FlareSolverr status...".to_string())
+                                            }}
+                                        </div>
+                                    </div>
+                                    <div class="service-badges">
+                                        {move || {
+                                            flare_manage_status.get().map(|st| {
+                                                let run_cls = if st.running { "badge badge-accent" } else { "badge badge-surface" };
+                                                let run_txt = if st.running { "Running" } else { "Stopped" };
+                                                let inst_txt = if st.installed { "Installed" } else { "Not Installed" };
+                                                view! {
+                                                    <span class="badge badge-surface">{inst_txt}</span>
+                                                    <span class=run_cls>{run_txt}</span>
+                                                }
+                                            })
+                                        }}
+                                    </div>
+                                </div>
+
+                                <div class="action-row">
+                                    <Show when=move || {
+                                        !flare_manage_status.get().map(|s| s.installed).unwrap_or(false)
+                                    }>
+                                        <button
+                                            type="button"
+                                            class="btn btn-primary btn-sm"
+                                            disabled=move || flare_manage_busy.get()
+                                            on:click=move |_| {
+                                                flare_manage_busy.set(true);
+                                                flare_manage_err.set(None);
+                                                leptos::task::spawn_local(async move {
+                                                    match api::install_flaresolverr().await {
+                                                        Ok(st) => {
+                                                            flare_manage_status.set(Some(st));
+                                                            settings.update(|s| {
+                                                                s.flaresolverr.enabled = true;
+                                                                s.flaresolverr.auto_start = true;
+                                                            });
+                                                            persist_settings(
+                                                                settings.get_untracked(),
+                                                                "FlareSolverr installed, started, and enabled.",
+                                                            );
+                                                        }
+                                                        Err(e) => flare_manage_err.set(Some(e)),
+                                                    }
+                                                    flare_manage_busy.set(false);
+                                                });
+                                            }
+                                        >
+                                            <IconDownload size=14 />
+                                            <span>
+                                                {move || if flare_manage_busy.get() { "Installing & Starting..." } else { "Install & Run FlareSolverr" }}
+                                            </span>
+                                        </button>
+                                    </Show>
+
+                                    <Show when=move || {
+                                        flare_manage_status.get().map(|s| s.installed && !s.running).unwrap_or(false)
+                                    }>
+                                        <button
+                                            type="button"
+                                            class="btn btn-primary btn-sm"
+                                            disabled=move || flare_manage_busy.get()
+                                            on:click=move |_| {
+                                                flare_manage_busy.set(true);
+                                                flare_manage_err.set(None);
+                                                leptos::task::spawn_local(async move {
+                                                    match api::start_flaresolverr().await {
+                                                        Ok(st) => flare_manage_status.set(Some(st)),
+                                                        Err(e) => flare_manage_err.set(Some(e)),
+                                                    }
+                                                    flare_manage_busy.set(false);
+                                                });
+                                            }
+                                        >
+                                            <IconPlay size=14 />
+                                            <span>{move || if flare_manage_busy.get() { "Starting..." } else { "Start FlareSolverr" }}</span>
+                                        </button>
+                                    </Show>
+
+                                    <Show when=move || {
+                                        flare_manage_status.get().map(|s| s.running).unwrap_or(false)
+                                    }>
+                                        <button
+                                            type="button"
+                                            class="btn btn-danger btn-sm"
+                                            disabled=move || flare_manage_busy.get()
+                                            on:click=move |_| {
+                                                flare_manage_busy.set(true);
+                                                flare_manage_err.set(None);
+                                                leptos::task::spawn_local(async move {
+                                                    match api::stop_flaresolverr().await {
+                                                        Ok(st) => flare_manage_status.set(Some(st)),
+                                                        Err(e) => flare_manage_err.set(Some(e)),
+                                                    }
+                                                    flare_manage_busy.set(false);
+                                                });
+                                            }
+                                        >
+                                            <IconSquare size=14 />
+                                            <span>{move || if flare_manage_busy.get() { "Stopping..." } else { "Stop FlareSolverr" }}</span>
+                                        </button>
+                                    </Show>
+
+                                    <button
+                                        type="button"
+                                        class="btn btn-ghost btn-sm"
+                                        disabled=move || flare_manage_busy.get()
+                                        on:click=move |_| {
+                                            leptos::task::spawn_local(async move {
+                                                if let Ok(st) = api::fetch_flaresolverr_status().await {
+                                                    flare_manage_status.set(Some(st));
+                                                }
+                                            });
+                                        }
+                                    >
+                                        <IconRefreshCw size=14 />
+                                        <span>"Refresh Status"</span>
+                                    </button>
+                                </div>
+
+                                <Show when=move || flare_manage_err.get().is_some()>
+                                    <div class="alert alert-danger">
+                                        {move || flare_manage_err.get().unwrap_or_default()}
+                                    </div>
+                                </Show>
+                            </div>
 
                             <div class="form-grid">
                                 <label class="checkbox-label field-wide">
@@ -470,6 +718,18 @@ pub fn SettingsPage(settings: RwSignal<AppSettings>) -> impl IntoView {
                                         }
                                     />
                                     <span>"Enable FlareSolverr integration"</span>
+                                </label>
+
+                                <label class="checkbox-label field-wide">
+                                    <input
+                                        type="checkbox"
+                                        prop:checked=move || settings.get().flaresolverr.auto_start
+                                        on:change=move |ev| {
+                                            let c = event_target_checked(&ev);
+                                            settings.update(|s| s.flaresolverr.auto_start = c);
+                                        }
+                                    />
+                                    <span>"Auto-start installed FlareSolverr alongside Miiru server"</span>
                                 </label>
 
                                 <label class="field">
@@ -523,7 +783,8 @@ pub fn SettingsPage(settings: RwSignal<AppSettings>) -> impl IntoView {
                                     {move || if flare_testing.get() { "Testing..." } else { "Test FlareSolverr" }}
                                 </button>
                                 <button type="button" class="btn btn-primary" on:click=save_current>
-                                    "Save Tracker Settings"
+                                    <IconCheck size=15 />
+                                    <span>"Save Tracker Settings"</span>
                                 </button>
                             </div>
 
@@ -538,7 +799,7 @@ pub fn SettingsPage(settings: RwSignal<AppSettings>) -> impl IntoView {
                         </section>
                     </Show>
 
-                    // TAB 3: SUBTITLE PROVIDERS (JIMAKU.CC)
+                    // TAB 3: SUBTITLE PROVIDERS & STYLING
                     <Show when=move || active_tab.get() == SettingsTab::Subtitles>
                         <section class="card">
                             <h2 class="section-title">"Subtitle Providers — Jimaku.cc"</h2>
@@ -575,9 +836,15 @@ pub fn SettingsPage(settings: RwSignal<AppSettings>) -> impl IntoView {
                                         <button
                                             type="button"
                                             class="btn btn-ghost btn-sm"
+                                            title="Toggle API key visibility"
                                             on:click=move |_| show_jimaku_key.update(|v| *v = !*v)
                                         >
-                                            {move || if show_jimaku_key.get() { "Hide" } else { "Show" }}
+                                            <Show
+                                                when=move || show_jimaku_key.get()
+                                                fallback=move || view! { <IconEye size=15 /> }
+                                            >
+                                                <IconEyeOff size=15 />
+                                            </Show>
                                         </button>
                                     </div>
                                 </label>
@@ -617,7 +884,8 @@ pub fn SettingsPage(settings: RwSignal<AppSettings>) -> impl IntoView {
                                     {move || if jimaku_testing.get() { "Testing..." } else { "Test Jimaku API Key" }}
                                 </button>
                                 <button type="button" class="btn btn-primary" on:click=save_current>
-                                    "Save Subtitle Settings"
+                                    <IconCheck size=15 />
+                                    <span>"Save Subtitle Settings"</span>
                                 </button>
                             </div>
 
@@ -632,7 +900,17 @@ pub fn SettingsPage(settings: RwSignal<AppSettings>) -> impl IntoView {
                         </section>
 
                         <section class="card">
-                            <h2 class="section-title">"Subtitle Display & Yomitan Preferences"</h2>
+                            <h2 class="section-title">"Subtitle Appearance & Yomitan Preferences"</h2>
+
+                            <div class="sub-preview-stage">
+                                <div
+                                    class="miiru-subtitle-line"
+                                    style=move || settings.get().subtitles.line_css()
+                                >
+                                    "結束バンドのライブが始まる！"
+                                </div>
+                            </div>
+
                             <div class="form-grid">
                                 <label class="checkbox-label field-wide">
                                     <input
@@ -659,12 +937,12 @@ pub fn SettingsPage(settings: RwSignal<AppSettings>) -> impl IntoView {
                                 </label>
 
                                 <label class="field">
-                                    <span class="field-label">"Subtitle Font Size (px)"</span>
+                                    <span class="field-label">"Font Size (px)"</span>
                                     <input
                                         class="input"
                                         type="number"
-                                        min="14"
-                                        max="72"
+                                        min="12"
+                                        max="80"
                                         prop:value=move || settings.get().subtitles.font_size_px.to_string()
                                         on:input=move |ev| {
                                             if let Ok(v) = event_target_value(&ev).parse::<u32>() {
@@ -675,12 +953,12 @@ pub fn SettingsPage(settings: RwSignal<AppSettings>) -> impl IntoView {
                                 </label>
 
                                 <label class="field">
-                                    <span class="field-label">"Bottom Offset Above Controls (px)"</span>
+                                    <span class="field-label">"Extra Bottom Margin Above Controls (px)"</span>
                                     <input
                                         class="input"
                                         type="number"
-                                        min="16"
-                                        max="240"
+                                        min="0"
+                                        max="200"
                                         prop:value=move || settings.get().subtitles.bottom_offset_px.to_string()
                                         on:input=move |ev| {
                                             if let Ok(v) = event_target_value(&ev).parse::<u32>() {
@@ -689,14 +967,150 @@ pub fn SettingsPage(settings: RwSignal<AppSettings>) -> impl IntoView {
                                         }
                                     />
                                 </label>
+
+                                <label class="field">
+                                    <span class="field-label">"Text Color"</span>
+                                    <div class="color-field-row">
+                                        <input
+                                            class="color-picker"
+                                            type="color"
+                                            prop:value=move || settings.get().subtitles.text_color
+                                            on:input=move |ev| {
+                                                let v = event_target_value(&ev);
+                                                settings.update(|s| s.subtitles.text_color = v);
+                                            }
+                                        />
+                                        <input
+                                            class="input"
+                                            type="text"
+                                            prop:value=move || settings.get().subtitles.text_color
+                                            on:input=move |ev| {
+                                                let v = event_target_value(&ev);
+                                                settings.update(|s| s.subtitles.text_color = v);
+                                            }
+                                        />
+                                    </div>
+                                </label>
+
+                                <label class="field">
+                                    <span class="field-label">
+                                        {move || format!("Text Transparency / Opacity ({}%)", settings.get().subtitles.text_opacity)}
+                                    </span>
+                                    <input
+                                        class="miiru-range"
+                                        type="range"
+                                        min="10"
+                                        max="100"
+                                        step="5"
+                                        prop:value=move || settings.get().subtitles.text_opacity.to_string()
+                                        on:input=move |ev| {
+                                            if let Ok(v) = event_target_value(&ev).parse::<u32>() {
+                                                settings.update(|s| s.subtitles.text_opacity = v);
+                                            }
+                                        }
+                                    />
+                                </label>
+
+                                <label class="field">
+                                    <span class="field-label">"Background Color"</span>
+                                    <div class="color-field-row">
+                                        <input
+                                            class="color-picker"
+                                            type="color"
+                                            prop:value=move || settings.get().subtitles.background_color
+                                            on:input=move |ev| {
+                                                let v = event_target_value(&ev);
+                                                settings.update(|s| s.subtitles.background_color = v);
+                                            }
+                                        />
+                                        <input
+                                            class="input"
+                                            type="text"
+                                            prop:value=move || settings.get().subtitles.background_color
+                                            on:input=move |ev| {
+                                                let v = event_target_value(&ev);
+                                                settings.update(|s| s.subtitles.background_color = v);
+                                            }
+                                        />
+                                    </div>
+                                </label>
+
+                                <label class="field">
+                                    <span class="field-label">
+                                        {move || format!("Background Opacity ({}%)", settings.get().subtitles.background_opacity)}
+                                    </span>
+                                    <input
+                                        class="miiru-range"
+                                        type="range"
+                                        min="0"
+                                        max="100"
+                                        step="5"
+                                        prop:value=move || settings.get().subtitles.background_opacity.to_string()
+                                        on:input=move |ev| {
+                                            if let Ok(v) = event_target_value(&ev).parse::<u32>() {
+                                                settings.update(|s| s.subtitles.background_opacity = v);
+                                            }
+                                        }
+                                    />
+                                </label>
+
+                                <label class="field">
+                                    <span class="field-label">"Text Outline Color"</span>
+                                    <div class="color-field-row">
+                                        <input
+                                            class="color-picker"
+                                            type="color"
+                                            prop:value=move || settings.get().subtitles.outline_color
+                                            on:input=move |ev| {
+                                                let v = event_target_value(&ev);
+                                                settings.update(|s| s.subtitles.outline_color = v);
+                                            }
+                                        />
+                                        <input
+                                            class="input"
+                                            type="text"
+                                            prop:value=move || settings.get().subtitles.outline_color
+                                            on:input=move |ev| {
+                                                let v = event_target_value(&ev);
+                                                settings.update(|s| s.subtitles.outline_color = v);
+                                            }
+                                        />
+                                    </div>
+                                </label>
+
+                                <label class="field">
+                                    <span class="field-label">
+                                        {move || format!("Outline Thickness ({} px)", settings.get().subtitles.outline_width_px)}
+                                    </span>
+                                    <input
+                                        class="miiru-range"
+                                        type="range"
+                                        min="0"
+                                        max="6"
+                                        step="1"
+                                        prop:value=move || settings.get().subtitles.outline_width_px.to_string()
+                                        on:input=move |ev| {
+                                            if let Ok(v) = event_target_value(&ev).parse::<u32>() {
+                                                settings.update(|s| s.subtitles.outline_width_px = v);
+                                            }
+                                        }
+                                    />
+                                </label>
+                            </div>
+
+                            <div class="action-row">
+                                <button type="button" class="btn btn-primary" on:click=save_current>
+                                    <IconCheck size=15 />
+                                    <span>"Save Subtitle Appearance"</span>
+                                </button>
                             </div>
                         </section>
                     </Show>
 
-                    // TAB 4: GENERAL & FUTURE MINING
+                    // TAB 4: GENERAL & PLAYER
                     <Show when=move || active_tab.get() == SettingsTab::General>
                         <section class="card">
-                            <h2 class="section-title">"General Playback & Streaming Preferences"</h2>
+                            <h2 class="section-title">"General Playback & Player Controls"</h2>
                             <div class="form-grid">
                                 <label class="field">
                                     <span class="field-label">"In-Memory Torrent Stream Cache (MB)"</span>
@@ -734,7 +1148,7 @@ pub fn SettingsPage(settings: RwSignal<AppSettings>) -> impl IntoView {
                                 </label>
 
                                 <label class="field">
-                                    <span class="field-label">"Rewind / Forward Step (seconds)"</span>
+                                    <span class="field-label">"Rewind / Forward Keyboard Step (seconds)"</span>
                                     <input
                                         class="input"
                                         type="number"
@@ -747,6 +1161,58 @@ pub fn SettingsPage(settings: RwSignal<AppSettings>) -> impl IntoView {
                                             }
                                         }
                                     />
+                                </label>
+
+                                <label class="field">
+                                    <span class="field-label">"Hide Player Controls After (seconds)"</span>
+                                    <input
+                                        class="input"
+                                        type="number"
+                                        min="1"
+                                        max="60"
+                                        prop:value=move || settings.get().general.controls_hide_timeout_sec.to_string()
+                                        on:input=move |ev| {
+                                            if let Ok(v) = event_target_value(&ev).parse::<u32>() {
+                                                settings.update(|s| s.general.controls_hide_timeout_sec = v.max(1));
+                                            }
+                                        }
+                                    />
+                                </label>
+
+                                <label class="checkbox-label field-wide">
+                                    <input
+                                        type="checkbox"
+                                        prop:checked=move || settings.get().general.auto_hide_controls
+                                        on:change=move |ev| {
+                                            let c = event_target_checked(&ev);
+                                            settings.update(|s| s.general.auto_hide_controls = c);
+                                        }
+                                    />
+                                    <span>"Automatically hide player controls after inactivity (moves subtitles down like YouTube)"</span>
+                                </label>
+
+                                <label class="checkbox-label field-wide">
+                                    <input
+                                        type="checkbox"
+                                        prop:checked=move || settings.get().general.show_seek_buttons
+                                        on:change=move |ev| {
+                                            let c = event_target_checked(&ev);
+                                            settings.update(|s| s.general.show_seek_buttons = c);
+                                        }
+                                    />
+                                    <span>"Show rewind / forward (-10s, -5s, +5s, +10s) buttons in player controls"</span>
+                                </label>
+
+                                <label class="checkbox-label field-wide">
+                                    <input
+                                        type="checkbox"
+                                        prop:checked=move || settings.get().general.auto_fetch_subtitles
+                                        on:change=move |ev| {
+                                            let c = event_target_checked(&ev);
+                                            settings.update(|s| s.general.auto_fetch_subtitles = c);
+                                        }
+                                    />
+                                    <span>"Automatically fetch subtitles for the current episode (Jimaku.cc / embedded MKV)"</span>
                                 </label>
 
                                 <label class="checkbox-label field-wide">
@@ -816,8 +1282,62 @@ pub fn SettingsPage(settings: RwSignal<AppSettings>) -> impl IntoView {
 
                             <div class="action-row">
                                 <button type="button" class="btn btn-primary" on:click=save_current>
-                                    "Save General Preferences"
+                                    <IconCheck size=15 />
+                                    <span>"Save General Preferences"</span>
                                 </button>
+                            </div>
+                        </section>
+                    </Show>
+
+                    // TAB 5: BACKUP & RESTORE
+                    <Show when=move || active_tab.get() == SettingsTab::Backup>
+                        <section class="card">
+                            <h2 class="section-title">"Backup & Restore Settings"</h2>
+                            <p class="page-subtitle">
+                                "Export all Miiru settings (theme, trackers, FlareSolverr, Jimaku.cc API key, subtitle styling, and player preferences) to a .json file, or restore them from a previous backup."
+                            </p>
+
+                            <div class="backup-actions">
+                                <div class="backup-card">
+                                    <h3>"Export Configuration"</h3>
+                                    <p class="text-sub">
+                                        "Downloads your current settings as miiru-settings.json."
+                                    </p>
+                                    <button
+                                        type="button"
+                                        class="btn btn-primary"
+                                        on:click=export_json
+                                    >
+                                        <IconDownload size=15 />
+                                        <span>"Export Settings (.json)"</span>
+                                    </button>
+                                </div>
+
+                                <div class="backup-card">
+                                    <h3>"Import Configuration"</h3>
+                                    <p class="text-sub">
+                                        "Select a miiru-settings.json file to apply and save immediately."
+                                    </p>
+                                    <button
+                                        type="button"
+                                        class="btn btn-secondary"
+                                        on:click=move |_| {
+                                            if let Some(inp) = import_input_ref.get_untracked() {
+                                                inp.click();
+                                            }
+                                        }
+                                    >
+                                        <IconUpload size=15 />
+                                        <span>"Import Settings (.json)"</span>
+                                    </button>
+                                    <input
+                                        node_ref=import_input_ref
+                                        type="file"
+                                        accept=".json,application/json"
+                                        style="display: none;"
+                                        on:change=on_import_file
+                                    />
+                                </div>
                             </div>
                         </section>
                     </Show>

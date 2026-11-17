@@ -1,6 +1,17 @@
+use std::{
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::Arc,
+    time::Duration,
+};
+
 use anyhow::{bail, Context, Result};
-use miiru_shared::{FlareSolverrConfig, FlareSolverrTestResponse};
+use miiru_shared::{FlareSolverrConfig, FlareSolverrManageStatus, FlareSolverrTestResponse};
 use serde::{Deserialize, Serialize};
+use tokio::{io::AsyncWriteExt, process::Child, sync::Mutex};
+
+const FLARESOLVERR_LINUX_X64_URL: &str =
+    "https://github.com/FlareSolverr/FlareSolverr/releases/latest/download/flaresolverr_linux_x64.tar.gz";
 
 #[derive(Serialize)]
 struct FlareSolverrGetRequest<'a> {
@@ -119,4 +130,415 @@ impl FlareSolverrClient {
             },
         }
     }
+}
+
+/// Manages local installation and lifecycle of FlareSolverr alongside `miiru-server`.
+#[derive(Clone)]
+pub struct FlareSolverrProcessManager {
+    data_dir: PathBuf,
+    child: Arc<Mutex<Option<Child>>>,
+    op_lock: Arc<Mutex<()>>,
+}
+
+impl FlareSolverrProcessManager {
+    pub fn new(data_dir: PathBuf) -> Self {
+        Self {
+            data_dir,
+            child: Arc::new(Mutex::new(None)),
+            op_lock: Arc::new(Mutex::new(())),
+        }
+    }
+
+    pub fn binary_path(&self) -> PathBuf {
+        self.data_dir.join("flaresolverr/flaresolverr")
+    }
+
+    pub fn parse_port_from_url(url_str: &str) -> u16 {
+        url::Url::parse(url_str)
+            .ok()
+            .and_then(|u| u.port_or_known_default())
+            .unwrap_or(8191)
+    }
+
+    async fn is_managed_running(&self) -> bool {
+        let mut guard = self.child.lock().await;
+        if let Some(ch) = guard.as_mut() {
+            match ch.try_wait() {
+                Ok(None) => return true,
+                Ok(Some(_)) | Err(_) => {
+                    *guard = None;
+                }
+            }
+        }
+        false
+    }
+
+    async fn is_port_reachable(port: u16) -> bool {
+        tokio::time::timeout(
+            Duration::from_millis(350),
+            tokio::net::TcpStream::connect(("127.0.0.1", port)),
+        )
+        .await
+        .map(|r| r.is_ok())
+        .unwrap_or(false)
+    }
+
+    pub async fn status(&self, cfg: &FlareSolverrConfig) -> FlareSolverrManageStatus {
+        let bin = self.binary_path();
+        let installed = bin.exists();
+        let port = Self::parse_port_from_url(&cfg.url);
+        let managed_running = self.is_managed_running().await;
+        let running = managed_running || Self::is_port_reachable(port).await;
+
+        let message = match (installed, managed_running, running) {
+            (true, true, _) => format!("Installed and running alongside Miiru on port {port}."),
+            (true, false, true) => {
+                format!("Installed; external FlareSolverr detected on port {port}.")
+            }
+            (true, false, false) => "Installed locally (currently stopped).".to_string(),
+            (false, _, true) => {
+                format!("Not installed in Miiru, but FlareSolverr is reachable on port {port}.")
+            }
+            (false, _, false) => "Not installed locally yet.".to_string(),
+        };
+
+        FlareSolverrManageStatus {
+            installed,
+            running,
+            binary_path: bin.display().to_string(),
+            message,
+        }
+    }
+
+    pub async fn install_and_start(&self, cfg: &FlareSolverrConfig) -> Result<FlareSolverrManageStatus> {
+        let _op_guard = self.op_lock.lock().await;
+        let bin = self.binary_path();
+        if !bin.exists() {
+            tokio::fs::create_dir_all(&self.data_dir)
+                .await
+                .with_context(|| format!("creating {}", self.data_dir.display()))?;
+
+            let dl_client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(300))
+                .build()?;
+
+            tracing::info!(url = FLARESOLVERR_LINUX_X64_URL, "Downloading FlareSolverr release");
+            let mut resp = dl_client
+                .get(FLARESOLVERR_LINUX_X64_URL)
+                .header(reqwest::header::USER_AGENT, "miiru-server/0.1")
+                .send()
+                .await
+                .context("downloading FlareSolverr archive")?;
+
+            if !resp.status().is_success() {
+                bail!("GitHub download returned HTTP {}", resp.status().as_u16());
+            }
+
+            let archive_path = self.data_dir.join("flaresolverr_linux_x64.tar.gz");
+            {
+                let mut file = tokio::fs::File::create(&archive_path)
+                    .await
+                    .context("creating temporary FlareSolverr archive")?;
+                while let Some(chunk) = resp.chunk().await? {
+                    file.write_all(&chunk).await?;
+                }
+                file.flush().await?;
+            }
+
+            let extract_out = tokio::process::Command::new("tar")
+                .args([
+                    "-xzf",
+                    archive_path.to_str().context("invalid archive path")?,
+                    "-C",
+                    self.data_dir.to_str().context("invalid data_dir path")?,
+                ])
+                .output()
+                .await
+                .context("running tar to extract FlareSolverr")?;
+
+            let _ = tokio::fs::remove_file(&archive_path).await;
+
+            if !extract_out.status.success() {
+                let stderr = String::from_utf8_lossy(&extract_out.stderr);
+                bail!("tar extraction failed: {stderr}");
+            }
+
+            if !bin.exists() {
+                bail!(
+                    "Extracted archive did not contain expected binary at {}",
+                    bin.display()
+                );
+            }
+
+            ensure_executable(&bin)?;
+            patch_bundled_libs(&bin);
+            ensure_chrome_wrapper(&bin)?;
+        }
+
+        self.start_locked(cfg).await
+    }
+
+    pub async fn start(&self, cfg: &FlareSolverrConfig) -> Result<FlareSolverrManageStatus> {
+        let _op_guard = self.op_lock.lock().await;
+        self.start_locked(cfg).await
+    }
+
+    async fn start_locked(&self, cfg: &FlareSolverrConfig) -> Result<FlareSolverrManageStatus> {
+        let bin = self.binary_path();
+        if !bin.exists() {
+            bail!(
+                "FlareSolverr is not installed at {}. Click Install first.",
+                bin.display()
+            );
+        }
+        ensure_executable(&bin)?;
+        patch_bundled_libs(&bin);
+        ensure_chrome_wrapper(&bin)?;
+
+        let abs_bin = std::fs::canonicalize(&bin)
+            .with_context(|| format!("canonicalizing {}", bin.display()))?;
+
+        let port = Self::parse_port_from_url(&cfg.url);
+        if self.is_managed_running().await {
+            return Ok(self.status(cfg).await);
+        }
+
+        // Terminate stale orphaned instances from earlier server runs so fixed libs/wrapper take effect.
+        kill_orphaned_flaresolverr(&abs_bin).await;
+
+        if Self::is_port_reachable(port).await {
+            return Ok(self.status(cfg).await);
+        }
+
+        let mut cmd = tokio::process::Command::new(&abs_bin);
+        if let Some(parent) = abs_bin.parent() {
+            cmd.current_dir(parent);
+        }
+        cmd.env("PORT", port.to_string())
+            .env("HOST", "127.0.0.1")
+            .env("LOG_LEVEL", "info")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        if !has_binary_in_path("Xvfb") {
+            cmd.env("HEADLESS", "false");
+        }
+
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("spawning FlareSolverr from {}", abs_bin.display()))?;
+
+        // FlareSolverr runs a browser/chromedriver self-test (~4-15s on first launch) before binding its HTTP port.
+        let mut port_ready = false;
+        for _ in 0..120 {
+            if let Ok(Some(exit)) = child.try_wait() {
+                let mut err_txt = String::new();
+                if let Some(mut se) = child.stderr.take() {
+                    use tokio::io::AsyncReadExt;
+                    let _ = se.read_to_string(&mut err_txt).await;
+                }
+                bail!("FlareSolverr exited immediately ({exit}): {err_txt}");
+            }
+            if Self::is_port_reachable(port).await {
+                port_ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        if !port_ready {
+            let _ = child.kill().await;
+            bail!("FlareSolverr did not start listening on port {port} within 30s");
+        }
+
+        // Drain stderr once running so the pipe buffer never blocks long-lived sessions.
+        if let Some(mut se) = child.stderr.take() {
+            tokio::spawn(async move {
+                let _ = tokio::io::copy(&mut se, &mut tokio::io::sink()).await;
+            });
+        }
+
+        {
+            let mut guard = self.child.lock().await;
+            *guard = Some(child);
+        }
+        Ok(self.status(cfg).await)
+    }
+
+    pub async fn stop(&self, cfg: &FlareSolverrConfig) -> Result<FlareSolverrManageStatus> {
+        let _op_guard = self.op_lock.lock().await;
+        let mut guard = self.child.lock().await;
+        if let Some(mut ch) = guard.take() {
+            let _ = ch.kill().await;
+            let _ = ch.wait().await;
+        }
+        drop(guard);
+
+        let bin = self.binary_path();
+        if bin.exists() {
+            let abs_or_bin = std::fs::canonicalize(&bin).unwrap_or(bin);
+            kill_orphaned_flaresolverr(&abs_or_bin).await;
+        }
+
+        Ok(self.status(cfg).await)
+    }
+}
+
+fn ensure_executable(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = std::fs::metadata(path)?;
+        let mut perms = meta.permissions();
+        let mode = perms.mode();
+        if mode & 0o111 == 0 {
+            perms.set_mode(mode | 0o755);
+            std::fs::set_permissions(path, perms)?;
+        }
+    }
+    Ok(())
+}
+
+fn host_has_lib(lib_name: &str) -> bool {
+    ["/usr/lib", "/lib/x86_64-linux-gnu", "/usr/lib64"]
+        .iter()
+        .any(|dir| Path::new(dir).join(lib_name).exists())
+}
+
+/// Removes PyInstaller-bundled shared libraries that conflict with host libraries
+/// (readline/tinfo for `/bin/sh`, and NSS/NSPR where Chromium loads host `libsoftokn3.so`).
+fn patch_bundled_libs(bin_path: &Path) {
+    let Some(internal_dir) = bin_path.parent().map(|p| p.join("_internal")) else {
+        return;
+    };
+
+    let groups: &[(&str, &[&str])] = &[
+        ("libreadline.so.8", &["libreadline.so.8", "libtinfo.so.6"]),
+        (
+            "libnss3.so",
+            &[
+                "libnss3.so",
+                "libnssutil3.so",
+                "libsmime3.so",
+                "libnspr4.so",
+                "libplc4.so",
+                "libplds4.so",
+            ],
+        ),
+    ];
+
+    for (host_probe, bundled) in groups {
+        if !host_has_lib(host_probe) {
+            continue;
+        }
+        for lib in *bundled {
+            let p = internal_dir.join(lib);
+            if p.exists() {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
+}
+
+/// Wraps `_internal/chrome/chrome` so Chrome runs in headless mode with clean host
+/// `LD_LIBRARY_PATH` instead of inheriting PyInstaller's `_internal` library path.
+fn ensure_chrome_wrapper(bin_path: &Path) -> Result<()> {
+    let Some(parent) = bin_path.parent() else {
+        return Ok(());
+    };
+    let chrome_dir = parent.join("_internal").join("chrome");
+    let chrome_path = chrome_dir.join("chrome");
+    let chrome_bin = chrome_dir.join("chrome-bin");
+
+    if !chrome_path.exists() && !chrome_bin.exists() {
+        return Ok(());
+    }
+
+    if chrome_path.exists() && !chrome_bin.exists() {
+        let mut magic = [0u8; 4];
+        let is_elf = std::fs::File::open(&chrome_path)
+            .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut magic))
+            .map(|_| magic == *b"\x7fELF")
+            .unwrap_or(false);
+        if is_elf {
+            std::fs::rename(&chrome_path, &chrome_bin)
+                .context("renaming bundled chrome to chrome-bin")?;
+        }
+    }
+
+    if !chrome_bin.exists() {
+        return Ok(());
+    }
+    ensure_executable(&chrome_bin)?;
+
+    const WRAPPER_SCRIPT: &str = r#"#!/usr/bin/env sh
+DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+if [ -n "${LD_LIBRARY_PATH_ORIG+x}" ]; then
+    export LD_LIBRARY_PATH="$LD_LIBRARY_PATH_ORIG"
+else
+    unset LD_LIBRARY_PATH
+fi
+for arg in "$@"; do
+    case "$arg" in
+        --version|-v|--help|-h)
+            exec "$DIR/chrome-bin" "$@"
+            ;;
+    esac
+done
+exec "$DIR/chrome-bin" --headless=new --disable-gpu "$@"
+"#;
+
+    std::fs::write(&chrome_path, WRAPPER_SCRIPT)
+        .with_context(|| format!("writing Chrome wrapper at {}", chrome_path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&chrome_path, std::fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(())
+}
+
+/// Sends SIGTERM via `pkill -f` to any orphaned FlareSolverr process matching `abs_bin`.
+async fn kill_orphaned_flaresolverr(abs_bin: &Path) {
+    let Some(target) = abs_bin.to_str() else {
+        return;
+    };
+    let killed = tokio::process::Command::new("pkill")
+        .arg("-f")
+        .arg(target)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await
+        .map(|s| s.success())
+        .unwrap_or(false);
+
+    if killed {
+        for _ in 0..10 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let still_up = tokio::process::Command::new("pgrep")
+                .arg("-f")
+                .arg(target)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !still_up {
+                break;
+            }
+        }
+    }
+}
+
+fn has_binary_in_path(name: &str) -> bool {
+    std::env::var_os("PATH")
+        .map(|paths| {
+            std::env::split_paths(&paths).any(|dir| {
+                let candidate = dir.join(name);
+                candidate.is_file()
+            })
+        })
+        .unwrap_or(false)
 }

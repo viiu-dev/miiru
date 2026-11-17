@@ -53,17 +53,18 @@ Environment variables:
 
 ### Phase 1 — Core Streaming, Trackers, Subtitles & Settings (`v0.1`)
 - [x] Cargo workspace (`miiru-shared`, `miiru-client`, `miiru-server`) with automated WASM build via `build.rs`
-- [x] Main Page: Multi-tracker search bar, direct Magnet / `.torrent` quick-play, and server-tracked "Active & Recent Playback" resume cards
-- [x] Ephemeral Torrent Streaming: `librqbit` HTTP Range (`206 Partial Content`) video streaming with bounded RAM/spill piece cache (no permanent download)
-- [x] YouTube-Style Video Player: Play/pause, seek scrubber, `-10s`/`-5s`/`+5s`/`+10s` skip, previous/next subtitle cue jump, playback speed (`0.25x`–`2.0x`), volume/mute, multi-file episode selector, fullscreen, and keyboard shortcuts
-- [x] Yomitan-Compatible Subtitles: Selectable DOM subtitle overlay (including in fullscreen), subtitle timing offset (`-0.5s`/`+0.5s`), cue transcript sidebar, optional auto-pause on hover, ASS tag stripping, local `.srt`/`.ass`/`.vtt` loader, and embedded MKV extraction (`ffprobe`/`ffmpeg`)
+- [x] Main Page: Multi-tracker search bar, direct Magnet / `.torrent` quick-play, and anime-grouped "Currently Watching" resume cards (most recently watched episode per anime)
+- [x] Ephemeral Torrent Streaming: `librqbit` HTTP Range (`206 Partial Content`) video streaming with bounded RAM/spill piece cache (no permanent download) and natural episode ordering starting at Episode 1
+- [x] YouTube-Style Video Player: Single-row icon-only Lucide controls with hotkey tooltips, auto-hiding controls after inactivity (with subtitles moving cleanly above/below), global keyboard shortcuts, fullscreen `Esc` state sync, speed selector (`0.25x`–`2.0x`), multi-file episode switcher, auto-scrolling cue sidebar, and persisted subtitle/timestamp state across navigation
+- [x] Yomitan-Compatible Subtitles: Selectable DOM subtitle overlay (including in fullscreen), always-visible subtitle picker & timing offset below the player, automatic episode subtitle fetching (Jimaku.cc / embedded MKV, enabled by default), ASS tag stripping, and local `.srt`/`.ass`/`.vtt` loader
 - [x] Subtitle Provider Integration: **Jimaku.cc** API search, episode filtering, API key configuration, and one-click subtitle loading
-- [x] Settings Page (left tab sidebar + right configuration panel):
+- [x] Settings Page (left tab sidebar + right configuration panel, and unsaved-changes confirmation modal):
   - [x] **Themes**: Catppuccin (`Mocha`, `Macchiato`, `Frappé`, `Latte`) and Rosé Pine (`Main`, `Moon`, `Dawn`) with official palettes
-  - [x] **Trackers & FlareSolverr**: Built-in **Nyaa.si**, **Magnet Links**, and **1337x**, plus adding/deleting custom RSS & Torznab trackers and automatic/per-tracker **FlareSolverr** Cloudflare bypass
-  - [x] **Subtitles**: Jimaku.cc API key & base URL, connection test, font size, bottom offset, ASS tag stripping
-  - [x] **General**: Stream cache budget, default playback speed, seek step, Yomitan hover-pause, and future mining preferences
-- [x] Server-Side Playback State Tracking: Persistent SQLite `watch_sessions` updated via client heartbeats
+  - [x] **Trackers & FlareSolverr**: Built-in **Nyaa.si**, **Magnet Links**, and **1337x**, custom RSS & Torznab trackers, automatic/per-tracker **FlareSolverr** Cloudflare bypass, and one-click local **FlareSolverr install & auto-run**
+  - [x] **Subtitles**: Jimaku.cc API key & base URL, connection test, font size, bottom offset, text/background/outline colors, transparency sliders, and ASS tag stripping
+  - [x] **General & Player**: Stream cache budget, default playback speed, seek step, auto-hide controls timeout, optional seek buttons, automatic episode subtitle fetching, Yomitan hover-pause, and future mining preferences
+  - [x] **Backup & Restore**: Export and import settings as `.json` files
+- [x] Server-Side Playback State Tracking: Persistent SQLite `watch_sessions` (position, selected episode, subtitle track, and timing offset) updated via client heartbeats
 
 ### Phase 2 — Built-in `asbplayer` Mining & AnkiConnect (`v0.2`)
 - [ ] FFmpeg audio clip slicing around active subtitle cues (with configurable padding)

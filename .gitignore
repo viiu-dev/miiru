@@ -4,3 +4,4 @@
 /*.db-wal
 /tmp-stream-cache
 /crates/miiru-server/assets/pkg/
+/.miiru-data/

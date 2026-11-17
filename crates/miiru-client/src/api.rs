@@ -1,9 +1,9 @@
 use gloo_net::http::Request;
 use miiru_shared::{
     subtitles::SubtitleTrack, ActiveStreamInfo, AppSettings, EmbeddedSubtitlesResponse,
-    FlareSolverrConfig, FlareSolverrTestResponse, JimakuEntry, JimakuFile, JimakuTestResponse,
-    MiningCaptureRequest, MiningCaptureResponse, PlaybackHeartbeat, StartStreamRequest,
-    TorrentSearchResponse, WatchSessionRecord,
+    FlareSolverrConfig, FlareSolverrManageStatus, FlareSolverrTestResponse, JimakuEntry,
+    JimakuFile, JimakuTestResponse, MiningCaptureRequest, MiningCaptureResponse, PlaybackHeartbeat,
+    StartStreamRequest, TorrentSearchResponse, WatchSessionRecord,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
@@ -107,6 +107,21 @@ pub async fn fetch_watch_sessions() -> Result<Vec<WatchSessionRecord>, String> {
     parse_json_response(resp).await
 }
 
+pub async fn fetch_episode_session(
+    info_hash: &str,
+    file_id: usize,
+) -> Result<Option<WatchSessionRecord>, String> {
+    let url = format!(
+        "/api/playback/episode?info_hash={}&file_id={file_id}",
+        urlencoding::encode(info_hash)
+    );
+    let resp = Request::get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("Network error: {e}"))?;
+    parse_json_response(resp).await
+}
+
 pub async fn delete_watch_session(id: i64) -> Result<(), String> {
     let resp = Request::delete(&format!("/api/playback/sessions/{id}"))
         .send()
@@ -122,6 +137,38 @@ pub async fn test_flaresolverr(cfg: &FlareSolverrConfig) -> Result<FlareSolverrT
     let resp = Request::post("/api/flaresolverr/test")
         .json(cfg)
         .map_err(|e| format!("Serialize error: {e}"))?
+        .send()
+        .await
+        .map_err(|e| format!("Network error: {e}"))?;
+    parse_json_response(resp).await
+}
+
+pub async fn fetch_flaresolverr_status() -> Result<FlareSolverrManageStatus, String> {
+    let resp = Request::get("/api/flaresolverr/manage/status")
+        .send()
+        .await
+        .map_err(|e| format!("Network error: {e}"))?;
+    parse_json_response(resp).await
+}
+
+pub async fn install_flaresolverr() -> Result<FlareSolverrManageStatus, String> {
+    let resp = Request::post("/api/flaresolverr/manage/install")
+        .send()
+        .await
+        .map_err(|e| format!("Network error: {e}"))?;
+    parse_json_response(resp).await
+}
+
+pub async fn start_flaresolverr() -> Result<FlareSolverrManageStatus, String> {
+    let resp = Request::post("/api/flaresolverr/manage/start")
+        .send()
+        .await
+        .map_err(|e| format!("Network error: {e}"))?;
+    parse_json_response(resp).await
+}
+
+pub async fn stop_flaresolverr() -> Result<FlareSolverrManageStatus, String> {
+    let resp = Request::post("/api/flaresolverr/manage/stop")
         .send()
         .await
         .map_err(|e| format!("Network error: {e}"))?;
