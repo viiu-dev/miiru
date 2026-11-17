@@ -1,0 +1,104 @@
+use std::{collections::BTreeMap, time::Duration};
+
+use anyhow::{Context, Result, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+
+pub(super) struct AnkiConnect<'a> {
+    http: &'a reqwest::Client,
+    url: reqwest::Url,
+}
+
+#[derive(Deserialize)]
+pub(super) struct Note {
+    #[serde(rename = "modelName")]
+    pub model: String,
+    pub fields: BTreeMap<String, Field>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct Field {
+    pub value: String,
+}
+
+impl<'a> AnkiConnect<'a> {
+    pub fn new(http: &'a reqwest::Client, url: &str) -> Result<Self> {
+        let url = reqwest::Url::parse(url.trim()).context("Enter a valid AnkiConnect URL.")?;
+        ensure!(
+            matches!(url.scheme(), "http" | "https") && url.host().is_some(),
+            "The AnkiConnect URL must use HTTP or HTTPS."
+        );
+        Ok(Self { http, url })
+    }
+
+    pub async fn call<T: DeserializeOwned>(&self, action: &str, params: Value) -> Result<T> {
+        #[derive(Deserialize)]
+        struct Reply {
+            result: Value,
+            error: Option<String>,
+        }
+
+        let reply: Reply = self
+            .http
+            .post(self.url.clone())
+            .timeout(Duration::from_secs(10))
+            .json(&json!({ "action": action, "version": 6, "params": params }))
+            .send()
+            .await
+            .with_context(|| format!("Could not reach AnkiConnect for {action}. Keep Anki Desktop open and check the URL."))?
+            .error_for_status()
+            .with_context(|| format!("AnkiConnect HTTP error for {action}"))?
+            .json()
+            .await
+            .with_context(|| format!("AnkiConnect returned an invalid response for {action}"))?;
+        ensure!(
+            reply.error.is_none(),
+            "AnkiConnect {action}: {}",
+            reply.error.unwrap_or_default()
+        );
+        serde_json::from_value(reply.result)
+            .with_context(|| format!("AnkiConnect returned an unexpected result for {action}"))
+    }
+
+    pub async fn latest_note_id(&self, deck: &str) -> Result<u64> {
+        let deck = deck
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('*', "\\*")
+            .replace('_', "\\_");
+        let query = format!("\"deck:{deck}\" -\"deck:{deck}::*\"");
+        let ids: Vec<u64> = self.call("findNotes", json!({ "query": query })).await?;
+        ids.into_iter()
+            .max()
+            .context("No notes in the configured deck. Add a card with Yomitan first.")
+    }
+
+    pub async fn note(&self, id: u64) -> Result<Note> {
+        let notes: Vec<Note> = self.call("notesInfo", json!({ "notes": [id] })).await?;
+        notes
+            .into_iter()
+            .next()
+            .context("The Anki note no longer exists.")
+    }
+
+    pub async fn store_media(&self, filename: String, bytes: &[u8]) -> Result<String> {
+        self.call(
+            "storeMediaFile",
+            json!({
+                "filename": filename,
+                "data": STANDARD.encode(bytes),
+                "deleteExisting": false,
+            }),
+        )
+        .await
+    }
+
+    pub async fn update_fields(&self, id: u64, fields: BTreeMap<String, String>) -> Result<()> {
+        self.call(
+            "updateNoteFields",
+            json!({ "note": { "id": id, "fields": fields } }),
+        )
+        .await
+    }
+}
