@@ -7,17 +7,18 @@ mod trackers;
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 
 use axum::{
-    extract::{Path, Query, State},
+    extract::{Path, Query, Request, State},
     http::{header, HeaderMap, StatusCode},
+    middleware::{self, Next},
     response::{Html, IntoResponse, Json, Response},
     routing::{delete, get, post},
     Router,
 };
 use db::Database;
 use jimaku::JimakuClient;
-use mining::{MiningBackend, PlannedAsbMiningBackend};
 use miiru_shared::{
-    AppSettings, FlareSolverrConfig, MiningCaptureRequest, PlaybackHeartbeat, StartStreamRequest,
+    AppSettings, FlareSolverrConfig, PlaybackHeartbeat, StartStreamRequest,
+    mining::{MiningCaptureRequest, MiningCatalogRequest},
 };
 use serde::{Deserialize, Serialize};
 use stream::StreamManager;
@@ -33,7 +34,7 @@ struct AppState {
     flaresolverr_mgr: FlareSolverrProcessManager,
     jimaku: JimakuClient,
     streams: Arc<StreamManager>,
-    mining: Arc<dyn MiningBackend>,
+    mining_job: Arc<tokio::sync::Mutex<()>>,
     assets_dir: PathBuf,
 }
 
@@ -107,7 +108,7 @@ async fn main() -> anyhow::Result<()> {
         flaresolverr_mgr,
         jimaku: JimakuClient::new(http),
         streams,
-        mining: Arc::new(PlannedAsbMiningBackend),
+        mining_job: Arc::new(tokio::sync::Mutex::new(())),
         assets_dir: assets_dir.clone(),
     };
 
@@ -117,8 +118,6 @@ async fn main() -> anyhow::Result<()> {
         .route("/", get(serve_index))
         .route("/style.css", get(serve_css))
         .nest_service("/pkg", ServeDir::new(pkg_dir))
-        // Settings API
-        .route("/api/settings", get(get_settings).put(put_settings))
         // Tracker search & FlareSolverr
         .route("/api/search", get(search_torrents))
         .route("/api/flaresolverr/test", post(test_flaresolverr))
@@ -154,11 +153,16 @@ async fn main() -> anyhow::Result<()> {
             get(list_jimaku_files),
         )
         .route("/api/subtitles/jimaku/download", get(download_jimaku))
-        // Future Milestone 2 Mining endpoints
-        .route("/api/mining/status", get(mining_status))
-        .route("/api/mining/capture", post(mining_capture))
         .fallback(get(serve_index))
         .layer(CorsLayer::permissive())
+        // Local settings and Anki operations are used by the same-origin UI.
+        .merge(
+            Router::new()
+                .route("/api/settings", get(get_settings).put(put_settings))
+                .route("/api/mining/catalog", post(mining_catalog))
+                .route("/api/mining/capture", post(mining_capture))
+                .route_layer(middleware::from_fn(local_origin)),
+        )
         .layer(TraceLayer::new_for_http())
         .with_state(state);
 
@@ -529,24 +533,43 @@ async fn download_jimaku(
     }
 }
 
-#[derive(Serialize)]
-struct MiningStatusResponse {
-    ready: bool,
-    planned_milestone: &'static str,
+async fn local_origin(req: Request, next: Next) -> Response {
+    let host = req.headers().get(header::HOST).and_then(|value| value.to_str().ok());
+    let local = host
+        .and_then(|host| host.parse::<axum::http::uri::Authority>().ok())
+        .is_some_and(|host| matches!(host.host(), "127.0.0.1" | "localhost" | "[::1]"));
+    let same_origin = req.headers().get(header::ORIGIN).is_none_or(|origin| {
+        host.is_some_and(|host| origin == format!("http://{host}").as_str())
+    });
+    if !local || !same_origin {
+        return json_error(StatusCode::FORBIDDEN, "Open Miiru on localhost to use settings and mining.");
+    }
+    next.run(req).await
 }
 
-async fn mining_status(State(state): State<AppState>) -> Response {
-    Json(MiningStatusResponse {
-        ready: state.mining.is_ready(),
-        planned_milestone: "Milestone 2 (Built-in asbplayer audio/screenshot capture + AnkiConnect)",
-    })
-    .into_response()
+async fn mining_catalog(
+    State(state): State<AppState>,
+    Json(req): Json<MiningCatalogRequest>,
+) -> Response {
+    match mining::catalog(&state.http, req).await {
+        Ok(catalog) => Json(catalog).into_response(),
+        Err(e) => json_error(StatusCode::BAD_GATEWAY, format!("{e:#}")),
+    }
 }
 
 async fn mining_capture(
     State(state): State<AppState>,
     Json(req): Json<MiningCaptureRequest>,
 ) -> Response {
-    let resp = state.mining.capture_preview(&req);
-    (StatusCode::NOT_IMPLEMENTED, Json(resp)).into_response()
+    let Ok(_job) = state.mining_job.try_lock() else {
+        return json_error(StatusCode::CONFLICT, "A mining update is already in progress.");
+    };
+    let settings = match state.db.get_settings(None) {
+        Ok(settings) => settings,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    match mining::update_latest(&state.http, &state.streams, &settings, req).await {
+        Ok(result) => Json(result).into_response(),
+        Err(e) => json_error(StatusCode::BAD_REQUEST, format!("{e:#}")),
+    }
 }

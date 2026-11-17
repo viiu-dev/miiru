@@ -1339,3 +1339,23 @@ body {
         grid-template-columns: 1fr;
     }
 }
+
+.cue-row {
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+}
+
+.cue-row .cue-item {
+    flex: 1;
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+.mining-status {
+    border-radius: 6px;
+    margin: 0;
+    padding: 0.35rem 0.55rem;
+    font-size: 0.84rem;
+    overflow-wrap: anywhere;
+}
