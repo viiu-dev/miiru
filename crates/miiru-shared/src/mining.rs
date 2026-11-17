@@ -2,12 +2,29 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MiningSettings {
     pub deck: String,
     pub model: String,
     pub fields: BTreeMap<MiningField, FieldMapping>,
+    #[serde(default = "default_true")]
+    pub auto_update_new_notes: bool,
+}
+
+impl Default for MiningSettings {
+    fn default() -> Self {
+        Self {
+            deck: String::new(),
+            model: String::new(),
+            fields: BTreeMap::new(),
+            auto_update_new_notes: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -78,10 +95,22 @@ pub struct MiningCaptureRequest {
     pub screenshot_ms: u64,
     pub sentence: String,
     pub word: Option<String>,
+    #[serde(default)]
+    pub note_id: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MiningCaptureResponse {
     pub note_id: u64,
     pub updated_fields: usize,
+    #[serde(default)]
+    pub mined_word: Option<crate::MinedWordRecord>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LatestAnkiNoteResponse {
+    pub note_id: Option<u64>,
+    pub model_name: Option<String>,
+    pub already_enriched: bool,
+    pub field_texts: Vec<String>,
 }

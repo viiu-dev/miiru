@@ -2,8 +2,9 @@ use std::{collections::HashSet, path::Path};
 
 use anyhow::{Context, Result};
 use miiru_shared::{
-    default_trackers, subtitles::SubtitleTrack, AppSettings, PlaybackHeartbeat, TrackerConfig,
-    WatchSessionRecord,
+    clean_anime_title, default_trackers, normalize_anime_group_key, subtitles::SubtitleTrack,
+    AppSettings, FavouriteRecord, MinedWordRecord, PlaybackHeartbeat, TrackerConfig,
+    UpsertFavouriteRequest, WatchSessionRecord,
 };
 use parking_lot::Mutex;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -69,6 +70,47 @@ impl Database {
                 updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f', 'now')),
                 UNIQUE(user_id, info_hash, file_id)
             );
+
+            CREATE TABLE IF NOT EXISTS favourites (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                anime_key TEXT NOT NULL,
+                anime_title TEXT NOT NULL,
+                torrent_title TEXT NOT NULL,
+                magnet_or_url TEXT NOT NULL,
+                tracker_id TEXT,
+                page_url TEXT,
+                size_formatted TEXT,
+                cover_url TEXT,
+                created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f', 'now')),
+                UNIQUE(user_id, anime_key)
+            );
+
+            CREATE TABLE IF NOT EXISTS anime_metadata_cache (
+                anime_key TEXT PRIMARY KEY,
+                anime_title TEXT NOT NULL,
+                cover_url TEXT,
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+
+            CREATE TABLE IF NOT EXISTS mined_words (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                anime_key TEXT NOT NULL,
+                anime_title TEXT NOT NULL,
+                info_hash TEXT NOT NULL,
+                file_id INTEGER NOT NULL,
+                file_name TEXT NOT NULL,
+                episode_number INTEGER,
+                note_id INTEGER NOT NULL,
+                word TEXT NOT NULL,
+                reading TEXT,
+                sentence TEXT NOT NULL,
+                timestamp_ms INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+                UNIQUE(user_id, note_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_mined_words_anime ON mined_words (user_id, anime_key);
             "#,
         )?;
 
@@ -213,7 +255,7 @@ impl Database {
             ],
         )?;
 
-        let rec = conn.query_row(
+        let mut rec = conn.query_row(
             r#"
             SELECT id, user_id, info_hash, torrent_title, file_id, file_name,
                    magnet_or_url, position_sec, duration_sec, playback_rate,
@@ -224,6 +266,7 @@ impl Database {
             params![uid, hb.info_hash, hb.file_id as i64],
             row_to_watch_session,
         )?;
+        attach_session_metadata(&conn, &mut rec)?;
         Ok(rec)
     }
 
@@ -235,7 +278,7 @@ impl Database {
     ) -> Result<Option<WatchSessionRecord>> {
         let uid = user_id.unwrap_or(DEFAULT_USER_ID);
         let conn = self.conn.lock();
-        let rec = conn
+        let mut rec = conn
             .query_row(
                 r#"
                 SELECT id, user_id, info_hash, torrent_title, file_id, file_name,
@@ -248,10 +291,14 @@ impl Database {
                 row_to_watch_session,
             )
             .optional()?;
+        if let Some(ref mut r) = rec {
+            attach_session_metadata(&conn, r)?;
+        }
         Ok(rec)
     }
 
-    /// Lists recent animes grouped by `info_hash`, keeping only the most recently watched episode per anime.
+    /// Lists recent animes grouped by both `info_hash` and normalized anime title,
+    /// keeping only the most recently watched episode per anime.
     pub fn list_watch_sessions(&self, user_id: Option<&str>) -> Result<Vec<WatchSessionRecord>> {
         let uid = user_id.unwrap_or(DEFAULT_USER_ID);
         let conn = self.conn.lock();
@@ -270,9 +317,14 @@ impl Database {
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
         let mut seen_hashes = HashSet::new();
+        let mut seen_names = HashSet::new();
         let mut grouped = Vec::new();
-        for rec in rows {
-            if seen_hashes.insert(rec.info_hash.clone()) {
+        for mut rec in rows {
+            let hash_ok = seen_hashes.insert(rec.info_hash.clone());
+            let name_key = normalize_anime_group_key(&rec.torrent_title);
+            let name_ok = seen_names.insert(name_key);
+            if hash_ok && name_ok {
+                attach_session_metadata(&conn, &mut rec)?;
                 grouped.push(rec);
                 if grouped.len() >= 24 {
                     break;
@@ -282,26 +334,356 @@ impl Database {
         Ok(grouped)
     }
 
-    /// Deletes the anime group (all episode records sharing the same `info_hash` as `session_id`).
+    /// Deletes the anime group (all episode records sharing the same `info_hash`
+    /// or normalized anime title as `session_id`).
     pub fn delete_watch_session(&self, user_id: Option<&str>, session_id: i64) -> Result<()> {
         let uid = user_id.unwrap_or(DEFAULT_USER_ID);
         let conn = self.conn.lock();
-        let info_hash: Option<String> = conn
+        let target: Option<(String, String)> = conn
             .query_row(
-                "SELECT info_hash FROM watch_sessions WHERE id = ?1 AND user_id = ?2",
+                "SELECT info_hash, torrent_title FROM watch_sessions WHERE id = ?1 AND user_id = ?2",
                 params![session_id, uid],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
 
-        if let Some(hash) = info_hash {
-            conn.execute(
-                "DELETE FROM watch_sessions WHERE user_id = ?1 AND info_hash = ?2",
-                params![uid, hash],
+        if let Some((hash, title)) = target {
+            let target_key = normalize_anime_group_key(&title);
+            let mut stmt = conn.prepare(
+                "SELECT id, info_hash, torrent_title FROM watch_sessions WHERE user_id = ?1",
             )?;
+            let ids_to_delete: Vec<i64> = stmt
+                .query_map(params![uid], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })?
+                .filter_map(|res| res.ok())
+                .filter(|(_, r_hash, r_title)| {
+                    r_hash == &hash || normalize_anime_group_key(r_title) == target_key
+                })
+                .map(|(id, _, _)| id)
+                .collect();
+
+            for id in ids_to_delete {
+                conn.execute(
+                    "DELETE FROM watch_sessions WHERE id = ?1 AND user_id = ?2",
+                    params![id, uid],
+                )?;
+            }
         }
         Ok(())
     }
+
+    pub fn get_cached_anime_metadata(
+        &self,
+        anime_key: &str,
+    ) -> Result<Option<(String, Option<String>)>> {
+        let conn = self.conn.lock();
+        get_cached_metadata_with_conn(&conn, anime_key)
+    }
+
+    pub fn save_cached_anime_metadata(
+        &self,
+        anime_key: &str,
+        anime_title: &str,
+        cover_url: Option<&str>,
+    ) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            r#"
+            INSERT INTO anime_metadata_cache (anime_key, anime_title, cover_url, updated_at)
+            VALUES (?1, ?2, ?3, datetime('now'))
+            ON CONFLICT(anime_key) DO UPDATE SET
+                anime_title = excluded.anime_title,
+                cover_url = COALESCE(excluded.cover_url, anime_metadata_cache.cover_url),
+                updated_at = datetime('now')
+            "#,
+            params![anime_key, anime_title, cover_url],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_favourites(&self, user_id: Option<&str>) -> Result<Vec<FavouriteRecord>> {
+        let uid = user_id.unwrap_or(DEFAULT_USER_ID);
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT f.id, f.user_id, f.anime_key, f.anime_title, f.torrent_title,
+                   f.magnet_or_url, f.tracker_id, f.page_url, f.size_formatted,
+                   COALESCE(f.cover_url, m.cover_url), f.created_at
+            FROM favourites f
+            LEFT JOIN anime_metadata_cache m ON m.anime_key = f.anime_key
+            WHERE f.user_id = ?1
+            ORDER BY f.created_at DESC, f.id DESC
+            "#,
+        )?;
+        let rows = stmt
+            .query_map(params![uid], row_to_favourite)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn upsert_favourite(
+        &self,
+        user_id: Option<&str>,
+        req: &UpsertFavouriteRequest,
+        anime_title: &str,
+        cover_url: Option<&str>,
+    ) -> Result<FavouriteRecord> {
+        let uid = user_id.unwrap_or(DEFAULT_USER_ID);
+        let anime_key = normalize_anime_group_key(&req.torrent_title);
+        let display_title = if anime_title.trim().is_empty() {
+            clean_anime_title(&req.torrent_title)
+        } else {
+            anime_title.to_string()
+        };
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT OR IGNORE INTO users (id, display_name) VALUES (?1, ?2)",
+            params![uid, uid],
+        )?;
+        conn.execute(
+            r#"
+            INSERT INTO favourites (
+                user_id, anime_key, anime_title, torrent_title, magnet_or_url,
+                tracker_id, page_url, size_formatted, cover_url, created_at
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, strftime('%Y-%m-%d %H:%M:%f', 'now'))
+            ON CONFLICT(user_id, anime_key) DO UPDATE SET
+                anime_title = excluded.anime_title,
+                torrent_title = excluded.torrent_title,
+                magnet_or_url = excluded.magnet_or_url,
+                tracker_id = COALESCE(excluded.tracker_id, favourites.tracker_id),
+                page_url = COALESCE(excluded.page_url, favourites.page_url),
+                size_formatted = COALESCE(excluded.size_formatted, favourites.size_formatted),
+                cover_url = COALESCE(excluded.cover_url, favourites.cover_url),
+                created_at = strftime('%Y-%m-%d %H:%M:%f', 'now')
+            "#,
+            params![
+                uid,
+                anime_key,
+                display_title,
+                req.torrent_title,
+                req.magnet_or_url,
+                req.tracker_id,
+                req.page_url,
+                req.size_formatted,
+                cover_url,
+            ],
+        )?;
+
+        let rec = conn.query_row(
+            r#"
+            SELECT id, user_id, anime_key, anime_title, torrent_title,
+                   magnet_or_url, tracker_id, page_url, size_formatted, cover_url, created_at
+            FROM favourites
+            WHERE user_id = ?1 AND anime_key = ?2
+            "#,
+            params![uid, anime_key],
+            row_to_favourite,
+        )?;
+        Ok(rec)
+    }
+
+    pub fn update_favourite_metadata(
+        &self,
+        id: i64,
+        anime_title: &str,
+        cover_url: Option<&str>,
+    ) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE favourites SET anime_title = ?2, cover_url = COALESCE(?3, cover_url) WHERE id = ?1",
+            params![id, anime_title, cover_url],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_favourite(&self, user_id: Option<&str>, id: i64) -> Result<()> {
+        let uid = user_id.unwrap_or(DEFAULT_USER_ID);
+        let conn = self.conn.lock();
+        conn.execute(
+            "DELETE FROM favourites WHERE id = ?1 AND user_id = ?2",
+            params![id, uid],
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_mined_word(
+        &self,
+        user_id: Option<&str>,
+        anime_key: &str,
+        anime_title: &str,
+        info_hash: &str,
+        file_id: usize,
+        file_name: &str,
+        episode_number: Option<u32>,
+        note_id: u64,
+        word: &str,
+        reading: Option<&str>,
+        sentence: &str,
+        timestamp_ms: u64,
+    ) -> Result<MinedWordRecord> {
+        let uid = user_id.unwrap_or(DEFAULT_USER_ID);
+        let conn = self.conn.lock();
+        let display_title = get_cached_metadata_with_conn(&conn, anime_key)?
+            .map(|(t, _)| t)
+            .unwrap_or_else(|| anime_title.to_string());
+
+        conn.execute(
+            r#"
+            INSERT INTO mined_words (
+                user_id, anime_key, anime_title, info_hash, file_id, file_name,
+                episode_number, note_id, word, reading, sentence, timestamp_ms
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+            ON CONFLICT(user_id, note_id) DO UPDATE SET
+                anime_key = excluded.anime_key,
+                anime_title = excluded.anime_title,
+                info_hash = excluded.info_hash,
+                file_id = excluded.file_id,
+                file_name = excluded.file_name,
+                episode_number = excluded.episode_number,
+                word = excluded.word,
+                reading = excluded.reading,
+                sentence = excluded.sentence,
+                timestamp_ms = excluded.timestamp_ms
+            "#,
+            params![
+                uid,
+                anime_key,
+                display_title,
+                info_hash,
+                file_id as i64,
+                file_name,
+                episode_number.map(|e| e as i64),
+                note_id as i64,
+                word,
+                reading,
+                sentence,
+                timestamp_ms as i64,
+            ],
+        )?;
+
+        let rec = conn.query_row(
+            r#"
+            SELECT id, anime_key, anime_title, info_hash, file_id, file_name,
+                   episode_number, note_id, word, reading, sentence, timestamp_ms, created_at
+            FROM mined_words
+            WHERE user_id = ?1 AND note_id = ?2
+            "#,
+            params![uid, note_id as i64],
+            row_to_mined_word,
+        )?;
+        Ok(rec)
+    }
+
+    pub fn list_mined_words(
+        &self,
+        user_id: Option<&str>,
+        anime_key: Option<&str>,
+        info_hash: Option<&str>,
+        file_id: Option<usize>,
+    ) -> Result<Vec<MinedWordRecord>> {
+        let uid = user_id.unwrap_or(DEFAULT_USER_ID);
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT id, anime_key, anime_title, info_hash, file_id, file_name,
+                   episode_number, note_id, word, reading, sentence, timestamp_ms, created_at
+            FROM mined_words
+            WHERE user_id = ?1
+              AND (?2 IS NULL OR anime_key = ?2)
+              AND (?3 IS NULL OR info_hash = ?3)
+              AND (?4 IS NULL OR file_id = ?4)
+            ORDER BY id DESC
+            "#,
+        )?;
+        let rows = stmt.query_map(
+            params![uid, anime_key, info_hash, file_id.map(|f| f as i64)],
+            row_to_mined_word,
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_mined_word(&self, user_id: Option<&str>, id: i64) -> Result<bool> {
+        let uid = user_id.unwrap_or(DEFAULT_USER_ID);
+        let conn = self.conn.lock();
+        let changed = conn.execute(
+            "DELETE FROM mined_words WHERE id = ?1 AND user_id = ?2",
+            params![id, uid],
+        )?;
+        Ok(changed > 0)
+    }
+}
+
+fn get_cached_metadata_with_conn(
+    conn: &Connection,
+    anime_key: &str,
+) -> Result<Option<(String, Option<String>)>> {
+    conn.query_row(
+        "SELECT anime_title, cover_url FROM anime_metadata_cache WHERE anime_key = ?1",
+        params![anime_key],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+fn attach_session_metadata(conn: &Connection, rec: &mut WatchSessionRecord) -> Result<()> {
+    let key = normalize_anime_group_key(&rec.torrent_title);
+    if let Some((title, cover)) = get_cached_metadata_with_conn(conn, &key)? {
+        rec.anime_title = Some(title);
+        rec.cover_url = cover;
+    } else {
+        rec.anime_title = Some(clean_anime_title(&rec.torrent_title));
+    }
+    Ok(())
+}
+
+fn row_to_favourite(row: &rusqlite::Row<'_>) -> rusqlite::Result<FavouriteRecord> {
+    Ok(FavouriteRecord {
+        id: row.get(0)?,
+        user_id: row.get(1)?,
+        anime_key: row.get(2)?,
+        anime_title: row.get(3)?,
+        torrent_title: row.get(4)?,
+        magnet_or_url: row.get(5)?,
+        tracker_id: row.get(6)?,
+        page_url: row.get(7)?,
+        size_formatted: row.get(8)?,
+        cover_url: row.get(9)?,
+        created_at: row.get(10)?,
+    })
+}
+
+fn row_to_mined_word(row: &rusqlite::Row<'_>) -> rusqlite::Result<MinedWordRecord> {
+    let file_id_i64: i64 = row.get(4)?;
+    let ep_opt: Option<i64> = row.get(6)?;
+    let note_id_i64: i64 = row.get(7)?;
+    let ts_i64: i64 = row.get(11)?;
+    Ok(MinedWordRecord {
+        id: row.get(0)?,
+        anime_key: row.get(1)?,
+        anime_title: row.get(2)?,
+        info_hash: row.get(3)?,
+        file_id: file_id_i64.max(0) as usize,
+        file_name: row.get(5)?,
+        episode_number: ep_opt.and_then(|v| (v >= 0).then_some(v as u32)),
+        note_id: note_id_i64.max(0) as u64,
+        word: row.get(8)?,
+        reading: row.get(9)?,
+        sentence: row.get(10)?,
+        timestamp_ms: ts_i64.max(0) as u64,
+        created_at: row.get(12)?,
+    })
 }
 
 fn row_to_watch_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<WatchSessionRecord> {
@@ -327,6 +709,8 @@ fn row_to_watch_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<WatchSessio
         subtitle_track: row.get(11)?,
         subtitle_track_data,
         subtitle_offset_ms,
+        anime_title: None,
+        cover_url: None,
         updated_at: row.get(14)?,
     })
 }
@@ -475,5 +859,140 @@ mod tests {
 
         db.delete_watch_session(None, list[0].id).unwrap();
         assert!(db.list_watch_sessions(None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn groups_different_info_hashes_of_same_anime_and_manages_favourites() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_playback_heartbeat(&PlaybackHeartbeat {
+            user_id: None,
+            torrent_id: 1,
+            info_hash: "aaaa111111111111111111111111111111111111".into(),
+            torrent_title: "[Studio] Sample Journey - 01 (1080p) [1111].mkv".into(),
+            file_id: 0,
+            file_name: "[Studio] Sample Journey - 01 (1080p).mkv".into(),
+            magnet_or_url: "magnet:?xt=urn:btih:aaaa111111111111111111111111111111111111".into(),
+            position_sec: 100.0,
+            duration_sec: 1400.0,
+            playback_rate: 1.0,
+            is_playing: false,
+            subtitle_track: None,
+            subtitle_track_data: None,
+            subtitle_offset_ms: 0,
+        })
+        .unwrap();
+
+        std::thread::sleep(std::time::Duration::from_millis(5));
+
+        db.upsert_playback_heartbeat(&PlaybackHeartbeat {
+            user_id: None,
+            torrent_id: 2,
+            info_hash: "bbbb222222222222222222222222222222222222".into(),
+            torrent_title: "[Studio] Sample Journey - 02 (1080p) [2222].mkv".into(),
+            file_id: 0,
+            file_name: "[Studio] Sample Journey - 02 (1080p).mkv".into(),
+            magnet_or_url: "magnet:?xt=urn:btih:bbbb222222222222222222222222222222222222".into(),
+            position_sec: 55.0,
+            duration_sec: 1400.0,
+            playback_rate: 1.0,
+            is_playing: true,
+            subtitle_track: None,
+            subtitle_track_data: None,
+            subtitle_offset_ms: 0,
+        })
+        .unwrap();
+
+        let grouped = db.list_watch_sessions(None).unwrap();
+        assert_eq!(grouped.len(), 1);
+        assert_eq!(
+            grouped[0].info_hash,
+            "bbbb222222222222222222222222222222222222"
+        );
+        assert_eq!(grouped[0].anime_title.as_deref(), Some("Sample Journey"));
+
+        db.delete_watch_session(None, grouped[0].id).unwrap();
+        assert!(db.list_watch_sessions(None).unwrap().is_empty());
+
+        let fav = db
+            .upsert_favourite(
+                None,
+                &UpsertFavouriteRequest {
+                    torrent_title: "[Studio] Sample Journey - 02 (1080p)".into(),
+                    magnet_or_url: "magnet:?xt=urn:btih:bbbb222222222222222222222222222222222222".into(),
+                    tracker_id: Some("custom-rss".into()),
+                    page_url: None,
+                    size_formatted: Some("1.2 GiB".into()),
+                },
+                "Sample Journey: Full Title",
+                Some("https://example.com/poster.jpg"),
+            )
+            .unwrap();
+        assert_eq!(fav.anime_key, "sample journey");
+        assert_eq!(fav.cover_url.as_deref(), Some("https://example.com/poster.jpg"));
+
+        let favs = db.list_favourites(None).unwrap();
+        assert_eq!(favs.len(), 1);
+        db.delete_favourite(None, fav.id).unwrap();
+        assert!(db.list_favourites(None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn records_lists_and_deletes_mined_words() {
+        let db = Database::open_in_memory().unwrap();
+        let rec1 = db
+            .record_mined_word(
+                None,
+                "sample series",
+                "Sample Series!",
+                "hash1",
+                0,
+                "[Studio] Sample Series! - 01.mkv",
+                Some(1),
+                1001,
+                "練習",
+                Some("けっそくバンド"),
+                "日本語の練習をする！",
+                42_000,
+            )
+            .unwrap();
+        let rec2 = db
+            .record_mined_word(
+                None,
+                "sample series",
+                "Sample Series!",
+                "hash1",
+                1,
+                "[Studio] Sample Series! - 02.mkv",
+                Some(2),
+                1002,
+                "緊張",
+                Some("きんちょう"),
+                "すごく緊張している。",
+                95_000,
+            )
+            .unwrap();
+        assert_eq!(rec1.word, "練習");
+        assert_eq!(rec2.episode_number, Some(2));
+
+        let by_anime = db
+            .list_mined_words(None, Some("sample series"), None, None)
+            .unwrap();
+        assert_eq!(by_anime.len(), 2);
+        assert_eq!(by_anime[0].note_id, 1002);
+
+        let ep1 = db
+            .list_mined_words(None, None, Some("hash1"), Some(0))
+            .unwrap();
+        assert_eq!(ep1.len(), 1);
+        assert_eq!(ep1[0].word, "練習");
+
+        assert!(db.delete_mined_word(None, rec1.id).unwrap());
+        assert!(!db.delete_mined_word(None, rec1.id).unwrap());
+        assert_eq!(
+            db.list_mined_words(None, Some("sample series"), None, None)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }

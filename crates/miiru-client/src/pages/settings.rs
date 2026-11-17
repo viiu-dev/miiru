@@ -30,6 +30,7 @@ pub enum SettingsTab {
 pub fn SettingsPage(
     settings: RwSignal<AppSettings>,
     saved_settings: RwSignal<AppSettings>,
+    #[prop(into)] is_active: Signal<bool>,
 ) -> impl IntoView {
     let active_tab = RwSignal::new(SettingsTab::Themes);
     let saving = RwSignal::new(false);
@@ -57,28 +58,33 @@ pub fn SettingsPage(
 
     let has_unsaved = Memo::new(move |_| settings.get() != saved_settings.get());
 
-    // Fetch local FlareSolverr status when opening Settings
-    leptos::task::spawn_local(async move {
-        if let Ok(st) = api::fetch_flaresolverr_status().await {
-            flare_manage_status.set(Some(st));
+    // Refresh local FlareSolverr status when entering Settings
+    Effect::new(move |_| {
+        if !is_active.get() {
+            return;
         }
+        leptos::task::spawn_local(async move {
+            if let Ok(st) = api::fetch_flaresolverr_status().await {
+                flare_manage_status.try_set(Some(st));
+            }
+        });
     });
 
     let persist_settings = move |updated: AppSettings, msg: &'static str| {
-        saving.set(true);
-        save_banner.set(None);
+        saving.try_set(true);
+        save_banner.try_set(None);
         leptos::task::spawn_local(async move {
             match api::save_settings(&updated).await {
                 Ok(saved) => {
-                    saved_settings.set(saved.clone());
-                    settings.set(saved);
-                    save_banner.set(Some((true, msg.to_string())));
+                    saved_settings.try_set(saved.clone());
+                    settings.try_set(saved);
+                    save_banner.try_set(Some((true, msg.to_string())));
                 }
                 Err(e) => {
-                    save_banner.set(Some((false, format!("Failed saving settings: {e}"))));
+                    save_banner.try_set(Some((false, format!("Failed saving settings: {e}"))));
                 }
             }
-            saving.set(false);
+            saving.try_set(false);
         });
     };
 
@@ -628,19 +634,23 @@ pub fn SettingsPage(
                                                 leptos::task::spawn_local(async move {
                                                     match api::install_flaresolverr().await {
                                                         Ok(st) => {
-                                                            flare_manage_status.set(Some(st));
-                                                            settings.update(|s| {
+                                                            flare_manage_status.try_set(Some(st));
+                                                            settings.try_update(|s| {
                                                                 s.flaresolverr.enabled = true;
                                                                 s.flaresolverr.auto_start = true;
                                                             });
-                                                            persist_settings(
-                                                                settings.get_untracked(),
-                                                                "FlareSolverr installed, started, and enabled.",
-                                                            );
+                                                            if let Some(cur) = settings.try_get_untracked() {
+                                                                persist_settings(
+                                                                    cur,
+                                                                    "FlareSolverr installed, started, and enabled.",
+                                                                );
+                                                            }
                                                         }
-                                                        Err(e) => flare_manage_err.set(Some(e)),
+                                                        Err(e) => {
+                                                            flare_manage_err.try_set(Some(e));
+                                                        }
                                                     }
-                                                    flare_manage_busy.set(false);
+                                                    flare_manage_busy.try_set(false);
                                                 });
                                             }
                                         >
@@ -663,10 +673,14 @@ pub fn SettingsPage(
                                                 flare_manage_err.set(None);
                                                 leptos::task::spawn_local(async move {
                                                     match api::start_flaresolverr().await {
-                                                        Ok(st) => flare_manage_status.set(Some(st)),
-                                                        Err(e) => flare_manage_err.set(Some(e)),
+                                                        Ok(st) => {
+                                                            flare_manage_status.try_set(Some(st));
+                                                        }
+                                                        Err(e) => {
+                                                            flare_manage_err.try_set(Some(e));
+                                                        }
                                                     }
-                                                    flare_manage_busy.set(false);
+                                                    flare_manage_busy.try_set(false);
                                                 });
                                             }
                                         >
@@ -687,10 +701,14 @@ pub fn SettingsPage(
                                                 flare_manage_err.set(None);
                                                 leptos::task::spawn_local(async move {
                                                     match api::stop_flaresolverr().await {
-                                                        Ok(st) => flare_manage_status.set(Some(st)),
-                                                        Err(e) => flare_manage_err.set(Some(e)),
+                                                        Ok(st) => {
+                                                            flare_manage_status.try_set(Some(st));
+                                                        }
+                                                        Err(e) => {
+                                                            flare_manage_err.try_set(Some(e));
+                                                        }
                                                     }
-                                                    flare_manage_busy.set(false);
+                                                    flare_manage_busy.try_set(false);
                                                 });
                                             }
                                         >
@@ -706,7 +724,7 @@ pub fn SettingsPage(
                                         on:click=move |_| {
                                             leptos::task::spawn_local(async move {
                                                 if let Ok(st) = api::fetch_flaresolverr_status().await {
-                                                    flare_manage_status.set(Some(st));
+                                                    flare_manage_status.try_set(Some(st));
                                                 }
                                             });
                                         }
@@ -789,10 +807,14 @@ pub fn SettingsPage(
                                         flare_test_status.set(None);
                                         leptos::task::spawn_local(async move {
                                             match api::test_flaresolverr(&cfg).await {
-                                                Ok(res) => flare_test_status.set(Some((res.ok, res.message))),
-                                                Err(e) => flare_test_status.set(Some((false, e))),
+                                                Ok(res) => {
+                                                    flare_test_status.try_set(Some((res.ok, res.message)));
+                                                }
+                                                Err(e) => {
+                                                    flare_test_status.try_set(Some((false, e)));
+                                                }
                                             }
-                                            flare_testing.set(false);
+                                            flare_testing.try_set(false);
                                         });
                                     }
                                 >
@@ -890,10 +912,14 @@ pub fn SettingsPage(
                                         jimaku_test_status.set(None);
                                         leptos::task::spawn_local(async move {
                                             match api::test_jimaku(&sub.jimaku_base_url, &sub.jimaku_api_key).await {
-                                                Ok(res) => jimaku_test_status.set(Some((res.ok, res.message))),
-                                                Err(e) => jimaku_test_status.set(Some((false, e))),
+                                                Ok(res) => {
+                                                    jimaku_test_status.try_set(Some((res.ok, res.message)));
+                                                }
+                                                Err(e) => {
+                                                    jimaku_test_status.try_set(Some((false, e)));
+                                                }
                                             }
-                                            jimaku_testing.set(false);
+                                            jimaku_testing.try_set(false);
                                         });
                                     }
                                 >

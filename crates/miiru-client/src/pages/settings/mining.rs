@@ -30,10 +30,14 @@ pub(super) fn MiningSettingsPanel(
                 return;
             }
             match result {
-                Ok(response) => catalog.set(Some(response)),
-                Err(message) => error.set(Some(message)),
+                Ok(response) => {
+                    catalog.try_set(Some(response));
+                }
+                Err(message) => {
+                    error.try_set(Some(message));
+                }
             }
-            busy.set(false);
+            busy.try_set(false);
         });
     };
     refresh();
@@ -129,6 +133,17 @@ pub(super) fn MiningSettingsPanel(
                         <option value="jpg">"JPEG"</option>
                         <option value="png">"PNG"</option>
                     </select>
+                </label>
+                <label class="checkbox-label field-wide">
+                    <input
+                        type="checkbox"
+                        prop:checked=move || settings.with(|s| s.mining.auto_update_new_notes)
+                        on:change=move |ev| {
+                            let checked = event_target_checked(&ev);
+                            settings.update(|s| s.mining.auto_update_new_notes = checked);
+                        }
+                    />
+                    <span>"Automatically enrich new Yomitan cards in Anki while watching (no need to press U)"</span>
                 </label>
             </div>
 

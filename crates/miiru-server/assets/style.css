@@ -340,7 +340,7 @@ body {
 
 .session-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(330px, 1fr));
     gap: 0.85rem;
 }
 
@@ -352,6 +352,53 @@ body {
     display: flex;
     flex-direction: column;
     gap: 0.45rem;
+}
+
+.session-card-with-poster {
+    flex-direction: row;
+    align-items: stretch;
+    gap: 0.85rem;
+}
+
+.media-poster {
+    width: 74px;
+    min-width: 74px;
+    height: 106px;
+    border-radius: 6px;
+    overflow: hidden;
+    background: var(--surface-0);
+    border: 1px solid var(--surface-1);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.media-poster img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+}
+
+.poster-fallback {
+    font-size: 1.5rem;
+    font-weight: 800;
+    color: var(--accent);
+}
+
+.session-body {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 0.42rem;
+}
+
+.table-actions {
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
 }
 
 .session-top {
@@ -796,6 +843,33 @@ body {
 
 .file-select {
     max-width: 280px;
+}
+
+.season-select {
+    max-width: 170px;
+}
+
+.archive-browser {
+    margin-top: 0.9rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.65rem;
+    padding: 0.9rem;
+    background: var(--bg-mantle);
+}
+
+.archive-browser h4 {
+    margin: 0 0 0.2rem 0;
+    font-size: 0.95rem;
+    overflow-wrap: anywhere;
+}
+
+.archive-entry-list {
+    display: flex;
+    flex-direction: column;
+    gap: 0.4rem;
+    max-height: 280px;
+    overflow-y: auto;
 }
 
 .player-layout {
@@ -1357,5 +1431,121 @@ body {
     margin: 0;
     padding: 0.35rem 0.55rem;
     font-size: 0.84rem;
+    overflow-wrap: anywhere;
+}
+
+/* End-of-Episode Overlay & Mined Vocabulary Lists */
+.episode-end-overlay {
+    position: absolute;
+    inset: 0;
+    background: rgba(10, 10, 18, 0.84);
+    backdrop-filter: blur(6px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 1.25rem;
+    z-index: 25;
+}
+
+.episode-end-card {
+    width: 100%;
+    max-width: 560px;
+    max-height: 92%;
+    display: flex;
+    flex-direction: column;
+    gap: 0.85rem;
+    overflow: hidden;
+    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55);
+}
+
+.episode-end-header {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 0.75rem;
+}
+
+.episode-end-header h3 {
+    margin: 0.35rem 0 0 0;
+    font-size: 1rem;
+    overflow-wrap: anywhere;
+}
+
+.episode-end-actions {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+    flex-wrap: wrap;
+}
+
+.episode-end-mined {
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+    min-height: 0;
+    flex: 1;
+}
+
+.episode-end-mined h4 {
+    margin: 0;
+    font-size: 0.92rem;
+    color: var(--text-sub);
+}
+
+.mined-modal-card {
+    max-width: 640px;
+    max-height: 82vh;
+}
+
+.mined-words-list {
+    display: flex;
+    flex-direction: column;
+    gap: 0.55rem;
+    overflow-y: auto;
+    max-height: 55vh;
+    padding-right: 0.25rem;
+}
+
+.mined-word-item {
+    display: flex;
+    flex-direction: column;
+    gap: 0.3rem;
+    background: var(--bg-base);
+    border: 1px solid var(--surface-0);
+    border-radius: 8px;
+    padding: 0.6rem 0.75rem;
+}
+
+.mined-word-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+}
+
+.mined-word-badges {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    flex-wrap: wrap;
+}
+
+.mined-word-head {
+    font-size: 1rem;
+    display: flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 0.25rem;
+}
+
+.mined-word-reading {
+    color: var(--accent-sec);
+    font-size: 0.86rem;
+}
+
+.mined-word-sentence {
+    font-size: 0.86rem;
+    color: var(--text-sub);
+    line-height: 1.45;
     overflow-wrap: anywhere;
 }

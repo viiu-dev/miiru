@@ -1,16 +1,18 @@
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+    Arc, Mutex,
 };
 
 use gloo_timers::future::TimeoutFuture;
 use leptos::{html, prelude::*};
 use miiru_shared::{
-    format_bytes,
+    clean_anime_title, format_bytes, group_torrent_videos, is_archive_filename,
     mining::MiningCaptureRequest,
-    parse_episode_number, rank_jimaku_files,
+    normalize_anime_group_key, parse_episode_number, parse_season_number, rank_jimaku_entries,
+    rank_jimaku_files_with_season,
     subtitles::{parse_subtitle_content, SubtitleCue, SubtitleTrack},
-    AppSettings, EmbeddedSubtitleInfo, JimakuEntry, JimakuFile, PlaybackHeartbeat,
+    suggest_anime_search_queries, AppSettings, EmbeddedSubtitleInfo, FavouriteRecord, JimakuEntry,
+    JimakuFile, MinedWordRecord, PlaybackHeartbeat, SubtitleArchiveEntry, UpsertFavouriteRequest,
     WatchSessionRecord,
 };
 use wasm_bindgen::{closure::Closure, JsCast};
@@ -19,9 +21,10 @@ use web_sys::{FileReader, HtmlElement, HtmlInputElement};
 use crate::{
     api,
     icons::{
-        IconArrowLeft, IconCaptions, IconList, IconMaximize, IconMinimize, IconPause, IconPlay,
-        IconRotateCcw, IconRotateCw, IconSkipBack, IconSkipForward, IconSparkles, IconSquare,
-        IconVolume2, IconVolumeX,
+        IconArrowLeft, IconBookOpen, IconCaptions, IconChevronLeft, IconChevronRight, IconHeart,
+        IconList, IconMaximize, IconMinimize, IconPause, IconPlay, IconRotateCcw, IconRotateCw,
+        IconSkipBack, IconSkipForward, IconSparkles, IconSquare, IconTrash2, IconVolume2,
+        IconVolumeX,
     },
     pages::home::{format_duration_sec, PlayerLaunchState},
 };
@@ -34,37 +37,21 @@ enum SubtitleDrawerTab {
 }
 
 fn suggest_anime_search_query(raw: &str) -> String {
-    let mut cleaned = String::new();
-    let mut in_bracket = 0usize;
-    for ch in raw.chars() {
-        match ch {
-            '[' | '(' => in_bracket += 1,
-            ']' | ')' => in_bracket = in_bracket.saturating_sub(1),
-            _ if in_bracket == 0 => cleaned.push(ch),
-            _ => {}
-        }
+    let cleaned = clean_anime_title(raw);
+    if !cleaned.is_empty() {
+        return cleaned;
     }
-    let cleaned = cleaned
-        .replace('.', " ")
-        .replace('_', " ")
-        .replace('-', " ");
-    let mut words = Vec::new();
-    for w in cleaned.split_whitespace() {
-        let lower = w.to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            "1080p" | "720p" | "480p" | "2160p" | "4k" | "x264" | "x265" | "hevc" | "h264"
-                | "h265" | "aac" | "flac" | "web" | "webrip" | "bdrip" | "bluray" | "mkv" | "mp4"
-                | "multi" | "dual" | "audio" | "batch" | "complete"
-        ) {
-            continue;
-        }
-        words.push(w);
-        if words.len() >= 5 {
-            break;
-        }
+    raw.trim().to_string()
+}
+
+fn short_episode_label(name: &str, len_bytes: u64) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let size = format_bytes(len_bytes);
+    if let Some(ep) = parse_episode_number(base) {
+        format!("Ep {ep:02} · {base} ({size})")
+    } else {
+        format!("{base} ({size})")
     }
-    words.join(" ")
 }
 
 fn track_exceeds_video_duration(track: &SubtitleTrack, video_dur_sec: f64) -> bool {
@@ -76,42 +63,144 @@ fn track_exceeds_video_duration(track: &SubtitleTrack, video_dur_sec: f64) -> bo
             .is_some_and(|c| (c.end_ms as f64 / 1000.0) > video_dur_sec + 1.5)
 }
 
-/// Fetches ranked Jimaku candidates for an anime episode and returns the first valid track
-/// that contains dialogue and fits within `video_dur_sec`.
+fn compact_sub_text(s: &str) -> String {
+    s.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+fn record_recent_cue(buf: &mut Vec<(SubtitleCue, u64)>, cue: SubtitleCue, time_ms: u64) {
+    if let Some(pos) = buf
+        .iter()
+        .position(|(c, _)| c.index == cue.index && c.start_ms == cue.start_ms)
+    {
+        buf.remove(pos);
+    }
+    buf.push((cue, time_ms));
+    if buf.len() > 30 {
+        let excess = buf.len() - 30;
+        buf.drain(0..excess);
+    }
+}
+
+fn pick_cue_for_note(
+    field_texts: &[String],
+    hovered: Option<&SubtitleCue>,
+    active: &[SubtitleCue],
+    recent: &[(SubtitleCue, u64)],
+    cur_ms: u64,
+) -> Option<(SubtitleCue, Option<u64>)> {
+    let needles: Vec<String> = field_texts
+        .iter()
+        .map(|s| compact_sub_text(s))
+        .filter(|s| !s.is_empty() && s.chars().count() <= 80)
+        .collect();
+
+    let matches_any = |cue: &SubtitleCue| -> bool {
+        let hay = compact_sub_text(&cue.text);
+        !hay.is_empty()
+            && needles
+                .iter()
+                .any(|n| hay.contains(n.as_str()) || n.contains(hay.as_str()))
+    };
+
+    if !needles.is_empty() {
+        if let Some(c) = active.iter().find(|c| matches_any(c)) {
+            return Some((c.clone(), Some(cur_ms)));
+        }
+        if let Some(h) = hovered.filter(|h| matches_any(h)) {
+            let rec_t = recent
+                .iter()
+                .rev()
+                .find(|(c, _)| c.index == h.index && c.start_ms == h.start_ms)
+                .map(|(_, t)| *t);
+            return Some((h.clone(), rec_t));
+        }
+        if let Some((c, t)) = recent.iter().rev().find(|(c, _)| matches_any(c)) {
+            return Some((c.clone(), Some(*t)));
+        }
+    }
+
+    if let Some(h) = hovered {
+        let rec_t = recent
+            .iter()
+            .rev()
+            .find(|(c, _)| c.index == h.index && c.start_ms == h.start_ms)
+            .map(|(_, t)| *t);
+        return Some((h.clone(), rec_t));
+    }
+    if let Some(c) = active.first() {
+        return Some((c.clone(), Some(cur_ms)));
+    }
+    recent.last().map(|(c, t)| (c.clone(), Some(*t)))
+}
+
+/// Fetches ranked Jimaku candidates for an anime release, season, and episode, trying all
+/// clean title aliases and season-matching entries (including `.zip` packs), and returns
+/// the first valid subtitle track that contains dialogue and fits within `video_dur_sec`.
+#[allow(clippy::too_many_arguments)]
 async fn fetch_best_jimaku_track(
-    search_q: &str,
+    search_queries: &[String],
     context_name: &str,
+    target_season: Option<u32>,
     target_ep: Option<u32>,
     video_dur_sec: f64,
     jimaku_entries: RwSignal<Vec<JimakuEntry>>,
     jimaku_selected_entry: RwSignal<Option<JimakuEntry>>,
     jimaku_files: RwSignal<Vec<JimakuFile>>,
 ) -> Option<SubtitleTrack> {
-    if search_q.is_empty() {
-        return None;
-    }
-    let entries = api::search_jimaku(search_q).await.ok()?;
-    jimaku_entries.try_set(entries.clone());
-    let entry = entries.into_iter().next()?;
-    jimaku_selected_entry.try_set(Some(entry.clone()));
+    for q in search_queries {
+        if q.trim().is_empty() {
+            continue;
+        }
+        let Ok(entries) = api::search_jimaku(q).await else {
+            continue;
+        };
+        if entries.is_empty() {
+            continue;
+        }
 
-    let mut files = api::fetch_jimaku_files(entry.id, target_ep)
-        .await
-        .unwrap_or_default();
-    if files.is_empty() && target_ep.is_some() {
-        files = api::fetch_jimaku_files(entry.id, None)
-            .await
-            .unwrap_or_default();
-    }
-    jimaku_files.try_set(files.clone());
+        let ranked_entries = rank_jimaku_entries(&entries, target_season, context_name);
+        jimaku_entries.try_set(ranked_entries.clone());
 
-    for candidate in rank_jimaku_files(&files, target_ep, context_name)
-        .into_iter()
-        .take(4)
-    {
-        if let Ok(track) = api::download_jimaku_subtitle(&candidate.url, &candidate.name).await {
-            if track.cues.len() >= 20 && !track_exceeds_video_duration(&track, video_dur_sec) {
-                return Some(track);
+        for entry in ranked_entries.into_iter().take(4) {
+            jimaku_selected_entry.try_set(Some(entry.clone()));
+            let mut files = api::fetch_jimaku_files(entry.id, target_ep)
+                .await
+                .unwrap_or_default();
+            if files.is_empty() && target_ep.is_some() {
+                files = api::fetch_jimaku_files(entry.id, None)
+                    .await
+                    .unwrap_or_default();
+            }
+            if files.is_empty() {
+                continue;
+            }
+            jimaku_files.try_set(files.clone());
+
+            for candidate in rank_jimaku_files_with_season(
+                &files,
+                target_season,
+                target_ep,
+                context_name,
+            )
+            .into_iter()
+            .take(4)
+            {
+                if let Ok(track) = api::download_jimaku_subtitle_with_opts(
+                    &candidate.url,
+                    &candidate.name,
+                    None,
+                    target_ep,
+                    target_season,
+                    Some(context_name),
+                )
+                .await
+                {
+                    if track.cues.len() >= 20
+                        && !track_exceeds_video_duration(&track, video_dur_sec)
+                    {
+                        return Some(track);
+                    }
+                }
             }
         }
     }
@@ -143,6 +232,8 @@ pub fn PlayerPage(
     launch: RwSignal<Option<PlayerLaunchState>>,
     settings: RwSignal<AppSettings>,
     sessions: RwSignal<Vec<WatchSessionRecord>>,
+    favourites: RwSignal<Vec<FavouriteRecord>>,
+    mined_words: RwSignal<Vec<MinedWordRecord>>,
     on_back_home: Callback<()>,
 ) -> impl IntoView {
     let stage_ref = NodeRef::<html::Div>::new();
@@ -184,11 +275,14 @@ pub fn PlayerPage(
             .is_some(),
     );
     let video_error = RwSignal::new(Option::<String>::None);
+    let should_autoplay = RwSignal::new(true);
+    let episode_ended = RwSignal::new(false);
+    let show_mined_modal = RwSignal::new(false);
 
     // Controls auto-hide state (YouTube-style)
     let controls_visible = RwSignal::new(true);
     let is_hovering_controls = RwSignal::new(false);
-    let last_activity_ms = StoredValue::new(js_sys::Date::now());
+    let last_activity_ms = Arc::new(AtomicU64::new(js_sys::Date::now() as u64));
 
     // Subtitle state (initialized from persisted launch state)
     let subtitles_enabled = RwSignal::new(true);
@@ -223,28 +317,135 @@ pub fn PlayerPage(
     let jimaku_files = RwSignal::new(Vec::<JimakuFile>::new());
     let jimaku_busy = RwSignal::new(false);
     let jimaku_status = RwSignal::new(Option::<String>::None);
+    let jimaku_archive_source = RwSignal::new(Option::<JimakuFile>::None);
+    let jimaku_archive_entries = RwSignal::new(Vec::<SubtitleArchiveEntry>::new());
+    let jimaku_archive_filter = RwSignal::new(String::new());
+    let jimaku_archive_busy = RwSignal::new(false);
 
     // Embedded subtitle state
     let embedded_list = RwSignal::new(Vec::<EmbeddedSubtitleInfo>::new());
     let embedded_busy = RwSignal::new(false);
     let embedded_status = RwSignal::new(Option::<String>::None);
 
-    let last_auto_fetched_fid = StoredValue::new(Option::<(usize, usize)>::None);
-    let last_dur_checked_track = StoredValue::new(Option::<(usize, String)>::None);
+    let last_auto_fetched_fid = Arc::new(Mutex::new(Option::<(usize, usize)>::None));
+    let last_dur_checked_track = Arc::new(Mutex::new(Option::<(usize, String)>::None));
+    let recent_cues = Arc::new(Mutex::new(Vec::<(SubtitleCue, u64)>::new()));
+    let anki_baseline = Arc::new(Mutex::new(Option::<(String, u64)>::None));
+    let anki_check_in_flight = RwSignal::new(false);
 
+    let episode_mined_words = Memo::new(move |_| -> Vec<MinedWordRecord> {
+        let Some(info) = stream_info.get() else {
+            return Vec::new();
+        };
+        let fid = selected_file_id.get();
+        mined_words
+            .get()
+            .into_iter()
+            .filter(|w| w.info_hash == info.info_hash && w.file_id == fid)
+            .collect()
+    });
+
+    let anime_mined_words = Memo::new(move |_| -> Vec<MinedWordRecord> {
+        let Some(info) = stream_info.get() else {
+            return Vec::new();
+        };
+        let key = normalize_anime_group_key(&info.name);
+        mined_words
+            .get()
+            .into_iter()
+            .filter(|w| w.anime_key == key)
+            .collect()
+    });
+
+    let video_groups = Memo::new(move |_| {
+        stream_info
+            .get()
+            .map(|s| group_torrent_videos(&s.files))
+            .unwrap_or_default()
+    });
+
+    let active_group_key = Memo::new(move |_| -> String {
+        let cur = selected_file_id.get();
+        let groups = video_groups.get();
+        groups
+            .iter()
+            .find(|g| g.files.iter().any(|f| f.file_id == cur))
+            .or_else(|| groups.first())
+            .map(|g| g.key.clone())
+            .unwrap_or_default()
+    });
+
+    let active_group_files = Memo::new(move |_| {
+        let key = active_group_key.get();
+        video_groups
+            .get()
+            .into_iter()
+            .find(|g| g.key == key)
+            .map(|g| g.files)
+            .unwrap_or_default()
+    });
+
+    let prev_episode_fid = Memo::new(move |_| -> Option<usize> {
+        let info = stream_info.get()?;
+        let cur = selected_file_id.get();
+        let has_video = info.files.iter().any(|f| f.is_video);
+        let list: Vec<_> = info
+            .files
+            .into_iter()
+            .filter(|f| !has_video || f.is_video)
+            .collect();
+        let idx = list.iter().position(|f| f.file_id == cur)?;
+        idx.checked_sub(1).and_then(|i| list.get(i).map(|f| f.file_id))
+    });
+
+    let next_episode_fid = Memo::new(move |_| -> Option<usize> {
+        let info = stream_info.get()?;
+        let cur = selected_file_id.get();
+        let has_video = info.files.iter().any(|f| f.is_video);
+        let list: Vec<_> = info
+            .files
+            .into_iter()
+            .filter(|f| !has_video || f.is_video)
+            .collect();
+        let idx = list.iter().position(|f| f.file_id == cur)?;
+        list.get(idx + 1).map(|f| f.file_id)
+    });
+
+    let is_current_favourited = Memo::new(move |_| -> bool {
+        let Some(info) = stream_info.get() else {
+            return false;
+        };
+        let key = normalize_anime_group_key(&info.name);
+        favourites.get().iter().any(|f| f.anime_key == key)
+    });
+
+    let bump_cb = {
+        let last_activity_ms = last_activity_ms.clone();
+        Callback::new(move |()| {
+            last_activity_ms.store(js_sys::Date::now() as u64, Ordering::Relaxed);
+            if controls_visible.try_get_untracked() == Some(false) {
+                controls_visible.try_set(true);
+            }
+        })
+    };
     let bump_controls = move || {
-        last_activity_ms.set_value(js_sys::Date::now());
-        if !controls_visible.get_untracked() {
-            controls_visible.set(true);
-        }
+        let _ = bump_cb.try_run(());
     };
 
     let sync_launch_snapshot = move || {
-        let cur_fid = selected_file_id.get_untracked();
-        let cur_time = current_time.get_untracked();
-        let cur_sub = subtitle_track.get_untracked();
-        let cur_off = subtitle_offset_ms.get_untracked();
-        launch.update_untracked(|opt| {
+        let Some(cur_fid) = selected_file_id.try_get_untracked() else {
+            return;
+        };
+        let Some(cur_time) = current_time.try_get_untracked() else {
+            return;
+        };
+        let Some(cur_sub) = subtitle_track.try_get_untracked() else {
+            return;
+        };
+        let Some(cur_off) = subtitle_offset_ms.try_get_untracked() else {
+            return;
+        };
+        let _ = launch.try_update_untracked(|opt| {
             if let Some(st) = opt.as_mut() {
                 st.stream.selected_file_id = cur_fid;
                 st.initial_seek_sec = Some(cur_time);
@@ -345,17 +546,21 @@ pub fn PlayerPage(
 
     let send_heartbeat_now = move || {
         sync_launch_snapshot();
-        let Some(info) = stream_info.get_untracked() else {
+        let Some(Some(info)) = stream_info.try_get_untracked() else {
             return;
         };
-        let fid = selected_file_id.get_untracked();
+        let Some(fid) = selected_file_id.try_get_untracked() else {
+            return;
+        };
         let fname = info
             .files
             .iter()
             .find(|f| f.file_id == fid)
             .map(|f| f.name.clone())
             .unwrap_or_else(|| info.name.clone());
-        let sub_data = subtitle_track.get_untracked();
+        let Some(sub_data) = subtitle_track.try_get_untracked() else {
+            return;
+        };
         let hb = PlaybackHeartbeat {
             user_id: None,
             torrent_id: info.torrent_id,
@@ -363,18 +568,18 @@ pub fn PlayerPage(
             torrent_title: info.name,
             file_id: fid,
             file_name: fname,
-            magnet_or_url: magnet_or_url.get_untracked(),
-            position_sec: current_time.get_untracked(),
-            duration_sec: duration.get_untracked(),
-            playback_rate: playback_rate.get_untracked(),
-            is_playing: is_playing.get_untracked(),
+            magnet_or_url: magnet_or_url.try_get_untracked().unwrap_or_default(),
+            position_sec: current_time.try_get_untracked().unwrap_or(0.0),
+            duration_sec: duration.try_get_untracked().unwrap_or(0.0),
+            playback_rate: playback_rate.try_get_untracked().unwrap_or(1.0),
+            is_playing: is_playing.try_get_untracked().unwrap_or(false),
             subtitle_track: sub_data.as_ref().map(|t| t.label.clone()),
             subtitle_track_data: sub_data,
-            subtitle_offset_ms: subtitle_offset_ms.get_untracked(),
+            subtitle_offset_ms: subtitle_offset_ms.try_get_untracked().unwrap_or(0),
         };
         leptos::task::spawn_local(async move {
             if let Ok(saved) = api::send_playback_heartbeat(&hb).await {
-                sessions.update(|list| {
+                sessions.try_update(|list| {
                     list.retain(|s| s.id != saved.id);
                     list.insert(0, saved);
                 });
@@ -382,187 +587,432 @@ pub fn PlayerPage(
         });
     };
 
-    // Keep launch snapshot updated and clear hovered cue whenever subtitle track changes
-    Effect::new(move |_| {
-        let _ = subtitle_track.get();
-        let _ = subtitle_offset_ms.get();
-        last_hovered_cue.set(None);
-        sync_launch_snapshot();
-    });
+    // Keep launch snapshot updated and clear hovered/recent cues whenever subtitle track changes
+    {
+        let recent_cues = recent_cues.clone();
+        Effect::new(move |_| {
+            let _ = subtitle_track.get();
+            let _ = subtitle_offset_ms.get();
+            last_hovered_cue.try_set(None);
+            if let Ok(mut guard) = recent_cues.lock() {
+                guard.clear();
+            }
+            sync_launch_snapshot();
+        });
+    }
+
+    // Record active cues with timestamps so auto-mining matches lines even after playback moves on
+    {
+        let recent_cues = recent_cues.clone();
+        Effect::new(move |_| {
+            let cues = active_cues.get();
+            if cues.is_empty() {
+                return;
+            }
+            let t_ms = (current_time.try_get_untracked().unwrap_or(0.0) * 1000.0)
+                .round()
+                .max(0.0) as u64;
+            if let Ok(mut buf) = recent_cues.lock() {
+                for cue in cues {
+                    record_recent_cue(&mut buf, cue, t_ms);
+                }
+            }
+        });
+    }
 
     // Auto-fetch subtitles for the active episode when enabled in General preferences
-    Effect::new(move |_| {
-        let Some(info) = stream_info.get() else {
-            return;
-        };
-        let fid = selected_file_id.get();
-        if last_auto_fetched_fid.get_value() == Some((info.torrent_id, fid)) {
-            return;
-        }
-        last_auto_fetched_fid.set_value(Some((info.torrent_id, fid)));
+    {
+        let last_auto_fetched_fid = last_auto_fetched_fid.clone();
+        Effect::new(move |_| {
+            let Some(info) = stream_info.get() else {
+                return;
+            };
+            let fid = selected_file_id.get();
+            {
+                let mut guard = last_auto_fetched_fid.lock().unwrap();
+                if *guard == Some((info.torrent_id, fid)) {
+                    return;
+                }
+                *guard = Some((info.torrent_id, fid));
+            }
 
-        if subtitle_track.get_untracked().is_some() {
-            return;
-        }
+            if subtitle_track.try_get_untracked().flatten().is_some() {
+                return;
+            }
 
-        let cfg = settings.get_untracked();
-        if !cfg.general.auto_fetch_subtitles {
-            return;
-        }
+            let cfg = settings.get_untracked();
+            if !cfg.general.auto_fetch_subtitles {
+                return;
+            }
 
-        let tid = info.torrent_id;
-        let fname = info
-            .files
-            .iter()
-            .find(|f| f.file_id == fid)
-            .map(|f| f.name.clone())
-            .unwrap_or_else(|| info.name.clone());
-        let target_ep = parse_episode_number(&fname);
-        let search_q = suggest_anime_search_query(&info.name);
-        let context_name = format!("{} {}", info.name, fname);
-        let video_dur_sec = duration.get_untracked();
-        let try_jimaku =
-            cfg.subtitles.jimaku_enabled && !cfg.subtitles.jimaku_api_key.trim().is_empty();
-        let try_embedded = cfg.subtitles.auto_load_japanese;
+            let tid = info.torrent_id;
+            let fname = info
+                .files
+                .iter()
+                .find(|f| f.file_id == fid)
+                .map(|f| f.name.clone())
+                .unwrap_or_else(|| info.name.clone());
+            let target_ep = parse_episode_number(&fname);
+            let target_season = parse_season_number(&fname);
+            let search_queries = suggest_anime_search_queries(&info.name, Some(&fname));
+            let context_name = format!("{} {}", info.name, fname);
+            let video_dur_sec = duration.try_get_untracked().unwrap_or(0.0);
+            let try_jimaku =
+                cfg.subtitles.jimaku_enabled && !cfg.subtitles.jimaku_api_key.trim().is_empty();
+            let try_embedded = cfg.subtitles.auto_load_japanese;
 
-        leptos::task::spawn_local(async move {
-            let mut loaded_from_jimaku = false;
-            if try_jimaku {
-                if let Some(track) = fetch_best_jimaku_track(
-                    &search_q,
+            leptos::task::spawn_local(async move {
+                let mut loaded_from_jimaku = false;
+                if try_jimaku {
+                    if let Some(track) = fetch_best_jimaku_track(
+                        &search_queries,
+                        &context_name,
+                        target_season,
+                        target_ep,
+                        video_dur_sec,
+                        jimaku_entries,
+                        jimaku_selected_entry,
+                        jimaku_files,
+                    )
+                    .await
+                    {
+                        if subtitle_track.try_get_untracked().flatten().is_none()
+                            && selected_file_id.try_get_untracked() == Some(fid)
+                        {
+                            subtitle_track.try_set(Some(track));
+                            subtitles_enabled.try_set(true);
+                            send_heartbeat_now();
+                            loaded_from_jimaku = true;
+                        }
+                    }
+                }
+
+                if !loaded_from_jimaku
+                    && try_embedded
+                    && subtitle_track.try_get_untracked().flatten().is_none()
+                {
+                    if let Ok(resp) = api::fetch_embedded_subtitles(tid, fid, None).await {
+                        embedded_list.try_set(resp.available_tracks);
+                        if let Some(track) = resp.loaded_track {
+                            if subtitle_track.try_get_untracked().flatten().is_none()
+                                && selected_file_id.try_get_untracked() == Some(fid)
+                            {
+                                subtitle_track.try_set(Some(track));
+                                subtitles_enabled.try_set(true);
+                                send_heartbeat_now();
+                            }
+                        }
+                    }
+                }
+            });
+        });
+    }
+
+    // Replace mismatched Jimaku tracks (e.g. TV-sponsor CC files) once video duration is known
+    {
+        let last_dur_checked_track = last_dur_checked_track.clone();
+        Effect::new(move |_| {
+            let dur = duration.get();
+            let Some(track) = subtitle_track.get() else {
+                return;
+            };
+            let Some(info) = stream_info.try_get_untracked().flatten() else {
+                return;
+            };
+            let Some(fid) = selected_file_id.try_get_untracked() else {
+                return;
+            };
+            if !track.id.starts_with("jimaku-") || !track_exceeds_video_duration(&track, dur) {
+                return;
+            }
+            let check_key = (fid, track.id.clone());
+            {
+                let mut guard = last_dur_checked_track.lock().unwrap();
+                if guard.as_ref() == Some(&check_key) {
+                    return;
+                }
+                *guard = Some(check_key);
+            }
+
+            let cfg = settings.get_untracked();
+            if !cfg.subtitles.jimaku_enabled || cfg.subtitles.jimaku_api_key.trim().is_empty() {
+                return;
+            }
+            let fname = info
+                .files
+                .iter()
+                .find(|f| f.file_id == fid)
+                .map(|f| f.name.clone())
+                .unwrap_or_else(|| info.name.clone());
+            let target_ep = parse_episode_number(&fname);
+            let target_season = parse_season_number(&fname);
+            let search_queries = suggest_anime_search_queries(&info.name, Some(&fname));
+            let context_name = format!("{} {}", info.name, fname);
+            let bad_id = track.id;
+
+            leptos::task::spawn_local(async move {
+                if let Some(candidate) = fetch_best_jimaku_track(
+                    &search_queries,
                     &context_name,
+                    target_season,
                     target_ep,
-                    video_dur_sec,
+                    dur,
                     jimaku_entries,
                     jimaku_selected_entry,
                     jimaku_files,
                 )
                 .await
                 {
-                    if subtitle_track.get_untracked().is_none()
-                        && selected_file_id.get_untracked() == fid
+                    if candidate.id != bad_id
+                        && selected_file_id.try_get_untracked() == Some(fid)
+                        && subtitle_track
+                            .try_get_untracked()
+                            .flatten()
+                            .is_some_and(|cur| cur.id == bad_id)
                     {
-                        subtitle_track.set(Some(track));
-                        subtitles_enabled.set(true);
+                        subtitle_track.try_set(Some(candidate));
+                        subtitles_enabled.try_set(true);
                         send_heartbeat_now();
-                        loaded_from_jimaku = true;
                     }
                 }
-            }
+            });
+        });
+    }
 
-            if !loaded_from_jimaku && try_embedded && subtitle_track.get_untracked().is_none() {
-                if let Ok(resp) = api::fetch_embedded_subtitles(tid, fid, None).await {
-                    embedded_list.set(resp.available_tracks);
-                    if let Some(track) = resp.loaded_track {
-                        if subtitle_track.get_untracked().is_none()
-                            && selected_file_id.get_untracked() == fid
-                        {
-                            subtitle_track.set(Some(track));
-                            subtitles_enabled.set(true);
-                            send_heartbeat_now();
+    let mining_busy = RwSignal::new(false);
+    let mining_status = RwSignal::new(Option::<(bool, String)>::None);
+    let mine_cue_cb = Callback::new(
+        move |(cue, at_ms, target_note_id, is_auto): (SubtitleCue, Option<u64>, Option<u64>, bool)| {
+            bump_controls();
+            if mining_busy.try_get_untracked().unwrap_or(true) {
+                return;
+            }
+            let Some(Some(info)) = stream_info.try_get_untracked() else {
+                return;
+            };
+            let offset = subtitle_offset_ms.try_get_untracked().unwrap_or(0);
+            let start_ms = cue_media_time(cue.start_ms, offset);
+            let mut end_ms = cue_media_time(cue.end_ms, offset);
+            if let Some(Some(video)) = video_ref.try_get_untracked() {
+                let duration_sec = video.duration();
+                if duration_sec.is_finite() && duration_sec > 0.0 {
+                    end_ms = end_ms.min((duration_sec * 1000.0).round() as u64);
+                }
+            }
+            if end_ms <= start_ms {
+                mining_status.try_set(Some((false, "This cue is outside the video timeline.".into())));
+                return;
+            }
+            let screenshot_ms = at_ms
+                .unwrap_or_else(|| start_ms + (end_ms - start_ms) / 2)
+                .clamp(start_ms, end_ms - 1);
+            let word = selected_subtitle_text().filter(|text| cue.text.contains(text.as_str()));
+            let req = MiningCaptureRequest {
+                torrent_id: info.torrent_id,
+                file_id: selected_file_id.try_get_untracked().unwrap_or(0),
+                start_ms,
+                end_ms,
+                screenshot_ms,
+                sentence: cue.text,
+                word,
+                note_id: target_note_id,
+            };
+
+            mining_busy.try_set(true);
+            mining_status.try_set(None);
+            leptos::task::spawn_local(async move {
+                let prefix = if is_auto { "Auto-updated" } else { "Updated" };
+                let status = match api::request_mining_capture(&req).await {
+                    Ok(result) => {
+                        if let Some(mw) = result.mined_word.clone() {
+                            mined_words.try_update(|list| {
+                                list.retain(|item| item.id != mw.id && item.note_id != mw.note_id);
+                                list.insert(0, mw);
+                            });
+                        }
+                        if result.updated_fields == 0 {
+                            (
+                                true,
+                                "No fields needed updating. Check your field mappings and overwrite settings."
+                                    .into(),
+                            )
+                        } else {
+                            (
+                                true,
+                                format!(
+                                    "{prefix} Anki note {} ({} fields).",
+                                    result.note_id, result.updated_fields
+                                ),
+                            )
                         }
                     }
+                    Err(message) => (false, message),
+                };
+                if mining_busy.is_disposed() {
+                    return;
                 }
-            }
-        });
-    });
+                mining_status.try_set(Some(status));
+                mining_busy.try_set(false);
+                bump_controls();
+            });
+        },
+    );
 
-    // Replace mismatched Jimaku tracks (e.g. TV-sponsor CC files) once video duration is known
-    Effect::new(move |_| {
-        let dur = duration.get();
-        let Some(track) = subtitle_track.get() else {
-            return;
-        };
-        let Some(info) = stream_info.get_untracked() else {
-            return;
-        };
-        let fid = selected_file_id.get_untracked();
-        if !track.id.starts_with("jimaku-") || !track_exceeds_video_duration(&track, dur) {
-            return;
-        }
-        let check_key = (fid, track.id.clone());
-        if last_dur_checked_track.get_value().as_ref() == Some(&check_key) {
-            return;
-        }
-        last_dur_checked_track.set_value(Some(check_key));
+    let mine_cue = move |cue: SubtitleCue, at_ms: Option<u64>, target_note_id: Option<u64>, is_auto: bool| {
+        let _ = mine_cue_cb.try_run((cue, at_ms, target_note_id, is_auto));
+    };
 
-        let cfg = settings.get_untracked();
-        if !cfg.subtitles.jimaku_enabled || cfg.subtitles.jimaku_api_key.trim().is_empty() {
-            return;
+    let mine_current = move || {
+        bump_controls();
+        let cues = active_cues.try_get_untracked().unwrap_or_default();
+        let hovered = last_hovered_cue.try_get_untracked().flatten();
+        let selection = selected_subtitle_text();
+        let cue = selection
+            .as_deref()
+            .and_then(|word| cues.iter().find(|cue| cue.text.contains(word)))
+            .or_else(|| cues.first())
+            .or_else(|| {
+                hovered.as_ref().filter(|h| {
+                    selection
+                        .as_deref()
+                        .is_none_or(|word| h.text.contains(word))
+                })
+            });
+        if let Some(cue) = cue {
+            let time_ms = video_ref
+                .try_get_untracked()
+                .flatten()
+                .map(|v| (v.current_time() * 1000.0).round() as u64);
+            mine_cue(cue.clone(), time_ms, None, false);
+        } else if mining_busy.try_get_untracked() == Some(false) {
+            mining_status.try_set(Some((
+                false,
+                "Choose a cue in the transcript or wait for a subtitle.".into(),
+            )));
         }
-        let fname = info
-            .files
-            .iter()
-            .find(|f| f.file_id == fid)
-            .map(|f| f.name.clone())
-            .unwrap_or_else(|| info.name.clone());
-        let target_ep = parse_episode_number(&fname);
-        let search_q = suggest_anime_search_query(&info.name);
-        let context_name = format!("{} {}", info.name, fname);
-        let bad_id = track.id;
-
-        leptos::task::spawn_local(async move {
-            if let Some(candidate) = fetch_best_jimaku_track(
-                &search_q,
-                &context_name,
-                target_ep,
-                dur,
-                jimaku_entries,
-                jimaku_selected_entry,
-                jimaku_files,
-            )
-            .await
-            {
-                if candidate.id != bad_id
-                    && selected_file_id.get_untracked() == fid
-                    && subtitle_track
-                        .get_untracked()
-                        .is_some_and(|cur| cur.id == bad_id)
-                {
-                    subtitle_track.set(Some(candidate));
-                    subtitles_enabled.set(true);
-                    send_heartbeat_now();
-                }
-            }
-        });
-    });
+    };
 
     // Background polling loop:
     // - Every 500ms: check controls auto-hide timeout
+    // - Every ~1000ms: check AnkiConnect for newly created Yomitan notes if auto_update_new_notes is on
     // - Every 2500ms: poll torrent swarm status + send server playback heartbeat
     let alive = Arc::new(AtomicBool::new(true));
     {
         let alive_bg = alive.clone();
+        let last_activity_bg = last_activity_ms.clone();
+        let anki_baseline_bg = anki_baseline.clone();
+        let recent_cues_bg = recent_cues.clone();
         leptos::task::spawn_local(async move {
             let mut ticks = 0u64;
             while alive_bg.load(Ordering::Relaxed) {
                 TimeoutFuture::new(500).await;
-                if !alive_bg.load(Ordering::Relaxed) {
+                if !alive_bg.load(Ordering::Relaxed) || stream_info.is_disposed() {
                     break;
                 }
                 ticks += 1;
 
                 // Auto-hide controls after configured inactivity when playing
                 let gen_cfg = settings.get_untracked().general;
-                if gen_cfg.auto_hide_controls
-                    && is_playing.get_untracked()
-                    && !is_hovering_controls.get_untracked()
-                {
-                    let elapsed_ms = js_sys::Date::now() - last_activity_ms.get_value();
-                    let limit_ms = (gen_cfg.controls_hide_timeout_sec.max(1) as f64) * 1000.0;
-                    if elapsed_ms >= limit_ms && controls_visible.get_untracked() {
-                        controls_visible.set(false);
+                let playing_now = is_playing.try_get_untracked().unwrap_or(false);
+                let hovering_now = is_hovering_controls.try_get_untracked().unwrap_or(false);
+                if gen_cfg.auto_hide_controls && playing_now && !hovering_now {
+                    let now_ms = js_sys::Date::now() as u64;
+                    let elapsed_ms = now_ms.saturating_sub(last_activity_bg.load(Ordering::Relaxed));
+                    let limit_ms = (gen_cfg.controls_hide_timeout_sec.max(1) as u64) * 1000;
+                    if elapsed_ms >= limit_ms && controls_visible.try_get_untracked() == Some(true)
+                    {
+                        controls_visible.try_set(false);
                     }
-                } else if !is_playing.get_untracked() || !gen_cfg.auto_hide_controls {
-                    if !controls_visible.get_untracked() {
-                        controls_visible.set(true);
+                } else if !playing_now || !gen_cfg.auto_hide_controls {
+                    if controls_visible.try_get_untracked() == Some(false) {
+                        controls_visible.try_set(true);
+                    }
+                }
+
+                if ticks % 2 == 0 {
+                    let mining_cfg = settings.get_untracked().mining;
+                    let has_mappings = mining_cfg.fields.values().any(|m| !m.field.is_empty());
+                    if mining_cfg.auto_update_new_notes
+                        && !mining_cfg.deck.is_empty()
+                        && !mining_cfg.model.is_empty()
+                        && has_mappings
+                        && stream_info.try_get_untracked().flatten().is_some()
+                        && subtitle_track.try_get_untracked().flatten().is_some()
+                        && mining_busy.try_get_untracked() == Some(false)
+                        && anki_check_in_flight.try_get_untracked() == Some(false)
+                    {
+                        anki_check_in_flight.try_set(true);
+                        let deck_snap = mining_cfg.deck.clone();
+                        let model_snap = mining_cfg.model.clone();
+                        let anki_baseline_task = anki_baseline_bg.clone();
+                        let recent_cues_task = recent_cues_bg.clone();
+                        leptos::task::spawn_local(async move {
+                            let res = api::fetch_latest_anki_note().await;
+                            if anki_check_in_flight.is_disposed() {
+                                return;
+                            }
+                            anki_check_in_flight.try_set(false);
+                            if let Ok(latest) = res {
+                                let cfg_now = settings.get_untracked().mining;
+                                if cfg_now.deck != deck_snap {
+                                    *anki_baseline_task.lock().unwrap() = None;
+                                    return;
+                                }
+                                let nid = latest.note_id.unwrap_or(0);
+                                let prev = anki_baseline_task.lock().unwrap().clone();
+                                match prev {
+                                    None => {
+                                        *anki_baseline_task.lock().unwrap() = Some((deck_snap, nid));
+                                    }
+                                    Some((ref d, _)) if d != &deck_snap => {
+                                        *anki_baseline_task.lock().unwrap() = Some((deck_snap, nid));
+                                    }
+                                    Some((_, prev_id)) if nid > prev_id => {
+                                        *anki_baseline_task.lock().unwrap() = Some((deck_snap, nid));
+                                        if !latest.already_enriched
+                                            && latest.model_name.as_deref()
+                                                == Some(model_snap.as_str())
+                                            && mining_busy.try_get_untracked() == Some(false)
+                                        {
+                                            let cur_ms = (current_time
+                                                .try_get_untracked()
+                                                .unwrap_or(0.0)
+                                                * 1000.0)
+                                                .round()
+                                                .max(0.0)
+                                                as u64;
+                                            let hovered =
+                                                last_hovered_cue.try_get_untracked().flatten();
+                                            let active = active_cues
+                                                .try_get_untracked()
+                                                .unwrap_or_default();
+                                            let recent = recent_cues_task.lock().unwrap().clone();
+                                            if let Some((cue, matched_ms)) = pick_cue_for_note(
+                                                &latest.field_texts,
+                                                hovered.as_ref(),
+                                                &active,
+                                                &recent,
+                                                cur_ms,
+                                            ) {
+                                                let _ = mine_cue_cb
+                                                    .try_run((cue, matched_ms, Some(nid), true));
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        });
                     }
                 }
 
                 if ticks % 5 == 0 {
-                    if let Some(info) = stream_info.get_untracked() {
+                    if let Some(Some(info)) = stream_info.try_get_untracked() {
                         if let Ok(updated) = api::fetch_stream_status(info.torrent_id).await {
-                            stream_info.update(|slot| {
+                            if stream_info.is_disposed() {
+                                break;
+                            }
+                            stream_info.try_update(|slot| {
                                 if let Some(cur) = slot.as_mut() {
                                     cur.download_speed_bps = updated.download_speed_bps;
                                     cur.uploaded_bytes = updated.uploaded_bytes;
@@ -572,13 +1022,13 @@ pub fn PlayerPage(
                                 }
                             });
                         }
-                        if let Some(v) = video_ref.get_untracked() {
-                            current_time.set(v.current_time());
+                        if let Some(Some(v)) = video_ref.try_get_untracked() {
+                            current_time.try_set(v.current_time());
                             let dur = v.duration();
                             if dur.is_finite() && dur > 0.0 {
-                                duration.set(dur);
+                                duration.try_set(dur);
                             }
-                            is_playing.set(!v.paused());
+                            is_playing.try_set(!v.paused());
                         }
                         send_heartbeat_now();
                     }
@@ -595,13 +1045,15 @@ pub fn PlayerPage(
     // Video actions
     let toggle_play = move || {
         bump_controls();
-        if let Some(v) = video_ref.get_untracked() {
+        if let Some(Some(v)) = video_ref.try_get_untracked() {
             if v.paused() {
+                episode_ended.try_set(false);
                 let _ = v.play();
-                is_playing.set(true);
+                is_playing.try_set(true);
             } else {
+                should_autoplay.try_set(false);
                 let _ = v.pause();
-                is_playing.set(false);
+                is_playing.try_set(false);
             }
             send_heartbeat_now();
         }
@@ -705,96 +1157,90 @@ pub fn PlayerPage(
         }
     };
 
-    let mining_busy = RwSignal::new(false);
-    let mining_status = RwSignal::new(Option::<(bool, String)>::None);
-    let mine_cue = move |cue: SubtitleCue, at_ms: Option<u64>| {
-        bump_controls();
-        if mining_busy.get_untracked() {
-            return;
-        }
-        let Some(info) = stream_info.get_untracked() else {
-            return;
-        };
-        let offset = subtitle_offset_ms.get_untracked();
-        let start_ms = cue_media_time(cue.start_ms, offset);
-        let mut end_ms = cue_media_time(cue.end_ms, offset);
-        if let Some(video) = video_ref.get_untracked() {
-            let duration_sec = video.duration();
-            if duration_sec.is_finite() && duration_sec > 0.0 {
-                end_ms = end_ms.min((duration_sec * 1000.0).round() as u64);
-            }
-        }
-        if end_ms <= start_ms {
-            mining_status.set(Some((false, "This cue is outside the video timeline.".into())));
-            return;
-        }
-        let screenshot_ms = at_ms
-            .unwrap_or_else(|| start_ms + (end_ms - start_ms) / 2)
-            .clamp(start_ms, end_ms - 1);
-        let word = selected_subtitle_text().filter(|text| cue.text.contains(text.as_str()));
-        let req = MiningCaptureRequest {
-            torrent_id: info.torrent_id,
-            file_id: selected_file_id.get_untracked(),
-            start_ms,
-            end_ms,
-            screenshot_ms,
-            sentence: cue.text,
-            word,
-        };
-
-        mining_busy.set(true);
-        mining_status.set(None);
-        leptos::task::spawn_local(async move {
-            let status = match api::request_mining_capture(&req).await {
-                Ok(result) if result.updated_fields == 0 => (
-                    true,
-                    "No fields needed updating. Check your field mappings and overwrite settings."
-                        .into(),
-                ),
-                Ok(result) => (
-                    true,
-                    format!(
-                        "Updated Anki note {} ({} fields).",
-                        result.note_id, result.updated_fields
-                    ),
-                ),
-                Err(message) => (false, message),
-            };
-            if mining_busy.is_disposed() {
+    let switch_ep_cb = {
+        let last_auto_fetched_fid = last_auto_fetched_fid.clone();
+        let recent_cues = recent_cues.clone();
+        Callback::new(move |fid: usize| {
+            if selected_file_id.try_get_untracked() == Some(fid) {
                 return;
             }
-            mining_status.set(Some(status));
-            mining_busy.set(false);
-            bump_controls();
-        });
-    };
+            send_heartbeat_now();
+            let info_hash = stream_info
+                .try_get_untracked()
+                .flatten()
+                .map(|s| s.info_hash)
+                .unwrap_or_default();
+            let fname = stream_info
+                .try_get_untracked()
+                .flatten()
+                .and_then(|s| s.files.into_iter().find(|f| f.file_id == fid).map(|f| f.name))
+                .unwrap_or_default();
+            if let Some(ep) = parse_episode_number(&fname) {
+                jimaku_episode.try_set(ep.to_string());
+            }
 
-    let mine_current = move || {
-        bump_controls();
-        let cues = active_cues.get_untracked();
-        let hovered = last_hovered_cue.get_untracked();
-        let selection = selected_subtitle_text();
-        let cue = selection
-            .as_deref()
-            .and_then(|word| cues.iter().find(|cue| cue.text.contains(word)))
-            .or_else(|| cues.first())
-            .or_else(|| {
-                hovered.as_ref().filter(|h| {
-                    selection
-                        .as_deref()
-                        .is_none_or(|word| h.text.contains(word))
-                })
+            episode_ended.try_set(false);
+            should_autoplay.try_set(true);
+            show_mined_modal.try_set(false);
+            selected_file_id.try_set(fid);
+            current_time.try_set(0.0);
+            duration.try_set(0.0);
+            pending_seek.try_set(None);
+            subtitle_track.try_set(None);
+            subtitle_offset_ms.try_set(0);
+            video_error.try_set(None);
+            if let Ok(mut guard) = last_auto_fetched_fid.lock() {
+                *guard = None;
+            }
+            last_hovered_cue.try_set(None);
+            if let Ok(mut guard) = recent_cues.lock() {
+                guard.clear();
+            }
+
+            leptos::task::spawn_local(async move {
+                // Allow Leptos to apply the updated `src` attribute to `<video>` first, then nudge playback.
+                TimeoutFuture::new(40).await;
+                if video_ref.is_disposed() {
+                    return;
+                }
+                if !info_hash.is_empty() {
+                    if let Ok(Some(saved)) = api::fetch_episode_session(&info_hash, fid).await {
+                        if selected_file_id.try_get_untracked() == Some(fid) {
+                            let near_end = saved.duration_sec > 10.0
+                                && saved.position_sec >= (saved.duration_sec - 5.0).max(0.0);
+                            if saved.position_sec > 0.0 && !near_end {
+                                pending_seek.try_set(Some(saved.position_sec));
+                                if let Some(Some(v)) = video_ref.try_get_untracked() {
+                                    if v.ready_state() >= 1 {
+                                        v.set_current_time(saved.position_sec);
+                                        current_time.try_set(saved.position_sec);
+                                        pending_seek.try_set(None);
+                                    }
+                                }
+                            }
+                            if let Some(sub) = saved.subtitle_track_data {
+                                subtitle_track.try_set(Some(sub));
+                                subtitle_offset_ms.try_set(saved.subtitle_offset_ms);
+                                subtitles_enabled.try_set(true);
+                            }
+                        }
+                    }
+                }
+                if selected_file_id.try_get_untracked() == Some(fid)
+                    && should_autoplay.try_get_untracked() == Some(true)
+                {
+                    if let Some(Some(v)) = video_ref.try_get_untracked() {
+                        if v.paused() {
+                            let _ = v.play();
+                        }
+                    }
+                }
+                send_heartbeat_now();
             });
-        if let Some(cue) = cue {
-            let time_ms =
-                video_ref.get_untracked().map(|v| (v.current_time() * 1000.0).round() as u64);
-            mine_cue(cue.clone(), time_ms);
-        } else if !mining_busy.get_untracked() {
-            mining_status.set(Some((
-                false,
-                "Choose a cue in the transcript or wait for a subtitle.".into(),
-            )));
-        }
+        })
+    };
+    let switch_episode = move |fid: usize| {
+        let _ = switch_ep_cb.try_run(fid);
     };
 
     // Global window keydown listener (capture phase) & document fullscreenchange listener
@@ -881,6 +1327,18 @@ pub fn PlayerPage(
                     toggle_mute();
                     true
                 }
+                "p" | "P" if !ev.repeat() => {
+                    if let Some(fid) = prev_episode_fid.get_untracked() {
+                        switch_episode(fid);
+                    }
+                    true
+                }
+                "n" | "N" if !ev.repeat() => {
+                    if let Some(fid) = next_episode_fid.get_untracked() {
+                        switch_episode(fid);
+                    }
+                    true
+                }
                 "u" | "U" if !ev.repeat() => {
                     mine_current();
                     true
@@ -911,7 +1369,7 @@ pub fn PlayerPage(
                     .and_then(|w| w.document())
                     .and_then(|d| d.fullscreen_element())
                     .is_some();
-                is_fullscreen.set(in_fs);
+                is_fullscreen.try_set(in_fs);
             }) as Box<dyn FnMut(web_sys::Event)>);
             let doc_target: &web_sys::EventTarget = doc.as_ref();
             let _ = doc_target
@@ -922,7 +1380,7 @@ pub fn PlayerPage(
         on_cleanup(move || {
             if let Some(w) = web_sys::window() {
                 let t: &web_sys::EventTarget = w.as_ref();
-                key_cb_cleanup.with_value(|cb| {
+                let _ = key_cb_cleanup.try_with_value(|cb| {
                     let _ = t.remove_event_listener_with_callback_and_bool(
                         "keydown",
                         cb.as_ref().unchecked_ref(),
@@ -931,7 +1389,7 @@ pub fn PlayerPage(
                 });
                 if let (Some(doc), Some(fs_stored)) = (w.document(), fs_cb) {
                     let dt: &web_sys::EventTarget = doc.as_ref();
-                    fs_stored.with_value(|cb| {
+                    let _ = fs_stored.try_with_value(|cb| {
                         let _ = dt.remove_event_listener_with_callback(
                             "fullscreenchange",
                             cb.as_ref().unchecked_ref(),
@@ -953,17 +1411,21 @@ pub fn PlayerPage(
         jimaku_status.set(None);
         jimaku_selected_entry.set(None);
         jimaku_files.set(Vec::new());
+        jimaku_archive_source.set(None);
+        jimaku_archive_entries.set(Vec::new());
         leptos::task::spawn_local(async move {
             match api::search_jimaku(&q).await {
                 Ok(list) => {
                     if list.is_empty() {
-                        jimaku_status.set(Some("No entries matched on Jimaku.cc.".to_string()));
+                        jimaku_status.try_set(Some("No entries matched on Jimaku.cc.".to_string()));
                     }
-                    jimaku_entries.set(list);
+                    jimaku_entries.try_set(list);
                 }
-                Err(e) => jimaku_status.set(Some(e)),
+                Err(e) => {
+                    jimaku_status.try_set(Some(e));
+                }
             }
-            jimaku_busy.set(false);
+            jimaku_busy.try_set(false);
         });
     };
 
@@ -972,20 +1434,29 @@ pub fn PlayerPage(
         jimaku_selected_entry.set(Some(entry));
         jimaku_busy.set(true);
         jimaku_status.set(None);
+        jimaku_archive_source.set(None);
+        jimaku_archive_entries.set(Vec::new());
         let ep = jimaku_episode.get_untracked().trim().parse::<u32>().ok();
         leptos::task::spawn_local(async move {
             match api::fetch_jimaku_files(eid, ep).await {
-                Ok(files) => {
+                Ok(mut files) => {
+                    if files.is_empty() && ep.is_some() {
+                        files = api::fetch_jimaku_files(eid, None)
+                            .await
+                            .unwrap_or_default();
+                    }
                     if files.is_empty() {
-                        jimaku_status.set(Some(
+                        jimaku_status.try_set(Some(
                             "No subtitle files found for that entry/episode.".to_string(),
                         ));
                     }
-                    jimaku_files.set(files);
+                    jimaku_files.try_set(files);
                 }
-                Err(e) => jimaku_status.set(Some(e)),
+                Err(e) => {
+                    jimaku_status.try_set(Some(e));
+                }
             }
-            jimaku_busy.set(false);
+            jimaku_busy.try_set(false);
         });
     };
 
@@ -999,28 +1470,40 @@ pub fn PlayerPage(
         leptos::task::spawn_local(async move {
             match api::fetch_embedded_subtitles(info.torrent_id, fid, stream_idx).await {
                 Ok(resp) => {
-                    embedded_list.set(resp.available_tracks);
+                    embedded_list.try_set(resp.available_tracks);
                     if let Some(track) = resp.loaded_track {
-                        embedded_status.set(Some(format!(
+                        embedded_status.try_set(Some(format!(
                             "Loaded embedded subtitle track: {} ({} cues)",
                             track.label,
                             track.cues.len()
                         )));
-                        subtitle_track.set(Some(track));
-                        subtitles_enabled.set(true);
+                        subtitle_track.try_set(Some(track));
+                        subtitles_enabled.try_set(true);
                         send_heartbeat_now();
                     } else {
-                        embedded_status.set(Some(
+                        embedded_status.try_set(Some(
                             "Scanned stream. Select an embedded track below to extract."
                                 .to_string(),
                         ));
                     }
                 }
-                Err(e) => embedded_status.set(Some(e)),
+                Err(e) => {
+                    embedded_status.try_set(Some(e));
+                }
             }
-            embedded_busy.set(false);
+            embedded_busy.try_set(false);
         });
     };
+
+    let record_hovered_cue = {
+        let recent_cues = recent_cues.clone();
+        Callback::new(move |(cue, t_ms): (SubtitleCue, u64)| {
+            if let Ok(mut buf) = recent_cues.lock() {
+                record_recent_cue(&mut buf, cue, t_ms);
+            }
+        })
+    };
+    let mined_modal_all_anime = RwSignal::new(false);
 
     let on_local_file_change = move |ev: leptos::ev::Event| {
         let target: HtmlInputElement = event_target(&ev);
@@ -1109,73 +1592,56 @@ pub fn PlayerPage(
                             })
                         }}
 
+                        <Show when=move || { video_groups.get().len() > 1 }>
+                            <select
+                                class="select season-select"
+                                title="Select Season / Section"
+                                prop:value=move || active_group_key.get()
+                                on:change=move |ev| {
+                                    let el: HtmlElement = event_target(&ev);
+                                    let _ = el.blur();
+                                    let next_key = event_target_value(&ev);
+                                    if let Some(group) = video_groups.get_untracked().into_iter().find(|g| g.key == next_key) {
+                                        if let Some(first) = group.files.first() {
+                                            switch_episode(first.file_id);
+                                        }
+                                    }
+                                }
+                            >
+                                <For
+                                    each=move || video_groups.get()
+                                    key=|g| g.key.clone()
+                                    children=move |group| {
+                                        let label = format!("{} ({})", group.label, group.files.len());
+                                        view! {
+                                            <option value=group.key>{label}</option>
+                                        }
+                                    }
+                                />
+                            </select>
+                        </Show>
+
                         <Show when=move || {
-                            stream_info.get().map(|s| s.files.len() > 1).unwrap_or(false)
+                            active_group_files.get().len() > 1
+                                || stream_info.get().map(|s| s.files.len() > 1).unwrap_or(false)
                         }>
                             <select
                                 class="select file-select"
+                                title="Select Episode"
                                 prop:value=move || selected_file_id.get().to_string()
                                 on:change=move |ev| {
                                     let el: HtmlElement = event_target(&ev);
                                     let _ = el.blur();
                                     if let Ok(fid) = event_target_value(&ev).parse::<usize>() {
-                                        send_heartbeat_now();
-                                        let info_hash = stream_info
-                                            .get_untracked()
-                                            .map(|s| s.info_hash)
-                                            .unwrap_or_default();
-                                        let fname = stream_info
-                                            .get_untracked()
-                                            .and_then(|s| s.files.into_iter().find(|f| f.file_id == fid).map(|f| f.name))
-                                            .unwrap_or_default();
-                                        if let Some(ep) = parse_episode_number(&fname) {
-                                            jimaku_episode.set(ep.to_string());
-                                        }
-
-                                        selected_file_id.set(fid);
-                                        current_time.set(0.0);
-                                        pending_seek.set(None);
-                                        subtitle_track.set(None);
-                                        subtitle_offset_ms.set(0);
-                                        video_error.set(None);
-                                        last_auto_fetched_fid.set_value(None);
-
-                                        leptos::task::spawn_local(async move {
-                                            if !info_hash.is_empty() {
-                                                if let Ok(Some(saved)) = api::fetch_episode_session(&info_hash, fid).await {
-                                                    if selected_file_id.get_untracked() == fid {
-                                                        if saved.position_sec > 0.0 {
-                                                            pending_seek.set(Some(saved.position_sec));
-                                                            if let Some(v) = video_ref.get_untracked() {
-                                                                if v.ready_state() >= 1 {
-                                                                    v.set_current_time(saved.position_sec);
-                                                                    current_time.set(saved.position_sec);
-                                                                    pending_seek.set(None);
-                                                                }
-                                                            }
-                                                        }
-                                                        if let Some(sub) = saved.subtitle_track_data {
-                                                            subtitle_track.set(Some(sub));
-                                                            subtitle_offset_ms.set(saved.subtitle_offset_ms);
-                                                            subtitles_enabled.set(true);
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                            send_heartbeat_now();
-                                        });
+                                        switch_episode(fid);
                                     }
                                 }
                             >
                                 <For
-                                    each=move || stream_info.get().map(|s| s.files).unwrap_or_default()
+                                    each=move || active_group_files.get()
                                     key=|f| f.file_id
                                     children=move |file| {
-                                        let label = format!(
-                                            "{} ({})",
-                                            file.name,
-                                            format_bytes(file.length)
-                                        );
+                                        let label = short_episode_label(&file.name, file.length);
                                         view! {
                                             <option value=file.file_id.to_string()>{label}</option>
                                         }
@@ -1183,6 +1649,65 @@ pub fn PlayerPage(
                                 />
                             </select>
                         </Show>
+
+                        <button
+                            class="btn btn-ghost btn-sm"
+                            type="button"
+                            title="View vocabulary mined in this episode and anime"
+                            on:click=move |_| show_mined_modal.set(true)
+                        >
+                            <IconBookOpen size=14 />
+                            <span>{move || format!("Mined ({})", episode_mined_words.get().len())}</span>
+                        </button>
+
+                        <button
+                            class=move || if is_current_favourited.get() { "btn btn-secondary btn-sm" } else { "btn btn-ghost btn-sm" }
+                            type="button"
+                            title=move || if is_current_favourited.get() { "Remove from Favourites" } else { "Save anime to Favourites" }
+                            on:click=move |_| {
+                                let Some(info) = stream_info.get_untracked() else {
+                                    return;
+                                };
+                                let key = normalize_anime_group_key(&info.name);
+                                let existing_id = favourites
+                                    .get_untracked()
+                                    .into_iter()
+                                    .find(|f| f.anime_key == key)
+                                    .map(|f| f.id);
+                                if let Some(fid_del) = existing_id {
+                                    leptos::task::spawn_local(async move {
+                                        if api::delete_favourite(fid_del).await.is_ok() {
+                                            favourites.try_update(|list| list.retain(|f| f.id != fid_del));
+                                        }
+                                    });
+                                } else {
+                                    let mag = magnet_or_url.get_untracked();
+                                    let fallback_magnet = if mag.is_empty() {
+                                        format!("magnet:?xt=urn:btih:{}", info.info_hash)
+                                    } else {
+                                        mag
+                                    };
+                                    let req = UpsertFavouriteRequest {
+                                        torrent_title: info.name,
+                                        magnet_or_url: fallback_magnet,
+                                        tracker_id: None,
+                                        page_url: None,
+                                        size_formatted: None,
+                                    };
+                                    leptos::task::spawn_local(async move {
+                                        if let Ok(saved) = api::save_favourite(&req).await {
+                                            favourites.try_update(|list| {
+                                                list.retain(|f| f.anime_key != saved.anime_key);
+                                                list.insert(0, saved);
+                                            });
+                                        }
+                                    });
+                                }
+                            }
+                        >
+                            <IconHeart size=14 filled=is_current_favourited />
+                            <span>{move || if is_current_favourited.get() { "Saved" } else { "Favourite" }}</span>
+                        </button>
 
                         <button
                             class="btn btn-danger btn-sm"
@@ -1194,7 +1719,7 @@ pub fn PlayerPage(
                                     let tid = info.torrent_id;
                                     leptos::task::spawn_local(async move {
                                         let _ = api::stop_stream(tid).await;
-                                        launch.set(None);
+                                        launch.try_set(None);
                                         on_back_home.run(());
                                     });
                                 }
@@ -1232,40 +1757,64 @@ pub fn PlayerPage(
                             autoplay=true
                             on:click=move |_| toggle_play()
                             on:loadedmetadata=move |_| {
-                                if let Some(v) = video_ref.get_untracked() {
+                                if let Some(Some(v)) = video_ref.try_get_untracked() {
                                     let dur = v.duration();
                                     if dur.is_finite() && dur > 0.0 {
-                                        duration.set(dur);
+                                        duration.try_set(dur);
                                     }
-                                    let rate = playback_rate.get_untracked();
-                                    v.set_playback_rate(rate);
-                                    if let Some(seek_pos) = pending_seek.get_untracked() {
+                                    let rate = settings.get_untracked().general.default_playback_rate;
+                                    let cur_rate = playback_rate.try_get_untracked().unwrap_or(rate);
+                                    v.set_playback_rate(cur_rate);
+                                    if let Some(Some(seek_pos)) = pending_seek.try_get_untracked() {
                                         v.set_current_time(seek_pos);
-                                        current_time.set(seek_pos);
-                                        pending_seek.set(None);
+                                        current_time.try_set(seek_pos);
+                                        pending_seek.try_set(None);
+                                    }
+                                    if should_autoplay.try_get_untracked() == Some(true) && v.paused() {
+                                        let _ = v.play();
                                     }
                                 }
                             }
                             on:timeupdate=move |_| {
-                                if let Some(v) = video_ref.get_untracked() {
-                                    current_time.set(v.current_time());
+                                if let Some(Some(v)) = video_ref.try_get_untracked() {
+                                    current_time.try_set(v.current_time());
                                 }
                             }
                             on:play=move |_| {
-                                is_playing.set(true);
-                                is_buffering.set(false);
+                                is_playing.try_set(true);
+                                is_buffering.try_set(false);
+                                should_autoplay.try_set(false);
+                                episode_ended.try_set(false);
                                 bump_controls();
                                 send_heartbeat_now();
                             }
                             on:pause=move |_| {
-                                is_playing.set(false);
-                                controls_visible.set(true);
+                                is_playing.try_set(false);
+                                controls_visible.try_set(true);
                                 send_heartbeat_now();
                             }
-                            on:waiting=move |_| is_buffering.set(true)
-                            on:canplay=move |_| is_buffering.set(false)
+                            on:ended=move |_| {
+                                is_playing.try_set(false);
+                                should_autoplay.try_set(false);
+                                controls_visible.try_set(true);
+                                episode_ended.try_set(true);
+                                send_heartbeat_now();
+                            }
+                            on:waiting=move |_| {
+                                is_buffering.try_set(true);
+                            }
+                            on:canplay=move |_| {
+                                is_buffering.try_set(false);
+                                if should_autoplay.try_get_untracked() == Some(true) {
+                                    if let Some(Some(v)) = video_ref.try_get_untracked() {
+                                        if v.paused() {
+                                            let _ = v.play();
+                                        }
+                                    }
+                                }
+                            }
                             on:error=move |_| {
-                                video_error.set(Some(
+                                video_error.try_set(Some(
                                     "Browser could not decode this video container/codec directly (for example HEVC or non-MP4 audio in Firefox/Chrome), or the torrent stream timed out. Check codec compatibility or try another release.".to_string(),
                                 ));
                             }
@@ -1287,10 +1836,10 @@ pub fn PlayerPage(
                                 }
                                 on:mouseenter=move |_| {
                                     if settings.get_untracked().general.pause_on_subtitle_hover {
-                                        if let Some(v) = video_ref.get_untracked() {
+                                        if let Some(Some(v)) = video_ref.try_get_untracked() {
                                             if !v.paused() {
                                                 let _ = v.pause();
-                                                is_playing.set(false);
+                                                is_playing.try_set(false);
                                             }
                                         }
                                     }
@@ -1306,7 +1855,9 @@ pub fn PlayerPage(
                                                 class="miiru-subtitle-line"
                                                 style=move || settings.get().subtitles.line_css()
                                                 on:mouseenter=move |_| {
-                                                    last_hovered_cue.set(Some(cue_hover.clone()));
+                                                    let t_ms = (current_time.try_get_untracked().unwrap_or(0.0) * 1000.0).round().max(0.0) as u64;
+                                                    last_hovered_cue.try_set(Some(cue_hover.clone()));
+                                                    let _ = record_hovered_cue.try_run((cue_hover.clone(), t_ms));
                                                 }
                                             >
                                                 {cue.text}
@@ -1317,15 +1868,123 @@ pub fn PlayerPage(
                             </div>
                         </Show>
 
+                        <Show when=move || episode_ended.get()>
+                            <div
+                                class="episode-end-overlay"
+                                on:click=move |ev| ev.stop_propagation()
+                            >
+                                <div class="episode-end-card card">
+                                    <div class="episode-end-header">
+                                        <div>
+                                            <span class="badge badge-accent">"Episode Complete"</span>
+                                            <h3>{move || active_file_name.get()}</h3>
+                                        </div>
+                                        <button
+                                            type="button"
+                                            class="btn btn-ghost btn-sm"
+                                            on:click=move |_| episode_ended.set(false)
+                                        >
+                                            "Close"
+                                        </button>
+                                    </div>
+
+                                    <div class="episode-end-actions">
+                                        {move || {
+                                            next_episode_fid.get().map(|next_fid| {
+                                                view! {
+                                                    <button
+                                                        type="button"
+                                                        class="btn btn-primary"
+                                                        on:click=move |_| switch_episode(next_fid)
+                                                    >
+                                                        <IconSkipForward size=15 />
+                                                        <span>"Next Episode"</span>
+                                                    </button>
+                                                }
+                                            })
+                                        }}
+                                        <button
+                                            type="button"
+                                            class="btn btn-secondary"
+                                            on:click=move |_| {
+                                                episode_ended.set(false);
+                                                seek_to(0.0);
+                                                if let Some(Some(v)) = video_ref.try_get_untracked() {
+                                                    let _ = v.play();
+                                                }
+                                            }
+                                        >
+                                            <IconRotateCcw size=15 />
+                                            <span>"Replay Episode"</span>
+                                        </button>
+                                    </div>
+
+                                    <div class="episode-end-mined">
+                                        <h4>
+                                            {move || format!("Words Mined in This Episode ({})", episode_mined_words.get().len())}
+                                        </h4>
+                                        <Show
+                                            when=move || !episode_mined_words.get().is_empty()
+                                            fallback=move || view! {
+                                                <p class="text-sub">
+                                                    "No words mined during this episode yet."
+                                                </p>
+                                            }
+                                        >
+                                            <div class="mined-words-list">
+                                                <For
+                                                    each=move || episode_mined_words.get()
+                                                    key=|w| w.id
+                                                    children=move |item| {
+                                                        let seek_sec = item.timestamp_ms as f64 / 1000.0;
+                                                        let ts = format_duration_sec(seek_sec);
+                                                        view! {
+                                                            <div class="mined-word-item">
+                                                                <div class="mined-word-top">
+                                                                    <button
+                                                                        type="button"
+                                                                        class="btn btn-ghost btn-sm"
+                                                                        title="Jump to this line in the video"
+                                                                        on:click=move |_| {
+                                                                            episode_ended.set(false);
+                                                                            seek_to(seek_sec);
+                                                                            if let Some(Some(v)) = video_ref.try_get_untracked() {
+                                                                                let _ = v.play();
+                                                                            }
+                                                                        }
+                                                                    >
+                                                                        {ts}
+                                                                    </button>
+                                                                    <div class="mined-word-head">
+                                                                        <strong>{item.word.clone()}</strong>
+                                                                        {item.reading.clone().map(|r| view! {
+                                                                            <span class="mined-word-reading">{format!(" ({r})")}</span>
+                                                                        })}
+                                                                    </div>
+                                                                </div>
+                                                                {(!item.sentence.trim().is_empty()).then(|| view! {
+                                                                    <div class="mined-word-sentence">{item.sentence.clone()}</div>
+                                                                })}
+                                                            </div>
+                                                        }
+                                                    }
+                                                />
+                                            </div>
+                                        </Show>
+                                    </div>
+                                </div>
+                            </div>
+                        </Show>
+
                         <div
                             class="miiru-controls"
                             on:mouseenter=move |_| {
-                                is_hovering_controls.set(true);
+                                is_hovering_controls.try_set(true);
                                 bump_controls();
                             }
                             on:mouseleave=move |_| {
-                                is_hovering_controls.set(false);
-                                last_activity_ms.set_value(js_sys::Date::now());
+                                is_hovering_controls.try_set(false);
+                                bump_controls();
                             }
                         >
                             <div class="scrubber-row">
@@ -1370,6 +2029,35 @@ pub fn PlayerPage(
                                         >
                                             <IconPause size=16 />
                                         </Show>
+                                    </button>
+
+                                    <button
+                                        class="ctrl-btn ctrl-icon"
+                                        type="button"
+                                        title="Previous Episode (P)"
+                                        disabled=move || prev_episode_fid.get().is_none()
+                                        on:click=move |_| {
+                                            bump_controls();
+                                            if let Some(fid) = prev_episode_fid.get_untracked() {
+                                                switch_episode(fid);
+                                            }
+                                        }
+                                    >
+                                        <IconSkipBack size=15 />
+                                    </button>
+                                    <button
+                                        class="ctrl-btn ctrl-icon"
+                                        type="button"
+                                        title="Next Episode (N)"
+                                        disabled=move || next_episode_fid.get().is_none()
+                                        on:click=move |_| {
+                                            bump_controls();
+                                            if let Some(fid) = next_episode_fid.get_untracked() {
+                                                switch_episode(fid);
+                                            }
+                                        }
+                                    >
+                                        <IconSkipForward size=15 />
                                     </button>
 
                                     <Show when=move || settings.get().general.show_seek_buttons>
@@ -1419,7 +2107,7 @@ pub fn PlayerPage(
                                         title="Previous Subtitle Cue (A)"
                                         on:click=move |_| jump_cue(-1)
                                     >
-                                        <IconSkipBack size=15 />
+                                        <IconChevronLeft size=16 />
                                     </button>
                                     <button
                                         class="ctrl-btn ctrl-icon"
@@ -1427,7 +2115,7 @@ pub fn PlayerPage(
                                         title="Next Subtitle Cue (D)"
                                         on:click=move |_| jump_cue(1)
                                     >
-                                        <IconSkipForward size=15 />
+                                        <IconChevronRight size=16 />
                                     </button>
 
                                     <button
@@ -1627,7 +2315,7 @@ pub fn PlayerPage(
                                                                 ev.prevent_default();
                                                             }
                                                         }
-                                                        on:click=move |_| mine_cue(cue.clone(), None)
+                                                        on:click=move |_| mine_cue(cue.clone(), None, None, false)
                                                     >
                                                         "Mine"
                                                     </button>
@@ -1796,38 +2484,86 @@ pub fn PlayerPage(
                                         each=move || jimaku_files.get()
                                         key=|f| f.url.clone()
                                         children=move |file| {
+                                            let file_browse = file.clone();
                                             let furl = file.url.clone();
                                             let fname = file.name.clone();
+                                            let is_zip = is_archive_filename(&fname);
                                             view! {
                                                 <div class="jimaku-file-row">
                                                     <span class="jimaku-file-name">{file.name.clone()}</span>
                                                     <span class="text-sub">{format_bytes(file.size)}</span>
+                                                    {is_zip.then(|| {
+                                                        let zip_file = file_browse.clone();
+                                                        view! {
+                                                            <button
+                                                                class="btn btn-secondary btn-sm"
+                                                                type="button"
+                                                                title="Open and choose any subtitle file inside this .zip pack"
+                                                                disabled=move || jimaku_archive_busy.get()
+                                                                on:click=move |_| {
+                                                                    let zf = zip_file.clone();
+                                                                    jimaku_archive_source.set(Some(zf.clone()));
+                                                                    jimaku_archive_entries.set(Vec::new());
+                                                                    jimaku_archive_filter.set(String::new());
+                                                                    jimaku_archive_busy.set(true);
+                                                                    jimaku_status.set(None);
+                                                                    leptos::task::spawn_local(async move {
+                                                                        match api::fetch_jimaku_archive_files(&zf.url, &zf.name).await {
+                                                                            Ok(entries) => {
+                                                                                jimaku_archive_entries.try_set(entries);
+                                                                            }
+                                                                            Err(e) => {
+                                                                                jimaku_status.try_set(Some(e));
+                                                                            }
+                                                                        }
+                                                                        jimaku_archive_busy.try_set(false);
+                                                                    });
+                                                                }
+                                                            >
+                                                                "Browse Pack"
+                                                            </button>
+                                                        }
+                                                    })}
                                                     <button
                                                         class="btn btn-primary btn-sm"
                                                         type="button"
                                                         on:click=move |_| {
                                                             let u = furl.clone();
                                                             let n = fname.clone();
+                                                            let ep = jimaku_episode.get_untracked().trim().parse::<u32>().ok();
+                                                            let cur_fname = active_file_name.get_untracked();
+                                                            let cur_season = parse_season_number(&cur_fname);
                                                             jimaku_busy.set(true);
                                                             leptos::task::spawn_local(async move {
-                                                                match api::download_jimaku_subtitle(&u, &n).await {
+                                                                match api::download_jimaku_subtitle_with_opts(
+                                                                    &u,
+                                                                    &n,
+                                                                    None,
+                                                                    ep,
+                                                                    cur_season,
+                                                                    Some(&cur_fname),
+                                                                )
+                                                                .await
+                                                                {
                                                                     Ok(track) => {
-                                                                        jimaku_status.set(Some(format!(
+                                                                        jimaku_status.try_set(Some(format!(
                                                                             "Loaded {} ({} cues)",
                                                                             track.label,
                                                                             track.cues.len()
                                                                         )));
-                                                                        subtitle_track.set(Some(track));
-                                                                        subtitles_enabled.set(true);
+                                                                        subtitle_track.try_set(Some(track));
+                                                                        subtitles_enabled.try_set(true);
                                                                         send_heartbeat_now();
                                                                     }
-                                                                    Err(e) => jimaku_status.set(Some(e)),
+                                                                    Err(e) => {
+                                                                        jimaku_status.try_set(Some(e));
+                                                                    }
                                                                 }
-                                                                jimaku_busy.set(false);
+                                                                jimaku_busy.try_set(false);
                                                             });
                                                         }
                                                     >
-                                                        "Load"
+                                                        {if is_zip { "Auto-Load Ep" } else { "Load" }}
                                                     </button>
                                                 </div>
                                             }
@@ -1835,6 +2571,121 @@ pub fn PlayerPage(
                                     />
                                 </div>
                             </div>
+
+                            {move || {
+                                jimaku_archive_source.get().map(|zip_src| {
+                                    let zip_url = zip_src.url.clone();
+                                    let zip_name = zip_src.name.clone();
+                                    view! {
+                                        <div class="archive-browser card">
+                                            <div class="section-header">
+                                                <div>
+                                                    <h4>{format!("Archive Contents: {}", zip_name)}</h4>
+                                                    <p class="text-sub">
+                                                        {move || {
+                                                            if jimaku_archive_busy.get() {
+                                                                "Extracting subtitle list from archive...".to_string()
+                                                            } else {
+                                                                format!("{} subtitle files inside pack — choose any file to load", jimaku_archive_entries.get().len())
+                                                            }
+                                                        }}
+                                                    </p>
+                                                </div>
+                                                <button
+                                                    type="button"
+                                                    class="btn btn-ghost btn-sm"
+                                                    on:click=move |_| {
+                                                        jimaku_archive_source.set(None);
+                                                        jimaku_archive_entries.set(Vec::new());
+                                                    }
+                                                >
+                                                    "Close"
+                                                </button>
+                                            </div>
+
+                                            <input
+                                                class="input"
+                                                type="text"
+                                                placeholder="Filter inside pack (e.g. S02, 05, WebRip)..."
+                                                prop:value=move || jimaku_archive_filter.get()
+                                                on:input=move |ev| jimaku_archive_filter.set(event_target_value(&ev))
+                                            />
+
+                                            <div class="archive-entry-list">
+                                                <For
+                                                    each=move || {
+                                                        let needle = jimaku_archive_filter.get().trim().to_ascii_lowercase();
+                                                        jimaku_archive_entries
+                                                            .get()
+                                                            .into_iter()
+                                                            .filter(|e| needle.is_empty() || e.path.to_ascii_lowercase().contains(&needle))
+                                                            .collect::<Vec<_>>()
+                                                    }
+                                                    key=|e| e.path.clone()
+                                                    children=move |entry| {
+                                                        let e_path = entry.path.clone();
+                                                        let u = zip_url.clone();
+                                                        let n = zip_name.clone();
+                                                        let tag = match (entry.season, entry.episode) {
+                                                            (Some(s), Some(ep)) => Some(format!("S{s:02} · Ep {ep:02}")),
+                                                            (None, Some(ep)) => Some(format!("Ep {ep:02}")),
+                                                            (Some(s), None) => Some(format!("Season {s}")),
+                                                            (None, None) => None,
+                                                        };
+                                                        view! {
+                                                            <div class="jimaku-file-row">
+                                                                {tag.map(|t| view! { <span class="badge badge-accent">{t}</span> })}
+                                                                <span class="jimaku-file-name">{entry.path.clone()}</span>
+                                                                <span class="text-sub">{format_bytes(entry.size)}</span>
+                                                                <button
+                                                                    type="button"
+                                                                    class="btn btn-primary btn-sm"
+                                                                    disabled=move || jimaku_busy.get()
+                                                                    on:click=move |_| {
+                                                                        let u2 = u.clone();
+                                                                        let n2 = n.clone();
+                                                                        let p2 = e_path.clone();
+                                                                        jimaku_busy.set(true);
+                                                                        leptos::task::spawn_local(async move {
+                                                                            match api::download_jimaku_subtitle_with_opts(
+                                                                                &u2,
+                                                                                &n2,
+                                                                                Some(&p2),
+                                                                                None,
+                                                                                None,
+                                                                                None,
+                                                                            )
+                                                                            .await
+                                                                            {
+                                                                                Ok(track) => {
+                                                                                    jimaku_status.try_set(Some(format!(
+                                                                                        "Loaded {} ({} cues)",
+                                                                                        track.label,
+                                                                                        track.cues.len()
+                                                                                    )));
+                                                                                    subtitle_track.try_set(Some(track));
+                                                                                    subtitles_enabled.try_set(true);
+                                                                                    send_heartbeat_now();
+                                                                                }
+                                                                                Err(e) => {
+                                                                                    jimaku_status.try_set(Some(e));
+                                                                                }
+                                                                            }
+                                                                            jimaku_busy.try_set(false);
+                                                                        });
+                                                                    }
+                                                                >
+                                                                    "Load"
+                                                                </button>
+                                                            </div>
+                                                        }
+                                                    }
+                                                />
+                                            </div>
+                                        </div>
+                                    }
+                                })
+                            }}
                         </div>
                     </Show>
 
@@ -1897,6 +2748,141 @@ pub fn PlayerPage(
                         </div>
                     </Show>
                 </section>
+
+                <Show when=move || show_mined_modal.get()>
+                    <div
+                        class="modal-backdrop"
+                        on:click=move |_| show_mined_modal.set(false)
+                    >
+                        <div
+                            class="modal-card card mined-modal-card"
+                            role="dialog"
+                            aria-modal="true"
+                            on:click=move |ev| ev.stop_propagation()
+                        >
+                            <div class="section-header">
+                                <div class="modal-header">
+                                    <IconBookOpen size=18 />
+                                    <h3>"Mined Vocabulary"</h3>
+                                </div>
+                                <div class="tab-strip">
+                                    <button
+                                        type="button"
+                                        class=move || if !mined_modal_all_anime.get() { "btn btn-primary btn-sm" } else { "btn btn-ghost btn-sm" }
+                                        on:click=move |_| mined_modal_all_anime.set(false)
+                                    >
+                                        {move || format!("This Episode ({})", episode_mined_words.get().len())}
+                                    </button>
+                                    <button
+                                        type="button"
+                                        class=move || if mined_modal_all_anime.get() { "btn btn-primary btn-sm" } else { "btn btn-ghost btn-sm" }
+                                        on:click=move |_| mined_modal_all_anime.set(true)
+                                    >
+                                        {move || format!("Whole Anime ({})", anime_mined_words.get().len())}
+                                    </button>
+                                    <button
+                                        type="button"
+                                        class="btn btn-ghost btn-sm"
+                                        on:click=move |_| show_mined_modal.set(false)
+                                    >
+                                        "Close"
+                                    </button>
+                                </div>
+                            </div>
+
+                            {move || {
+                                let list = if mined_modal_all_anime.get() {
+                                    anime_mined_words.get()
+                                } else {
+                                    episode_mined_words.get()
+                                };
+                                if list.is_empty() {
+                                    view! {
+                                        <p class="text-sub">
+                                            "No words mined here yet. Add a card with Yomitan or press U on any subtitle."
+                                        </p>
+                                    }.into_any()
+                                } else {
+                                    let cur_fid = selected_file_id.get();
+                                    let cur_hash = stream_info.get().map(|s| s.info_hash).unwrap_or_default();
+                                    view! {
+                                        <div class="mined-words-list">
+                                            <For
+                                                each=move || {
+                                                    if mined_modal_all_anime.get() {
+                                                        anime_mined_words.get()
+                                                    } else {
+                                                        episode_mined_words.get()
+                                                    }
+                                                }
+                                                key=|w| w.id
+                                                children=move |item| {
+                                                    let wid = item.id;
+                                                    let can_seek = item.info_hash == cur_hash && item.file_id == cur_fid;
+                                                    let seek_sec = item.timestamp_ms as f64 / 1000.0;
+                                                    let ts = format_duration_sec(seek_sec);
+                                                    let ep_tag = item
+                                                        .episode_number
+                                                        .map(|ep| format!("Ep {ep}"))
+                                                        .unwrap_or_else(|| "Episode".to_string());
+                                                    view! {
+                                                        <div class="mined-word-item">
+                                                            <div class="mined-word-top">
+                                                                <div class="mined-word-badges">
+                                                                    <span class="badge badge-accent">{ep_tag}</span>
+                                                                    {if can_seek {
+                                                                        view! {
+                                                                            <button
+                                                                                type="button"
+                                                                                class="btn btn-ghost btn-sm"
+                                                                                title="Jump to this moment in video"
+                                                                                on:click=move |_| {
+                                                                                    show_mined_modal.set(false);
+                                                                                    seek_to(seek_sec);
+                                                                                }
+                                                                            >
+                                                                                {ts}
+                                                                            </button>
+                                                                        }.into_any()
+                                                                    } else {
+                                                                        view! { <span class="badge badge-surface">{ts}</span> }.into_any()
+                                                                    }}
+                                                                </div>
+                                                                <button
+                                                                    type="button"
+                                                                    class="btn btn-ghost btn-sm"
+                                                                    title="Remove word from list"
+                                                                    on:click=move |_| {
+                                                                        leptos::task::spawn_local(async move {
+                                                                            if api::delete_mined_word(wid).await.is_ok() {
+                                                                                mined_words.try_update(|l| l.retain(|w| w.id != wid));
+                                                                            }
+                                                                        });
+                                                                    }
+                                                                >
+                                                                    <IconTrash2 size=13 />
+                                                                </button>
+                                                            </div>
+                                                            <div class="mined-word-head">
+                                                                <strong>{item.word.clone()}</strong>
+                                                                {item.reading.clone().map(|r| view! {
+                                                                    <span class="mined-word-reading">{format!(" ({r})")}</span>
+                                                                })}
+                                                            </div>
+                                                            {(!item.sentence.trim().is_empty()).then(|| view! {
+                                                                <div class="mined-word-sentence">{item.sentence.clone()}</div>
+                                                            })}
+                                                        </div>
+                                                    }
+                                                }
+                                            />
+                                        </div>
+                                    }.into_any()
+                                }
+                            }}
+                        </div>
+                    </div>
+                </Show>
             </Show>
         </div>
     }

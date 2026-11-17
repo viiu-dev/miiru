@@ -1,11 +1,13 @@
 use gloo_net::http::Request;
 use miiru_shared::mining::{
-    MiningCaptureRequest, MiningCaptureResponse, MiningCatalog, MiningCatalogRequest,
+    LatestAnkiNoteResponse, MiningCaptureRequest, MiningCaptureResponse, MiningCatalog,
+    MiningCatalogRequest,
 };
 use miiru_shared::{
     subtitles::SubtitleTrack, ActiveStreamInfo, AppSettings, EmbeddedSubtitlesResponse,
-    FlareSolverrConfig, FlareSolverrManageStatus, FlareSolverrTestResponse, JimakuEntry,
-    JimakuFile, JimakuTestResponse, PlaybackHeartbeat, StartStreamRequest, TorrentSearchResponse,
+    FavouriteRecord, FlareSolverrConfig, FlareSolverrManageStatus, FlareSolverrTestResponse,
+    JimakuEntry, JimakuFile, JimakuTestResponse, MinedWordRecord, PlaybackHeartbeat,
+    StartStreamRequest, SubtitleArchiveEntry, TorrentSearchResponse, UpsertFavouriteRequest,
     WatchSessionRecord,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -225,12 +227,47 @@ pub async fn fetch_jimaku_files(
     parse_json_response(resp).await
 }
 
-pub async fn download_jimaku_subtitle(url: &str, name: &str) -> Result<SubtitleTrack, String> {
+pub async fn fetch_jimaku_archive_files(
+    url: &str,
+    name: &str,
+) -> Result<Vec<SubtitleArchiveEntry>, String> {
     let endpoint = format!(
+        "/api/subtitles/jimaku/archive-files?url={}&name={}",
+        urlencoding::encode(url),
+        urlencoding::encode(name)
+    );
+    let resp = Request::get(&endpoint)
+        .send()
+        .await
+        .map_err(|e| format!("Network error: {e}"))?;
+    parse_json_response(resp).await
+}
+
+pub async fn download_jimaku_subtitle_with_opts(
+    url: &str,
+    name: &str,
+    archive_path: Option<&str>,
+    episode: Option<u32>,
+    season: Option<u32>,
+    context: Option<&str>,
+) -> Result<SubtitleTrack, String> {
+    let mut endpoint = format!(
         "/api/subtitles/jimaku/download?url={}&name={}",
         urlencoding::encode(url),
         urlencoding::encode(name)
     );
+    if let Some(p) = archive_path.filter(|s| !s.is_empty()) {
+        endpoint.push_str(&format!("&archive_path={}", urlencoding::encode(p)));
+    }
+    if let Some(ep) = episode {
+        endpoint.push_str(&format!("&episode={ep}"));
+    }
+    if let Some(s) = season {
+        endpoint.push_str(&format!("&season={s}"));
+    }
+    if let Some(ctx) = context.filter(|s| !s.is_empty()) {
+        endpoint.push_str(&format!("&context={}", urlencoding::encode(ctx)));
+    }
     let resp = Request::get(&endpoint)
         .send()
         .await
@@ -274,4 +311,81 @@ pub async fn fetch_mining_catalog(req: &MiningCatalogRequest) -> Result<MiningCa
         .await
         .map_err(|e| format!("Network error: {e}"))?;
     parse_json_response(resp).await
+}
+
+pub async fn fetch_latest_anki_note() -> Result<LatestAnkiNoteResponse, String> {
+    let resp = Request::get("/api/mining/latest")
+        .send()
+        .await
+        .map_err(|e| format!("Network error: {e}"))?;
+    parse_json_response(resp).await
+}
+
+pub async fn fetch_favourites() -> Result<Vec<FavouriteRecord>, String> {
+    let resp = Request::get("/api/favourites")
+        .send()
+        .await
+        .map_err(|e| format!("Network error: {e}"))?;
+    parse_json_response(resp).await
+}
+
+pub async fn save_favourite(req: &UpsertFavouriteRequest) -> Result<FavouriteRecord, String> {
+    let resp = Request::post("/api/favourites")
+        .json(req)
+        .map_err(|e| format!("Serialize error: {e}"))?
+        .send()
+        .await
+        .map_err(|e| format!("Network error: {e}"))?;
+    parse_json_response(resp).await
+}
+
+pub async fn delete_favourite(id: i64) -> Result<(), String> {
+    let url = format!("/api/favourites/{id}");
+    let resp = Request::delete(&url)
+        .send()
+        .await
+        .map_err(|e| format!("Network error: {e}"))?;
+    if !resp.ok() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    Ok(())
+}
+
+pub async fn fetch_mined_words(
+    anime_key: Option<&str>,
+    info_hash: Option<&str>,
+    file_id: Option<usize>,
+) -> Result<Vec<MinedWordRecord>, String> {
+    let mut params = Vec::new();
+    if let Some(k) = anime_key.filter(|s| !s.is_empty()) {
+        params.push(format!("anime_key={}", urlencoding::encode(k)));
+    }
+    if let Some(h) = info_hash.filter(|s| !s.is_empty()) {
+        params.push(format!("info_hash={}", urlencoding::encode(h)));
+    }
+    if let Some(fid) = file_id {
+        params.push(format!("file_id={fid}"));
+    }
+    let url = if params.is_empty() {
+        "/api/mining/words".to_string()
+    } else {
+        format!("/api/mining/words?{}", params.join("&"))
+    };
+    let resp = Request::get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("Network error: {e}"))?;
+    parse_json_response(resp).await
+}
+
+pub async fn delete_mined_word(id: i64) -> Result<(), String> {
+    let url = format!("/api/mining/words/{id}");
+    let resp = Request::delete(&url)
+        .send()
+        .await
+        .map_err(|e| format!("Network error: {e}"))?;
+    if !resp.ok() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    Ok(())
 }
