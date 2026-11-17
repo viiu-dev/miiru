@@ -223,6 +223,11 @@ impl StreamManager {
         Ok(response)
     }
 
+    pub(crate) fn file_url(&self, torrent_id: usize, file_id: usize) -> String {
+        let port = self.server_port.load(Ordering::Relaxed);
+        format!("http://127.0.0.1:{port}/api/stream/{torrent_id}/{file_id}")
+    }
+
     pub async fn extract_embedded_subtitles(
         &self,
         torrent_id: usize,
@@ -230,8 +235,7 @@ impl StreamManager {
         requested_stream_idx: Option<usize>,
         strip_ass_tags: bool,
     ) -> Result<EmbeddedSubtitlesResponse> {
-        let port = self.server_port.load(Ordering::Relaxed);
-        let stream_url = format!("http://127.0.0.1:{port}/api/stream/{torrent_id}/{file_id}");
+        let stream_url = self.file_url(torrent_id, file_id);
 
         let probe_out = tokio::time::timeout(
             Duration::from_secs(15),

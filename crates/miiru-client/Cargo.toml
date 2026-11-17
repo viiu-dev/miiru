@@ -25,6 +25,10 @@ version = "0.3"
 features = [
     "Window",
     "Document",
+    "DocumentFragment",
+    "Node",
+    "Range",
+    "Selection",
     "Element",
     "HtmlElement",
     "HtmlVideoElement",

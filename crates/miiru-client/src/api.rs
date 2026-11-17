@@ -1,9 +1,12 @@
 use gloo_net::http::Request;
+use miiru_shared::mining::{
+    MiningCaptureRequest, MiningCaptureResponse, MiningCatalog, MiningCatalogRequest,
+};
 use miiru_shared::{
     subtitles::SubtitleTrack, ActiveStreamInfo, AppSettings, EmbeddedSubtitlesResponse,
     FlareSolverrConfig, FlareSolverrManageStatus, FlareSolverrTestResponse, JimakuEntry,
-    JimakuFile, JimakuTestResponse, MiningCaptureRequest, MiningCaptureResponse, PlaybackHeartbeat,
-    StartStreamRequest, TorrentSearchResponse, WatchSessionRecord,
+    JimakuFile, JimakuTestResponse, PlaybackHeartbeat, StartStreamRequest, TorrentSearchResponse,
+    WatchSessionRecord,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
@@ -12,7 +15,9 @@ struct ApiErrorBody {
     error: String,
 }
 
-async fn parse_json_response<T: DeserializeOwned>(resp: gloo_net::http::Response) -> Result<T, String> {
+async fn parse_json_response<T: DeserializeOwned>(
+    resp: gloo_net::http::Response,
+) -> Result<T, String> {
     let status = resp.status();
     let text = resp
         .text()
@@ -133,7 +138,9 @@ pub async fn delete_watch_session(id: i64) -> Result<(), String> {
     Ok(())
 }
 
-pub async fn test_flaresolverr(cfg: &FlareSolverrConfig) -> Result<FlareSolverrTestResponse, String> {
+pub async fn test_flaresolverr(
+    cfg: &FlareSolverrConfig,
+) -> Result<FlareSolverrTestResponse, String> {
     let resp = Request::post("/api/flaresolverr/test")
         .json(cfg)
         .map_err(|e| format!("Serialize error: {e}"))?
@@ -247,11 +254,20 @@ pub async fn fetch_embedded_subtitles(
     parse_json_response(resp).await
 }
 
-#[allow(dead_code)]
 pub async fn request_mining_capture(
     req: &MiningCaptureRequest,
 ) -> Result<MiningCaptureResponse, String> {
     let resp = Request::post("/api/mining/capture")
+        .json(req)
+        .map_err(|e| format!("Serialize error: {e}"))?
+        .send()
+        .await
+        .map_err(|e| format!("Network error: {e}"))?;
+    parse_json_response(resp).await
+}
+
+pub async fn fetch_mining_catalog(req: &MiningCatalogRequest) -> Result<MiningCatalog, String> {
+    let resp = Request::post("/api/mining/catalog")
         .json(req)
         .map_err(|e| format!("Serialize error: {e}"))?
         .send()

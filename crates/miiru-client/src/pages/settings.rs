@@ -1,3 +1,5 @@
+mod mining;
+
 use leptos::{html, prelude::*};
 use miiru_shared::{
     theme::ThemeId, AppSettings, FlareSolverrManageStatus, TrackerConfig, TrackerKind,
@@ -9,7 +11,8 @@ use crate::{
     api,
     icons::{
         IconCaptions, IconCheck, IconDownload, IconEye, IconEyeOff, IconPalette, IconPlay,
-        IconPlus, IconRadio, IconRefreshCw, IconSliders, IconSquare, IconTrash2, IconUpload,
+        IconPlus, IconRadio, IconRefreshCw, IconSliders, IconSparkles, IconSquare, IconTrash2,
+        IconUpload,
     },
 };
 
@@ -19,6 +22,7 @@ pub enum SettingsTab {
     Trackers,
     Subtitles,
     General,
+    Mining,
     Backup,
 }
 
@@ -243,6 +247,14 @@ pub fn SettingsPage(
                         >
                             <IconSliders size=15 />
                             <span>"General & Player"</span>
+                        </button>
+                        <button
+                            type="button"
+                            class=move || if active_tab.get() == SettingsTab::Mining { "settings-tab active" } else { "settings-tab" }
+                            on:click=move |_| active_tab.set(SettingsTab::Mining)
+                        >
+                            <IconSparkles size=15 />
+                            <span>"Mining & Anki"</span>
                         </button>
                         <button
                             type="button"
@@ -1231,58 +1243,6 @@ pub fn SettingsPage(
                                     <span>"Auto-pause video when hovering over subtitle text (for Yomitan scanning)"</span>
                                 </label>
                             </div>
-                        </section>
-
-                        <section class="card">
-                            <h2 class="section-title">"Built-in Mining & AnkiConnect (Upcoming Milestone 2)"</h2>
-                            <p class="page-subtitle">
-                                "These preferences are persisted now as part of the asbplayer-style audio/screenshot mining architecture planned for the next milestone."
-                            </p>
-                            <div class="form-grid">
-                                <label class="field">
-                                    <span class="field-label">"AnkiConnect URL"</span>
-                                    <input
-                                        class="input"
-                                        type="text"
-                                        prop:value=move || settings.get().general.ankiconnect_url
-                                        on:input=move |ev| {
-                                            let v = event_target_value(&ev);
-                                            settings.update(|s| s.general.ankiconnect_url = v);
-                                        }
-                                    />
-                                </label>
-                                <label class="field">
-                                    <span class="field-label">"Audio Clip Padding (ms)"</span>
-                                    <input
-                                        class="input"
-                                        type="number"
-                                        min="0"
-                                        max="2000"
-                                        step="50"
-                                        prop:value=move || settings.get().general.mining_audio_padding_ms.to_string()
-                                        on:input=move |ev| {
-                                            if let Ok(v) = event_target_value(&ev).parse::<u64>() {
-                                                settings.update(|s| s.general.mining_audio_padding_ms = v);
-                                            }
-                                        }
-                                    />
-                                </label>
-                                <label class="field">
-                                    <span class="field-label">"Screenshot Format"</span>
-                                    <select
-                                        class="select"
-                                        prop:value=move || settings.get().general.mining_screenshot_format
-                                        on:change=move |ev| {
-                                            let v = event_target_value(&ev);
-                                            settings.update(|s| s.general.mining_screenshot_format = v);
-                                        }
-                                    >
-                                        <option value="webp">"WebP"</option>
-                                        <option value="jpg">"JPEG"</option>
-                                        <option value="png">"PNG"</option>
-                                    </select>
-                                </label>
-                            </div>
 
                             <div class="action-row">
                                 <button type="button" class="btn btn-primary" on:click=save_current>
@@ -1293,7 +1253,17 @@ pub fn SettingsPage(
                         </section>
                     </Show>
 
-                    // TAB 5: BACKUP & RESTORE
+                    // TAB 5: MINING & ANKI
+                    <Show when=move || active_tab.get() == SettingsTab::Mining>
+                        <mining::MiningSettingsPanel
+                            settings=settings
+                            on_save=Callback::new(move |_| {
+                                persist_settings(settings.get_untracked(), "Settings saved to server.");
+                            })
+                        />
+                    </Show>
+
+                    // TAB 6: BACKUP & RESTORE
                     <Show when=move || active_tab.get() == SettingsTab::Backup>
                         <section class="card">
                             <h2 class="section-title">"Backup & Restore Settings"</h2>

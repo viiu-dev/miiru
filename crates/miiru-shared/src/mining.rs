@@ -1,0 +1,87 @@
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MiningSettings {
+    pub deck: String,
+    pub model: String,
+    pub fields: BTreeMap<MiningField, FieldMapping>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MiningField {
+    Screenshot,
+    Audio,
+    Sentence,
+    Word,
+    Source,
+}
+
+impl MiningField {
+    pub const ALL: [Self; 5] = [
+        Self::Screenshot,
+        Self::Audio,
+        Self::Sentence,
+        Self::Word,
+        Self::Source,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Screenshot => "Screenshot",
+            Self::Audio => "Sentence audio",
+            Self::Sentence => "Sentence",
+            Self::Word => "Word",
+            Self::Source => "Source",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FieldMapping {
+    pub field: String,
+    pub overwrite: bool,
+}
+
+impl Default for FieldMapping {
+    fn default() -> Self {
+        Self {
+            field: String::new(),
+            overwrite: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MiningCatalogRequest {
+    pub url: String,
+    pub model: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MiningCatalog {
+    pub decks: Vec<String>,
+    pub models: Vec<String>,
+    pub fields: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MiningCaptureRequest {
+    pub torrent_id: usize,
+    pub file_id: usize,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub screenshot_ms: u64,
+    pub sentence: String,
+    pub word: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MiningCaptureResponse {
+    pub note_id: u64,
+    pub updated_fields: usize,
+}
