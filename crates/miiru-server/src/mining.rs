@@ -1,3 +1,6 @@
+#[allow(dead_code)]
+mod media;
+
 use miiru_shared::{MiningCaptureRequest, MiningCaptureResponse};
 
 /// Architecture stub for Milestone 2 (built-in asbplayer-style Anki audio/screenshot mining).
