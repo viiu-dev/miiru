@@ -1,6 +1,9 @@
-use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
-    Arc, Mutex,
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex,
+    },
 };
 
 use gloo_timers::future::TimeoutFuture;
@@ -10,10 +13,13 @@ use miiru_shared::{
     mining::MiningCaptureRequest,
     normalize_anime_group_key, parse_episode_number, parse_season_number, rank_jimaku_entries,
     rank_jimaku_files_with_season,
-    subtitles::{parse_subtitle_content, SubtitleCue, SubtitleTrack},
-    suggest_anime_search_queries, AppSettings, EmbeddedSubtitleInfo, FavouriteRecord, JimakuEntry,
-    JimakuFile, MinedWordRecord, PlaybackHeartbeat, SubtitleArchiveEntry, UpsertFavouriteRequest,
-    WatchSessionRecord,
+    subtitles::{
+        detect_op_ed_segments_for_duration, parse_subtitle_content, SkipKind, SubtitleCue,
+        SubtitleTrack,
+    },
+    should_fast_forward_silence, suggest_anime_search_queries, AppSettings, EmbeddedSubtitleInfo,
+    FavouriteRecord, JimakuEntry, JimakuFile, MinedWordRecord, PlaybackHeartbeat,
+    SubtitleArchiveEntry, UpsertFavouriteRequest, WatchSessionRecord,
 };
 use wasm_bindgen::{closure::Closure, JsCast};
 use web_sys::{FileReader, HtmlElement, HtmlInputElement};
@@ -22,9 +28,9 @@ use crate::{
     api,
     icons::{
         IconArrowLeft, IconBookOpen, IconCaptions, IconChevronLeft, IconChevronRight, IconHeart,
-        IconList, IconMaximize, IconMinimize, IconPause, IconPlay, IconRotateCcw, IconRotateCw,
-        IconSkipBack, IconSkipForward, IconSparkles, IconSquare, IconTrash2, IconVolume2,
-        IconVolumeX,
+        IconList, IconMaximize, IconMinimize, IconPause, IconPlay, IconRepeat, IconRotateCcw,
+        IconRotateCw, IconSkipBack, IconSkipForward, IconSparkles, IconSquare, IconTrash2,
+        IconVolume2, IconVolumeX,
     },
     pages::home::{format_duration_sec, PlayerLaunchState},
 };
@@ -42,6 +48,83 @@ fn suggest_anime_search_query(raw: &str) -> String {
         return cleaned;
     }
     raw.trim().to_string()
+}
+
+fn build_known_word_index(words: Vec<String>) -> Arc<BTreeMap<char, Vec<String>>> {
+    let mut grouped: BTreeMap<char, BTreeSet<String>> = BTreeMap::new();
+    for w in words {
+        let trimmed = w.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(first) = trimmed.chars().next() {
+            grouped.entry(first).or_default().insert(trimmed.to_string());
+        }
+    }
+    let mut index = BTreeMap::new();
+    for (ch, set) in grouped {
+        let mut bucket: Vec<String> = set.into_iter().collect();
+        bucket.sort_unstable_by(|a, b| b.chars().count().cmp(&a.chars().count()).then_with(|| a.cmp(b)));
+        index.insert(ch, bucket);
+    }
+    Arc::new(index)
+}
+
+fn split_known_segments(text: &str, index: &BTreeMap<char, Vec<String>>) -> Vec<(String, bool)> {
+    if index.is_empty() || text.is_empty() {
+        return vec![(text.to_string(), false)];
+    }
+    let mut segments = Vec::new();
+    let mut plain = String::new();
+    let mut byte_idx = 0usize;
+
+    while byte_idx < text.len() {
+        let rest = &text[byte_idx..];
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        let mut matched: Option<&str> = None;
+        if let Some(candidates) = index.get(&ch) {
+            for cand in candidates {
+                if rest.starts_with(cand.as_str()) {
+                    matched = Some(cand.as_str());
+                    break;
+                }
+            }
+        }
+        if let Some(hit) = matched {
+            if !plain.is_empty() {
+                segments.push((std::mem::take(&mut plain), false));
+            }
+            segments.push((hit.to_string(), true));
+            byte_idx += hit.len();
+        } else {
+            plain.push(ch);
+            byte_idx += ch.len_utf8();
+        }
+    }
+    if !plain.is_empty() {
+        segments.push((plain, false));
+    }
+    segments
+}
+
+fn render_highlighted_text(text: &str, index: Option<&BTreeMap<char, Vec<String>>>) -> AnyView {
+    let Some(idx) = index.filter(|m| !m.is_empty()) else {
+        return text.to_string().into_any();
+    };
+    let segments = split_known_segments(text, idx);
+    segments
+        .into_iter()
+        .map(|(seg, known)| {
+            if known {
+                view! { <span class="sub-known-word">{seg}</span> }.into_any()
+            } else {
+                view! { <span>{seg}</span> }.into_any()
+            }
+        })
+        .collect_view()
+        .into_any()
 }
 
 fn short_episode_label(name: &str, len_bytes: u64) -> String {
@@ -292,6 +375,38 @@ pub fn PlayerPage(
     let sub_drawer_tab = RwSignal::new(SubtitleDrawerTab::Jimaku);
     let show_transcript = RwSignal::new(false);
     let last_hovered_cue = RwSignal::new(Option::<SubtitleCue>::None);
+    let loop_cue = RwSignal::new(Option::<SubtitleCue>::None);
+    let silence_ff_active = RwSignal::new(false);
+    let dismissed_op_skip = RwSignal::new(false);
+    let dismissed_ed_skip = RwSignal::new(false);
+    let known_anki_raw_words = RwSignal::new(Vec::<String>::new());
+    let anki_words_loaded = Arc::new(AtomicBool::new(false));
+    {
+        let anki_words_loaded = anki_words_loaded.clone();
+        Effect::new(move |_| {
+            let enabled = settings.get().mining.highlight_mined_words;
+            if enabled && !anki_words_loaded.swap(true, Ordering::Relaxed) {
+                leptos::task::spawn_local(async move {
+                    if let Ok(words) = api::fetch_known_anki_words().await {
+                        known_anki_raw_words.try_set(words);
+                    }
+                });
+            }
+        });
+    }
+    let known_word_index = Memo::new(move |_| -> Arc<BTreeMap<char, Vec<String>>> {
+        if !settings.get().mining.highlight_mined_words {
+            return Arc::new(BTreeMap::new());
+        }
+        let mut all = known_anki_raw_words.get();
+        for w in mined_words.get() {
+            let trimmed = w.word.trim();
+            if !trimmed.is_empty() && trimmed.chars().count() <= 28 {
+                all.push(trimmed.to_string());
+            }
+        }
+        build_known_word_index(all)
+    });
 
     // Jimaku search state
     let default_search = initial
@@ -542,6 +657,137 @@ pub fn PlayerPage(
         let center_offset = (container_html.client_height() / 2) - (cue_html.client_height() / 2);
         let desired_scroll = (rel_top - center_offset).max(0);
         container_el.set_scroll_top(desired_scroll);
+    });
+
+    let detected_skip_segments = Memo::new(move |_| {
+        let Some(track) = subtitle_track.get() else {
+            return Vec::new();
+        };
+        let dur_ms = (duration.get() * 1000.0).round().max(0.0) as u64;
+        detect_op_ed_segments_for_duration(&track, dur_ms)
+    });
+
+    // Returns (kind, target_seek_ms, is_fallback_estimate) when an OP/ED skip modal should show on the left
+    let active_skip_overlay = Memo::new(move |_| -> Option<(SkipKind, u64, bool)> {
+        if episode_ended.get() {
+            return None;
+        }
+        let now_ms = (current_time.get() * 1000.0).round().max(0.0) as u64;
+        let offset = subtitle_offset_ms.get();
+        let dur_ms = (duration.get() * 1000.0).round().max(0.0) as u64;
+        let segments = detected_skip_segments.get();
+
+        let mut has_op = false;
+        let mut has_ed = false;
+        for seg in &segments {
+            match seg.kind {
+                SkipKind::Opening => has_op = true,
+                SkipKind::Ending => has_ed = true,
+            }
+            let start_m = cue_media_time(seg.start_ms, offset);
+            let end_m = cue_media_time(seg.end_ms, offset);
+            let dismissed = match seg.kind {
+                SkipKind::Opening => dismissed_op_skip.get(),
+                SkipKind::Ending => dismissed_ed_skip.get(),
+            };
+            if !dismissed && now_ms >= start_m && now_ms + 1500 < end_m {
+                return Some((seg.kind, end_m, false));
+            }
+        }
+
+        if dur_ms >= 600_000 {
+            if !has_op
+                && !dismissed_op_skip.get()
+                && now_ms >= 10_000
+                && now_ms <= 200_000
+            {
+                let target = (now_ms + 85_000).min(dur_ms.saturating_sub(5_000));
+                return Some((SkipKind::Opening, target, true));
+            }
+            if !has_ed
+                && !dismissed_ed_skip.get()
+                && now_ms >= dur_ms.saturating_sub(125_000)
+                && now_ms + 12_000 < dur_ms
+            {
+                let target = dur_ms.saturating_sub(4_000);
+                return Some((SkipKind::Ending, target, true));
+            }
+        }
+        None
+    });
+
+    let enforce_loop_and_silence_ff_cb = Callback::new(move |()| {
+        let Some(Some(v)) = video_ref.try_get_untracked() else {
+            return;
+        };
+        let cur_sec = v.current_time();
+        current_time.try_set(cur_sec);
+        let offset = subtitle_offset_ms.try_get_untracked().unwrap_or(0);
+
+        // Enforce active single-cue loop
+        if let Some(lc) = loop_cue.try_get_untracked().flatten() {
+            if !v.paused() {
+                let start_sec = cue_media_time(lc.start_ms, offset) as f64 / 1000.0;
+                let end_sec = cue_media_time(lc.end_ms, offset) as f64 / 1000.0;
+                if cur_sec >= (end_sec - 0.04).max(start_sec)
+                    || cur_sec + 0.15 < start_sec
+                {
+                    v.set_current_time(start_sec);
+                    current_time.try_set(start_sec);
+                }
+            }
+        }
+
+        // Enforce fast-forward over long non-dialogue gaps, returning to normal speed 300ms before next cue
+        let gen_cfg = settings.get_untracked().general;
+        let base_rate = playback_rate
+            .try_get_untracked()
+            .unwrap_or(gen_cfg.default_playback_rate);
+        let is_looping = loop_cue
+            .try_get_untracked()
+            .flatten()
+            .is_some();
+
+        let should_ff = !v.paused()
+            && !is_looping
+            && gen_cfg.auto_fast_forward_silence
+            && subtitle_track
+                .try_get_untracked()
+                .flatten()
+                .is_some_and(|track| {
+                    let cur_media_ms = (cur_sec * 1000.0).round().max(0.0) as u64;
+                    let dur_val = duration.try_get_untracked().unwrap_or(0.0);
+                    let dur_ms = if dur_val.is_finite() && dur_val > 0.0 {
+                        (dur_val * 1000.0).round() as u64
+                    } else {
+                        0
+                    };
+                    should_fast_forward_silence(
+                        &track.cues,
+                        cur_media_ms,
+                        offset,
+                        dur_ms,
+                        gen_cfg.fast_forward_min_gap_ms,
+                        300,
+                    )
+                });
+
+        if should_ff {
+            let target_rate = gen_cfg.fast_forward_silence_rate.clamp(1.1, 4.0);
+            if (v.playback_rate() - target_rate).abs() > 0.02 {
+                v.set_playback_rate(target_rate);
+            }
+            if silence_ff_active.try_get_untracked() != Some(true) {
+                silence_ff_active.try_set(true);
+            }
+        } else {
+            if (v.playback_rate() - base_rate).abs() > 0.02 {
+                v.set_playback_rate(base_rate);
+            }
+            if silence_ff_active.try_get_untracked() == Some(true) {
+                silence_ff_active.try_set(false);
+            }
+        }
     });
 
     let send_heartbeat_now = move || {
@@ -905,10 +1151,11 @@ pub fn PlayerPage(
         }
     };
 
-    // Background polling loop:
-    // - Every 500ms: check controls auto-hide timeout
-    // - Every ~1000ms: check AnkiConnect for newly created Yomitan notes if auto_update_new_notes is on
-    // - Every 2500ms: poll torrent swarm status + send server playback heartbeat
+    // Background polling loop (125ms tick):
+    // - Every 125ms: enforce cue loop & non-dialogue fast-forward timing precision
+    // - Every 500ms (ticks % 4): check controls auto-hide timeout
+    // - Every 1000ms (ticks % 8): check AnkiConnect for newly created Yomitan notes if auto_update_new_notes is on
+    // - Every 2500ms (ticks % 20): poll torrent swarm status + send server playback heartbeat
     let alive = Arc::new(AtomicBool::new(true));
     {
         let alive_bg = alive.clone();
@@ -918,31 +1165,35 @@ pub fn PlayerPage(
         leptos::task::spawn_local(async move {
             let mut ticks = 0u64;
             while alive_bg.load(Ordering::Relaxed) {
-                TimeoutFuture::new(500).await;
+                TimeoutFuture::new(125).await;
                 if !alive_bg.load(Ordering::Relaxed) || stream_info.is_disposed() {
                     break;
                 }
                 ticks += 1;
 
+                let _ = enforce_loop_and_silence_ff_cb.try_run(());
+
                 // Auto-hide controls after configured inactivity when playing
-                let gen_cfg = settings.get_untracked().general;
-                let playing_now = is_playing.try_get_untracked().unwrap_or(false);
-                let hovering_now = is_hovering_controls.try_get_untracked().unwrap_or(false);
-                if gen_cfg.auto_hide_controls && playing_now && !hovering_now {
-                    let now_ms = js_sys::Date::now() as u64;
-                    let elapsed_ms = now_ms.saturating_sub(last_activity_bg.load(Ordering::Relaxed));
-                    let limit_ms = (gen_cfg.controls_hide_timeout_sec.max(1) as u64) * 1000;
-                    if elapsed_ms >= limit_ms && controls_visible.try_get_untracked() == Some(true)
-                    {
-                        controls_visible.try_set(false);
-                    }
-                } else if !playing_now || !gen_cfg.auto_hide_controls {
-                    if controls_visible.try_get_untracked() == Some(false) {
-                        controls_visible.try_set(true);
+                if ticks % 4 == 0 {
+                    let gen_cfg = settings.get_untracked().general;
+                    let playing_now = is_playing.try_get_untracked().unwrap_or(false);
+                    let hovering_now = is_hovering_controls.try_get_untracked().unwrap_or(false);
+                    if gen_cfg.auto_hide_controls && playing_now && !hovering_now {
+                        let now_ms = js_sys::Date::now() as u64;
+                        let elapsed_ms = now_ms.saturating_sub(last_activity_bg.load(Ordering::Relaxed));
+                        let limit_ms = (gen_cfg.controls_hide_timeout_sec.max(1) as u64) * 1000;
+                        if elapsed_ms >= limit_ms && controls_visible.try_get_untracked() == Some(true)
+                        {
+                            controls_visible.try_set(false);
+                        }
+                    } else if !playing_now || !gen_cfg.auto_hide_controls {
+                        if controls_visible.try_get_untracked() == Some(false) {
+                            controls_visible.try_set(true);
+                        }
                     }
                 }
 
-                if ticks % 2 == 0 {
+                if ticks % 8 == 0 {
                     let mining_cfg = settings.get_untracked().mining;
                     let has_mappings = mining_cfg.fields.values().any(|m| !m.field.is_empty());
                     if mining_cfg.auto_update_new_notes
@@ -1019,7 +1270,7 @@ pub fn PlayerPage(
                     }
                 }
 
-                if ticks % 5 == 0 {
+                if ticks % 20 == 0 {
                     if let Some(Some(info)) = stream_info.try_get_untracked() {
                         if let Ok(updated) = api::fetch_stream_status(info.torrent_id).await {
                             if stream_info.is_disposed() {
@@ -1132,6 +1383,134 @@ pub fn PlayerPage(
         }
     };
 
+    let replay_previous_cue = move || {
+        bump_controls();
+        let Some(track) = subtitle_track.get_untracked() else {
+            return;
+        };
+        if track.cues.is_empty() {
+            return;
+        }
+        let target_cue = if let Some(lc) = loop_cue.try_get_untracked().flatten() {
+            Some(lc)
+        } else {
+            let now_ms = ((current_time.get_untracked() * 1000.0).round() as i64
+                + subtitle_offset_ms.get_untracked())
+            .max(0) as u64;
+            track
+                .cues
+                .iter()
+                .rev()
+                .find(|c| c.start_ms + 350 < now_ms)
+                .or_else(|| track.cues.first())
+                .cloned()
+        };
+        if let Some(cue) = target_cue {
+            let offset = subtitle_offset_ms.get_untracked();
+            let target_sec = cue_media_time(cue.start_ms, offset) as f64 / 1000.0;
+            seek_to(target_sec);
+            if let Some(Some(v)) = video_ref.try_get_untracked() {
+                if v.paused() {
+                    let _ = v.play();
+                    is_playing.try_set(true);
+                }
+            }
+        }
+    };
+
+    let toggle_loop_cue = move || {
+        bump_controls();
+        if loop_cue.try_get_untracked().flatten().is_some() {
+            loop_cue.try_set(None);
+            let _ = show_mining_toast.try_run((true, "Cue loop stopped.".into()));
+            return;
+        }
+        let Some(track) = subtitle_track.try_get_untracked().flatten() else {
+            return;
+        };
+        if track.cues.is_empty() {
+            return;
+        }
+        let offset = subtitle_offset_ms.try_get_untracked().unwrap_or(0);
+        let now_ms = ((current_time.try_get_untracked().unwrap_or(0.0) * 1000.0).round() as i64
+            + offset)
+            .max(0) as u64;
+
+        let target = active_cues
+            .try_get_untracked()
+            .unwrap_or_default()
+            .into_iter()
+            .next()
+            .or_else(|| {
+                track
+                    .cues
+                    .iter()
+                    .rev()
+                    .find(|c| c.start_ms <= now_ms)
+                    .cloned()
+            })
+            .or_else(|| track.cues.first().cloned());
+
+        if let Some(cue) = target {
+            let start_sec = cue_media_time(cue.start_ms, offset) as f64 / 1000.0;
+            let end_sec = cue_media_time(cue.end_ms, offset) as f64 / 1000.0;
+            loop_cue.try_set(Some(cue));
+            let cur = current_time.try_get_untracked().unwrap_or(0.0);
+            if cur < start_sec || cur >= end_sec {
+                seek_to(start_sec);
+            }
+            if let Some(Some(v)) = video_ref.try_get_untracked() {
+                if v.paused() {
+                    let _ = v.play();
+                    is_playing.try_set(true);
+                }
+            }
+        }
+    };
+
+    let sync_cue_to_current_time = move |cue_start_ms: u64| {
+        bump_controls();
+        let cur_ms = (current_time.try_get_untracked().unwrap_or(0.0) * 1000.0)
+            .round()
+            .max(0.0) as i64;
+        let new_offset = cue_start_ms as i64 - cur_ms;
+        subtitle_offset_ms.try_set(new_offset);
+        send_heartbeat_now();
+        let _ = show_mining_toast.try_run((
+            true,
+            format!("Subtitle offset synced ({:+.2}s).", new_offset as f64 / 1000.0),
+        ));
+    };
+
+    let sync_current_or_nearest_cue = move || {
+        let Some(track) = subtitle_track.try_get_untracked().flatten() else {
+            return;
+        };
+        if track.cues.is_empty() {
+            return;
+        }
+        let cur_ms = (current_time.try_get_untracked().unwrap_or(0.0) * 1000.0)
+            .round()
+            .max(0.0) as i64;
+        let old_offset = subtitle_offset_ms.try_get_untracked().unwrap_or(0);
+        let adjusted_ms = (cur_ms + old_offset).max(0) as u64;
+        let candidate = active_cues
+            .try_get_untracked()
+            .unwrap_or_default()
+            .into_iter()
+            .next()
+            .or_else(|| {
+                track
+                    .cues
+                    .iter()
+                    .min_by_key(|c| c.start_ms.abs_diff(adjusted_ms))
+                    .cloned()
+            });
+        if let Some(cue) = candidate {
+            sync_cue_to_current_time(cue.start_ms);
+        }
+    };
+
     let toggle_mute = move || {
         bump_controls();
         if let Some(v) = video_ref.get_untracked() {
@@ -1173,8 +1552,12 @@ pub fn PlayerPage(
     let switch_ep_cb = {
         let last_auto_fetched_fid = last_auto_fetched_fid.clone();
         let recent_cues = recent_cues.clone();
-        Callback::new(move |fid: usize| {
+        Callback::new(move |(fid, explicit_seek): (usize, Option<f64>)| {
             if selected_file_id.try_get_untracked() == Some(fid) {
+                if let Some(sec) = explicit_seek {
+                    episode_ended.try_set(false);
+                    seek_to(sec);
+                }
                 return;
             }
             send_heartbeat_now();
@@ -1195,10 +1578,14 @@ pub fn PlayerPage(
             episode_ended.try_set(false);
             should_autoplay.try_set(true);
             show_mined_modal.try_set(false);
+            loop_cue.try_set(None);
+            silence_ff_active.try_set(false);
+            dismissed_op_skip.try_set(false);
+            dismissed_ed_skip.try_set(false);
             selected_file_id.try_set(fid);
-            current_time.try_set(0.0);
+            current_time.try_set(explicit_seek.unwrap_or(0.0));
             duration.try_set(0.0);
-            pending_seek.try_set(None);
+            pending_seek.try_set(explicit_seek);
             subtitle_track.try_set(None);
             subtitle_offset_ms.try_set(0);
             video_error.try_set(None);
@@ -1219,15 +1606,17 @@ pub fn PlayerPage(
                 if !info_hash.is_empty() {
                     if let Ok(Some(saved)) = api::fetch_episode_session(&info_hash, fid).await {
                         if selected_file_id.try_get_untracked() == Some(fid) {
-                            let near_end = saved.duration_sec > 10.0
-                                && saved.position_sec >= (saved.duration_sec - 5.0).max(0.0);
-                            if saved.position_sec > 0.0 && !near_end {
-                                pending_seek.try_set(Some(saved.position_sec));
-                                if let Some(Some(v)) = video_ref.try_get_untracked() {
-                                    if v.ready_state() >= 1 {
-                                        v.set_current_time(saved.position_sec);
-                                        current_time.try_set(saved.position_sec);
-                                        pending_seek.try_set(None);
+                            if explicit_seek.is_none() {
+                                let near_end = saved.duration_sec > 10.0
+                                    && saved.position_sec >= (saved.duration_sec - 5.0).max(0.0);
+                                if saved.position_sec > 0.0 && !near_end {
+                                    pending_seek.try_set(Some(saved.position_sec));
+                                    if let Some(Some(v)) = video_ref.try_get_untracked() {
+                                        if v.ready_state() >= 1 {
+                                            v.set_current_time(saved.position_sec);
+                                            current_time.try_set(saved.position_sec);
+                                            pending_seek.try_set(None);
+                                        }
                                     }
                                 }
                             }
@@ -1252,8 +1641,11 @@ pub fn PlayerPage(
             });
         })
     };
+    let switch_episode_at = move |fid: usize, seek_sec: Option<f64>| {
+        let _ = switch_ep_cb.try_run((fid, seek_sec));
+    };
     let switch_episode = move |fid: usize| {
-        let _ = switch_ep_cb.try_run(fid);
+        let _ = switch_ep_cb.try_run((fid, None));
     };
 
     // Global window keydown listener (capture phase) & document fullscreenchange listener
@@ -1292,6 +1684,9 @@ pub fn PlayerPage(
             let step = settings.get_untracked().general.step_seconds;
             let handled = match ev.key().as_str() {
                 " " | "k" | "K" => {
+                    if ev.key() == " " {
+                        loop_cue.try_set(None);
+                    }
                     toggle_play();
                     true
                 }
@@ -1307,8 +1702,12 @@ pub fn PlayerPage(
                     seek_by(-10.0);
                     true
                 }
-                "l" | "L" => {
-                    seek_by(10.0);
+                "l" | "L" if !ev.repeat() => {
+                    toggle_loop_cue();
+                    true
+                }
+                "r" | "R" if !ev.repeat() => {
+                    replay_previous_cue();
                     true
                 }
                 "ArrowUp" => {
@@ -1789,9 +2188,7 @@ pub fn PlayerPage(
                                 }
                             }
                             on:timeupdate=move |_| {
-                                if let Some(Some(v)) = video_ref.try_get_untracked() {
-                                    current_time.try_set(v.current_time());
-                                }
+                                let _ = enforce_loop_and_silence_ff_cb.try_run(());
                             }
                             on:play=move |_| {
                                 is_playing.try_set(true);
@@ -1855,6 +2252,91 @@ pub fn PlayerPage(
                             }}
                         </div>
 
+                        <Show when=move || loop_cue.get().is_some()>
+                            <button
+                                type="button"
+                                class="loop-badge"
+                                title="Looping current cue — press L or Space to stop"
+                                on:click=move |ev| {
+                                    ev.stop_propagation();
+                                    loop_cue.set(None);
+                                }
+                            >
+                                <IconRepeat size=13 />
+                                <span>"Looping Cue (L / Space to stop)"</span>
+                            </button>
+                        </Show>
+
+                        <Show when=move || silence_ff_active.get()>
+                            <div class="silence-ff-badge">
+                                {move || format!(
+                                    "Fast-Forwarding Silence ({:.2}x)",
+                                    settings.get().general.fast_forward_silence_rate
+                                )}
+                            </div>
+                        </Show>
+
+                        {move || {
+                            active_skip_overlay.get().map(|(kind, target_ms, is_fallback)| {
+                                let label = match kind {
+                                    SkipKind::Opening => {
+                                        if is_fallback { "Skip Intro (+85s)" } else { "Skip Opening" }
+                                    }
+                                    SkipKind::Ending => {
+                                        if is_fallback && next_episode_fid.get().is_some() {
+                                            "Skip to Next Episode"
+                                        } else {
+                                            "Skip Ending"
+                                        }
+                                    }
+                                };
+                                view! {
+                                    <div
+                                        class="skip-segment-overlay"
+                                        on:click=move |ev| ev.stop_propagation()
+                                    >
+                                        <span class="skip-segment-tag">
+                                            {match kind {
+                                                SkipKind::Opening => "OP",
+                                                SkipKind::Ending => "ED",
+                                            }}
+                                        </span>
+                                        <button
+                                            type="button"
+                                            class="btn btn-primary btn-sm"
+                                            on:click=move |_| {
+                                                if matches!(kind, SkipKind::Ending) && is_fallback {
+                                                    if let Some(next_fid) = next_episode_fid.get_untracked() {
+                                                        switch_episode(next_fid);
+                                                        return;
+                                                    }
+                                                }
+                                                seek_to(target_ms as f64 / 1000.0);
+                                                match kind {
+                                                    SkipKind::Opening => dismissed_op_skip.set(true),
+                                                    SkipKind::Ending => dismissed_ed_skip.set(true),
+                                                }
+                                            }
+                                        >
+                                            <IconSkipForward size=13 />
+                                            <span>{label}</span>
+                                        </button>
+                                        <button
+                                            type="button"
+                                            class="btn btn-ghost btn-sm skip-segment-dismiss"
+                                            title="Dismiss skip prompt"
+                                            on:click=move |_| match kind {
+                                                SkipKind::Opening => dismissed_op_skip.set(true),
+                                                SkipKind::Ending => dismissed_ed_skip.set(true),
+                                            }
+                                        >
+                                            "×"
+                                        </button>
+                                    </div>
+                                }
+                            })
+                        }}
+
                         <Show when=move || !active_cues.get().is_empty()>
                             <div
                                 class="miiru-subtitle-overlay"
@@ -1881,6 +2363,7 @@ pub fn PlayerPage(
                                     key=|c| format!("{}-{}", c.index, c.text)
                                     children=move |cue| {
                                         let cue_hover = cue.clone();
+                                        let cue_text = cue.text.clone();
                                         view! {
                                             <div
                                                 class="miiru-subtitle-line"
@@ -1891,7 +2374,10 @@ pub fn PlayerPage(
                                                     let _ = record_hovered_cue.try_run((cue_hover.clone(), t_ms));
                                                 }
                                             >
-                                                {cue.text}
+                                                {move || {
+                                                    let idx = known_word_index.get();
+                                                    render_highlighted_text(&cue_text, Some(&idx))
+                                                }}
                                             </div>
                                         }
                                     }
@@ -2089,6 +2575,26 @@ pub fn PlayerPage(
                                         }
                                     >
                                         <IconSkipForward size=15 />
+                                    </button>
+
+                                    <button
+                                        class="ctrl-btn ctrl-icon"
+                                        type="button"
+                                        title="Replay Previous / Just-Ended Cue (R)"
+                                        disabled=move || subtitle_track.get().is_none()
+                                        on:click=move |_| replay_previous_cue()
+                                    >
+                                        <IconRotateCcw size=15 />
+                                    </button>
+
+                                    <button
+                                        class=move || if loop_cue.get().is_some() { "ctrl-btn ctrl-icon ctrl-active" } else { "ctrl-btn ctrl-icon" }
+                                        type="button"
+                                        title="Loop Current Cue (L to toggle, Space to stop)"
+                                        disabled=move || subtitle_track.get().is_none()
+                                        on:click=move |_| toggle_loop_cue()
+                                    >
+                                        <IconRepeat size=15 />
                                     </button>
 
                                     <Show when=move || settings.get().general.show_seek_buttons>
@@ -2308,6 +2814,7 @@ pub fn PlayerPage(
                                         key=|c| (c.index, c.start_ms, c.end_ms, c.text.clone())
                                         children=move |cue| {
                                             let cue_idx = cue.index;
+                                            let cue_start_ms = cue.start_ms;
                                             let cue_text = cue.text.clone();
                                             let start_sec = move || cue_media_time(cue.start_ms, subtitle_offset_ms.get()) as f64 / 1000.0;
                                             let is_current = move || {
@@ -2321,7 +2828,20 @@ pub fn PlayerPage(
                                                         on:click=move |_| seek_to(start_sec())
                                                     >
                                                         <span class="cue-time">{move || format_duration_sec(start_sec())}</span>
-                                                        <span class="cue-text">{cue_text}</span>
+                                                        <span class="cue-text">
+                                                            {move || {
+                                                                let idx = known_word_index.get();
+                                                                render_highlighted_text(&cue_text, Some(&idx))
+                                                            }}
+                                                        </span>
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        class="ctrl-btn"
+                                                        title="Sync subtitle offset so this line matches the current video timestamp"
+                                                        on:click=move |_| sync_cue_to_current_time(cue_start_ms)
+                                                    >
+                                                        "Sync"
                                                     </button>
                                                     <button
                                                         type="button"
@@ -2395,6 +2915,16 @@ pub fn PlayerPage(
                                 >
                                     "+0.5s"
                                 </button>
+                                <Show when=move || subtitle_track.get().is_some()>
+                                    <button
+                                        class="btn btn-secondary btn-sm"
+                                        type="button"
+                                        title="Align current / nearest subtitle cue to current playback time"
+                                        on:click=move |_| sync_current_or_nearest_cue()
+                                    >
+                                        "Sync to Now"
+                                    </button>
+                                </Show>
                                 <Show when=move || subtitle_offset_ms.get() != 0>
                                     <button
                                         class="btn btn-ghost btn-sm"
@@ -2768,75 +3298,130 @@ pub fn PlayerPage(
                 </section>
 
                 <Show when=move || show_mined_modal.get()>
-                    <div
-                        class="modal-backdrop"
-                        on:click=move |_| show_mined_modal.set(false)
-                    >
-                        <div
-                            class="modal-card card mined-modal-card"
-                            role="dialog"
-                            aria-modal="true"
-                            on:click=move |ev| ev.stop_propagation()
-                        >
-                            <div class="section-header">
-                                <div class="modal-header">
-                                    <IconBookOpen size=18 />
-                                    <h3>"Mined Vocabulary"</h3>
-                                </div>
-                                <div class="tab-strip">
-                                    <button
-                                        type="button"
-                                        class=move || if !mined_modal_all_anime.get() { "btn btn-primary btn-sm" } else { "btn btn-ghost btn-sm" }
-                                        on:click=move |_| mined_modal_all_anime.set(false)
-                                    >
-                                        {move || format!("This Episode ({})", episode_mined_words.get().len())}
-                                    </button>
-                                    <button
-                                        type="button"
-                                        class=move || if mined_modal_all_anime.get() { "btn btn-primary btn-sm" } else { "btn btn-ghost btn-sm" }
-                                        on:click=move |_| mined_modal_all_anime.set(true)
-                                    >
-                                        {move || format!("Whole Anime ({})", anime_mined_words.get().len())}
-                                    </button>
-                                    <button
-                                        type="button"
-                                        class="btn btn-ghost btn-sm"
-                                        on:click=move |_| show_mined_modal.set(false)
-                                    >
-                                        "Close"
-                                    </button>
-                                </div>
-                            </div>
+                    {move || {
+                        let mined_modal_search = RwSignal::new(String::new());
+                        let mined_modal_sort = RwSignal::new("newest".to_string());
+                        let base_words = Memo::new(move |_| {
+                            if mined_modal_all_anime.get() {
+                                anime_mined_words.get()
+                            } else {
+                                episode_mined_words.get()
+                            }
+                        });
+                        let filtered_modal_words = Memo::new(move |_| {
+                            let query = mined_modal_search.get().trim().to_lowercase();
+                            let sort_mode = mined_modal_sort.get();
+                            let mut list = base_words
+                                .get()
+                                .into_iter()
+                                .filter(|w| {
+                                    if query.is_empty() {
+                                        return true;
+                                    }
+                                    w.word.to_lowercase().contains(&query)
+                                        || w.reading
+                                            .as_deref()
+                                            .is_some_and(|r| r.to_lowercase().contains(&query))
+                                        || w.sentence.to_lowercase().contains(&query)
+                                })
+                                .collect::<Vec<_>>();
+                            match sort_mode.as_str() {
+                                "oldest" => list.sort_by_key(|w| w.id),
+                                "episode" => list.sort_by_key(|w| {
+                                    (w.episode_number.unwrap_or(u32::MAX), w.file_id, w.timestamp_ms)
+                                }),
+                                "alpha" => list.sort_by(|a, b| a.word.cmp(&b.word)),
+                                _ => list.sort_by(|a, b| b.id.cmp(&a.id)),
+                            }
+                            list
+                        });
+                        view! {
+                            <div
+                                class="modal-backdrop"
+                                on:click=move |_| show_mined_modal.set(false)
+                            >
+                                <div
+                                    class="modal-card card mined-modal-card"
+                                    role="dialog"
+                                    aria-modal="true"
+                                    on:click=move |ev| ev.stop_propagation()
+                                >
+                                    <div class="section-header">
+                                        <div class="modal-header">
+                                            <IconBookOpen size=18 />
+                                            <h3>"Mined Vocabulary"</h3>
+                                        </div>
+                                        <div class="tab-strip">
+                                            <button
+                                                type="button"
+                                                class=move || if !mined_modal_all_anime.get() { "btn btn-primary btn-sm" } else { "btn btn-ghost btn-sm" }
+                                                on:click=move |_| mined_modal_all_anime.set(false)
+                                            >
+                                                {move || format!("This Episode ({})", episode_mined_words.get().len())}
+                                            </button>
+                                            <button
+                                                type="button"
+                                                class=move || if mined_modal_all_anime.get() { "btn btn-primary btn-sm" } else { "btn btn-ghost btn-sm" }
+                                                on:click=move |_| mined_modal_all_anime.set(true)
+                                            >
+                                                {move || format!("Whole Anime ({})", anime_mined_words.get().len())}
+                                            </button>
+                                            <button
+                                                type="button"
+                                                class="btn btn-ghost btn-sm"
+                                                on:click=move |_| show_mined_modal.set(false)
+                                            >
+                                                "Close"
+                                            </button>
+                                        </div>
+                                    </div>
 
-                            {move || {
-                                let list = if mined_modal_all_anime.get() {
-                                    anime_mined_words.get()
-                                } else {
-                                    episode_mined_words.get()
-                                };
-                                if list.is_empty() {
-                                    view! {
-                                        <p class="text-sub">
-                                            "No words mined here yet. Add a card with Yomitan or press U on any subtitle."
-                                        </p>
-                                    }.into_any()
-                                } else {
-                                    let cur_fid = selected_file_id.get();
-                                    let cur_hash = stream_info.get().map(|s| s.info_hash).unwrap_or_default();
-                                    view! {
+                                    <Show when=move || !base_words.get().is_empty()>
+                                        <div class="mined-toolbar">
+                                            <input
+                                                type="text"
+                                                class="input input-sm mined-search-input"
+                                                placeholder="Filter word, reading, or sentence…"
+                                                prop:value=move || mined_modal_search.get()
+                                                on:input=move |ev| mined_modal_search.set(event_target_value(&ev))
+                                            />
+                                            <select
+                                                class="select select-sm"
+                                                prop:value=move || mined_modal_sort.get()
+                                                on:change=move |ev| mined_modal_sort.set(event_target_value(&ev))
+                                            >
+                                                <option value="newest">"Newest First"</option>
+                                                <option value="oldest">"Oldest First"</option>
+                                                <option value="episode">"Episode & Time"</option>
+                                                <option value="alpha">"Word (A-Z)"</option>
+                                            </select>
+                                        </div>
+                                    </Show>
+
+                                    <Show
+                                        when=move || !filtered_modal_words.get().is_empty()
+                                        fallback=move || view! {
+                                            <p class="text-sub">
+                                                {move || {
+                                                    if base_words.get().is_empty() {
+                                                        "No words mined here yet. Add a card with Yomitan or press U on any subtitle."
+                                                    } else {
+                                                        "No mined words match your filter."
+                                                    }
+                                                }}
+                                            </p>
+                                        }
+                                    >
                                         <div class="mined-words-list">
                                             <For
-                                                each=move || {
-                                                    if mined_modal_all_anime.get() {
-                                                        anime_mined_words.get()
-                                                    } else {
-                                                        episode_mined_words.get()
-                                                    }
-                                                }
+                                                each=move || filtered_modal_words.get()
                                                 key=|w| w.id
                                                 children=move |item| {
                                                     let wid = item.id;
-                                                    let can_seek = item.info_hash == cur_hash && item.file_id == cur_fid;
+                                                    let item_hash = item.info_hash.clone();
+                                                    let item_fid = item.file_id;
+                                                    let cur_hash = stream_info.get_untracked().map(|s| s.info_hash).unwrap_or_default();
+                                                    let can_jump = item_hash == cur_hash;
                                                     let seek_sec = item.timestamp_ms as f64 / 1000.0;
                                                     let ts = format_duration_sec(seek_sec);
                                                     let ep_tag = item
@@ -2848,38 +3433,46 @@ pub fn PlayerPage(
                                                             <div class="mined-word-top">
                                                                 <div class="mined-word-badges">
                                                                     <span class="badge badge-accent">{ep_tag}</span>
-                                                                    {if can_seek {
-                                                                        view! {
-                                                                            <button
-                                                                                type="button"
-                                                                                class="btn btn-ghost btn-sm"
-                                                                                title="Jump to this moment in video"
-                                                                                on:click=move |_| {
-                                                                                    show_mined_modal.set(false);
-                                                                                    seek_to(seek_sec);
-                                                                                }
-                                                                            >
-                                                                                {ts}
-                                                                            </button>
-                                                                        }.into_any()
-                                                                    } else {
-                                                                        view! { <span class="badge badge-surface">{ts}</span> }.into_any()
-                                                                    }}
+                                                                    <span class="badge badge-surface">{ts}</span>
                                                                 </div>
-                                                                <button
-                                                                    type="button"
-                                                                    class="btn btn-ghost btn-sm"
-                                                                    title="Remove word from list"
-                                                                    on:click=move |_| {
-                                                                        leptos::task::spawn_local(async move {
-                                                                            if api::delete_mined_word(wid).await.is_ok() {
-                                                                                mined_words.try_update(|l| l.retain(|w| w.id != wid));
+                                                                <div class="mined-word-actions">
+                                                                    {can_jump.then(|| view! {
+                                                                        <button
+                                                                            type="button"
+                                                                            class="btn btn-primary btn-sm"
+                                                                            title="Play from this exact moment"
+                                                                            on:click=move |_| {
+                                                                                show_mined_modal.set(false);
+                                                                                if selected_file_id.try_get_untracked() == Some(item_fid) {
+                                                                                    episode_ended.set(false);
+                                                                                    seek_to(seek_sec);
+                                                                                    if let Some(Some(v)) = video_ref.try_get_untracked() {
+                                                                                        let _ = v.play();
+                                                                                    }
+                                                                                } else {
+                                                                                    switch_episode_at(item_fid, Some(seek_sec));
+                                                                                }
                                                                             }
-                                                                        });
-                                                                    }
-                                                                >
-                                                                    <IconTrash2 size=13 />
-                                                                </button>
+                                                                        >
+                                                                            <IconPlay size=12 />
+                                                                            <span>"Play"</span>
+                                                                        </button>
+                                                                    })}
+                                                                    <button
+                                                                        type="button"
+                                                                        class="btn btn-ghost btn-sm"
+                                                                        title="Remove word from list"
+                                                                        on:click=move |_| {
+                                                                            leptos::task::spawn_local(async move {
+                                                                                if api::delete_mined_word(wid).await.is_ok() {
+                                                                                    mined_words.try_update(|l| l.retain(|w| w.id != wid));
+                                                                                }
+                                                                            });
+                                                                        }
+                                                                    >
+                                                                        <IconTrash2 size=13 />
+                                                                    </button>
+                                                                </div>
                                                             </div>
                                                             <div class="mined-word-head">
                                                                 <strong>{item.word.clone()}</strong>
@@ -2895,11 +3488,11 @@ pub fn PlayerPage(
                                                 }
                                             />
                                         </div>
-                                    }.into_any()
-                                }
-                            }}
-                        </div>
-                    </div>
+                                    </Show>
+                                </div>
+                            </div>
+                        }
+                    }}
                 </Show>
             </Show>
         </div>

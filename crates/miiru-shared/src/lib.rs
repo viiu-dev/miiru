@@ -75,6 +75,14 @@ fn default_outline_width() -> u32 {
     2
 }
 
+fn default_silence_ff_rate() -> f64 {
+    2.0
+}
+
+fn default_silence_min_gap_ms() -> u64 {
+    3000
+}
+
 /// Configuration for FlareSolverr Cloudflare bypass proxy.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FlareSolverrConfig {
@@ -203,6 +211,12 @@ pub struct GeneralPreferences {
     #[serde(default = "default_hide_timeout")]
     pub controls_hide_timeout_sec: u32,
     pub step_seconds: f64,
+    #[serde(default)]
+    pub auto_fast_forward_silence: bool,
+    #[serde(default = "default_silence_ff_rate")]
+    pub fast_forward_silence_rate: f64,
+    #[serde(default = "default_silence_min_gap_ms")]
+    pub fast_forward_min_gap_ms: u64,
     pub ankiconnect_url: String,
     pub mining_audio_padding_ms: u64,
     pub mining_screenshot_format: String,
@@ -219,6 +233,9 @@ impl Default for GeneralPreferences {
             auto_hide_controls: true,
             controls_hide_timeout_sec: default_hide_timeout(),
             step_seconds: 5.0,
+            auto_fast_forward_silence: false,
+            fast_forward_silence_rate: default_silence_ff_rate(),
+            fast_forward_min_gap_ms: default_silence_min_gap_ms(),
             ankiconnect_url: "http://127.0.0.1:8765".to_string(),
             mining_audio_padding_ms: 250,
             mining_screenshot_format: "webp".to_string(),
@@ -1525,6 +1542,57 @@ pub fn suggest_anime_search_queries(torrent_name: &str, file_name: Option<&str>)
     out
 }
 
+/// Determines whether playback is currently inside a non-dialogue subtitle gap long enough to
+/// fast-forward, returning back to normal speed `lead_in_ms` (e.g. 300ms) before the next cue.
+pub fn should_fast_forward_silence(
+    cues: &[subtitles::SubtitleCue],
+    cur_media_ms: u64,
+    offset_ms: i64,
+    duration_ms: u64,
+    min_gap_ms: u64,
+    lead_in_ms: u64,
+) -> bool {
+    if cues.is_empty() {
+        return false;
+    }
+    let sub_t_i64 = (cur_media_ms as i64).saturating_add(offset_ms);
+    if sub_t_i64 < 0 {
+        // Before offset-adjusted start; check gap until first cue.
+        let first_start = cues[0].start_ms;
+        return first_start >= min_gap_ms && cur_media_ms >= 400;
+    }
+    let sub_t = sub_t_i64 as u64;
+
+    if cues.iter().any(|c| c.start_ms <= sub_t && sub_t <= c.end_ms) {
+        return false;
+    }
+
+    let prev_end = cues
+        .iter()
+        .rev()
+        .find(|c| c.end_ms < sub_t)
+        .map(|c| c.end_ms)
+        .unwrap_or(0);
+    let next_start = cues.iter().find(|c| c.start_ms > sub_t).map(|c| c.start_ms);
+
+    match next_start {
+        Some(ns) => {
+            let total_gap = ns.saturating_sub(prev_end);
+            let remaining = ns.saturating_sub(sub_t);
+            total_gap > min_gap_ms && remaining > lead_in_ms
+        }
+        None => {
+            if duration_ms == 0 {
+                return false;
+            }
+            let total_dur_sub = (duration_ms as i64).saturating_add(offset_ms).max(0) as u64;
+            let total_gap = total_dur_sub.saturating_sub(prev_end);
+            let remaining = total_dur_sub.saturating_sub(sub_t);
+            total_gap > min_gap_ms && remaining > lead_in_ms
+        }
+    }
+}
+
 /// Extracts a clean human-readable anime title from a torrent or filename.
 pub fn clean_anime_title(raw: &str) -> String {
     extract_anime_title_candidates(raw)
@@ -1845,5 +1913,65 @@ mod tests {
         }];
         let ranked = rank_jimaku_files_with_season(&zip_only, Some(2), Some(1), "S02E01");
         assert_eq!(ranked.len(), 1);
+    }
+
+    #[test]
+    fn fast_forwards_only_inside_long_gaps_and_stops_300ms_before_cue() {
+        let cues = vec![
+            subtitles::SubtitleCue {
+                index: 0,
+                start_ms: 1_000,
+                end_ms: 2_500,
+                text: "one".into(),
+            },
+            subtitles::SubtitleCue {
+                index: 1,
+                start_ms: 4_000, // 1.5s gap (< 3s)
+                end_ms: 5_000,
+                text: "two".into(),
+            },
+            subtitles::SubtitleCue {
+                index: 2,
+                start_ms: 10_000, // 5.0s gap (> 3s)
+                end_ms: 12_000,
+                text: "three".into(),
+            },
+        ];
+
+        // During cue
+        assert!(!should_fast_forward_silence(&cues, 1_500, 0, 20_000, 3_000, 300));
+        // Short 1.5s gap (< 3s threshold)
+        assert!(!should_fast_forward_silence(&cues, 3_000, 0, 20_000, 3_000, 300));
+        // Inside 5s gap with >300ms lead time remaining
+        assert!(should_fast_forward_silence(&cues, 5_500, 0, 20_000, 3_000, 300));
+        assert!(should_fast_forward_silence(&cues, 9_699, 0, 20_000, 3_000, 300));
+        // Within 300ms before next cue: must restore normal playback speed
+        assert!(!should_fast_forward_silence(&cues, 9_700, 0, 20_000, 3_000, 300));
+        assert!(!should_fast_forward_silence(&cues, 9_900, 0, 20_000, 3_000, 300));
+    }
+
+    #[test]
+    fn detects_opening_and_ending_segments_from_gaps_and_styles() {
+        let ass = "\
+[Script Info]
+Title: test
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:05.00,0:00:09.00,Default,,0,0,0,,Cold open line
+Dialogue: 0,0:01:40.00,0:01:45.00,Default,,0,0,0,,Post-OP line
+Dialogue: 0,0:21:30.00,0:21:35.00,Default,,0,0,0,,Before ED
+Dialogue: 0,0:23:05.00,0:23:15.00,Ending,,0,0,0,,ED lyrics
+";
+        let track = subtitles::parse_subtitle_content(
+            "1",
+            "ep1.ass",
+            Some("ja".into()),
+            "ep1.ass",
+            ass,
+            true,
+        );
+        let segs = subtitles::detect_op_ed_segments_for_duration(&track, 24 * 60 * 1000);
+        assert!(segs.iter().any(|s| s.kind == subtitles::SkipKind::Opening && s.start_ms == 9_000 && s.end_ms == 100_000));
+        assert!(segs.iter().any(|s| s.kind == subtitles::SkipKind::Ending));
     }
 }

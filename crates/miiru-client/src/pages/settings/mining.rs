@@ -145,6 +145,17 @@ pub(super) fn MiningSettingsPanel(
                     />
                     <span>"Automatically enrich new Yomitan cards in Anki while watching (no need to press U)"</span>
                 </label>
+                <label class="checkbox-label field-wide">
+                    <input
+                        type="checkbox"
+                        prop:checked=move || settings.with(|s| s.mining.highlight_mined_words)
+                        on:change=move |ev| {
+                            let checked = event_target_checked(&ev);
+                            settings.update(|s| s.mining.highlight_mined_words = checked);
+                        }
+                    />
+                    <span>"Highlight already-mined words from your Anki deck in subtitles and cue list"</span>
+                </label>
             </div>
 
             <h3 class="section-title">"Anki fields"</h3>

@@ -1268,6 +1268,58 @@ pub fn SettingsPage(
                                     />
                                     <span>"Auto-pause video when hovering over subtitle text (for Yomitan scanning)"</span>
                                 </label>
+
+                                <label class="checkbox-label field-wide">
+                                    <input
+                                        type="checkbox"
+                                        prop:checked=move || settings.get().general.auto_fast_forward_silence
+                                        on:change=move |ev| {
+                                            let c = event_target_checked(&ev);
+                                            settings.update(|s| s.general.auto_fast_forward_silence = c);
+                                        }
+                                    />
+                                    <span>"Fast-forward non-dialogue gaps (returns to normal speed 300ms before next subtitle cue)"</span>
+                                </label>
+
+                                <label class="field">
+                                    <span class="field-label">"Non-Dialogue Fast-Forward Speed"</span>
+                                    <select
+                                        class="select"
+                                        prop:value=move || format!("{:.2}", settings.get().general.fast_forward_silence_rate)
+                                        on:change=move |ev| {
+                                            if let Ok(rate) = event_target_value(&ev).parse::<f64>() {
+                                                settings.update(|s| s.general.fast_forward_silence_rate = rate.clamp(1.1, 4.0));
+                                            }
+                                        }
+                                    >
+                                        <option value="1.25">"1.25x"</option>
+                                        <option value="1.50">"1.5x"</option>
+                                        <option value="1.75">"1.75x"</option>
+                                        <option value="2.00">"2.0x"</option>
+                                        <option value="2.50">"2.5x"</option>
+                                        <option value="3.00">"3.0x"</option>
+                                    </select>
+                                </label>
+
+                                <label class="field">
+                                    <span class="field-label">"Minimum Gap Before Fast-Forward (seconds)"</span>
+                                    <input
+                                        class="input"
+                                        type="number"
+                                        min="1.0"
+                                        max="30.0"
+                                        step="0.5"
+                                        prop:value=move || {
+                                            format!("{:.1}", settings.get().general.fast_forward_min_gap_ms as f64 / 1000.0)
+                                        }
+                                        on:change=move |ev| {
+                                            if let Ok(secs) = event_target_value(&ev).parse::<f64>() {
+                                                let ms = (secs.clamp(1.0, 30.0) * 1000.0).round() as u64;
+                                                settings.update(|s| s.general.fast_forward_min_gap_ms = ms);
+                                            }
+                                        }
+                                    />
+                                </label>
                             </div>
 
                             <div class="action-row">

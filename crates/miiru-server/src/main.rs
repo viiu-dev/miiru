@@ -173,6 +173,7 @@ async fn main() -> anyhow::Result<()> {
                 .route("/api/mining/capture", post(mining_capture))
                 .route("/api/mining/words", get(get_mined_words))
                 .route("/api/mining/words/{id}", delete(delete_mined_word))
+                .route("/api/mining/known-words", get(get_known_anki_words))
                 .route_layer(middleware::from_fn(local_origin)),
         )
         .layer(TraceLayer::new_for_http())
@@ -823,6 +824,17 @@ async fn get_mined_words(
 async fn delete_mined_word(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
     match state.db.delete_mined_word(None, id) {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn get_known_anki_words(State(state): State<AppState>) -> Response {
+    let settings = match state.db.get_settings(None) {
+        Ok(settings) => settings,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    match mining::known_words(&state.db, &state.http, &settings).await {
+        Ok(words) => Json(words).into_response(),
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }

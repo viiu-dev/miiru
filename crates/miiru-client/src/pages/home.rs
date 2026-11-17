@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use leptos::prelude::*;
 use miiru_shared::{
@@ -113,12 +113,12 @@ pub fn HomePage(
                     let mut final_seek = seek_sec;
                     let mut final_sub = sub_track;
                     let mut final_offset = sub_offset_ms;
-                    if final_seek.is_none() && final_sub.is_none() {
+                    if final_sub.is_none() {
                         if let Ok(Some(saved)) =
                             api::fetch_episode_session(&stream.info_hash, stream.selected_file_id)
                                 .await
                         {
-                            if saved.position_sec > 0.0 {
+                            if final_seek.is_none() && saved.position_sec > 0.0 {
                                 final_seek = Some(saved.position_sec);
                             }
                             final_sub = saved.subtitle_track_data;
@@ -769,13 +769,69 @@ pub fn HomePage(
 
             {move || {
                 active_mined_modal_anime.get().map(|(modal_key, modal_title)| {
-                    let words_for_anime = Memo::new(move |_| {
+                    let modal_title_sv = StoredValue::new(modal_title.clone());
+                    let mined_search = RwSignal::new(String::new());
+                    let mined_ep_filter = RwSignal::new(String::new());
+                    let mined_sort = RwSignal::new("newest".to_string());
+
+                    let all_words_for_anime = Memo::new(move |_| {
                         mined_words
                             .get()
                             .into_iter()
                             .filter(|w| w.anime_key == modal_key)
                             .collect::<Vec<_>>()
                     });
+
+                    let episode_options = Memo::new(move |_| {
+                        let mut eps = BTreeSet::new();
+                        for w in all_words_for_anime.get() {
+                            if let Some(ep) = w.episode_number {
+                                eps.insert(ep);
+                            }
+                        }
+                        eps.into_iter().collect::<Vec<_>>()
+                    });
+
+                    let filtered_words = Memo::new(move |_| {
+                        let query = mined_search.get().trim().to_lowercase();
+                        let ep_f = mined_ep_filter.get();
+                        let sort_mode = mined_sort.get();
+                        let mut list = all_words_for_anime
+                            .get()
+                            .into_iter()
+                            .filter(|w| {
+                                if !ep_f.is_empty() {
+                                    let matches_ep = w
+                                        .episode_number
+                                        .is_some_and(|e| e.to_string() == ep_f);
+                                    if !matches_ep {
+                                        return false;
+                                    }
+                                }
+                                if !query.is_empty() {
+                                    let hay_word = w.word.to_lowercase().contains(&query);
+                                    let hay_reading = w
+                                        .reading
+                                        .as_deref()
+                                        .is_some_and(|r| r.to_lowercase().contains(&query));
+                                    let hay_sentence = w.sentence.to_lowercase().contains(&query);
+                                    return hay_word || hay_reading || hay_sentence;
+                                }
+                                true
+                            })
+                            .collect::<Vec<_>>();
+
+                        match sort_mode.as_str() {
+                            "oldest" => list.sort_by_key(|w| w.id),
+                            "episode" => list.sort_by_key(|w| {
+                                (w.episode_number.unwrap_or(u32::MAX), w.file_id, w.timestamp_ms)
+                            }),
+                            "alpha" => list.sort_by(|a, b| a.word.cmp(&b.word)),
+                            _ => list.sort_by(|a, b| b.id.cmp(&a.id)),
+                        }
+                        list
+                    });
+
                     view! {
                         <div
                             class="modal-backdrop"
@@ -792,7 +848,15 @@ pub fn HomePage(
                                         <IconBookOpen size=18 />
                                         <h3>{format!("Mined Words — {modal_title}")}</h3>
                                         <span class="badge badge-accent">
-                                            {move || words_for_anime.get().len()}
+                                            {move || {
+                                                let shown = filtered_words.get().len();
+                                                let total = all_words_for_anime.get().len();
+                                                if shown == total {
+                                                    format!("{total}")
+                                                } else {
+                                                    format!("{shown} / {total}")
+                                                }
+                                            }}
                                         </span>
                                     </div>
                                     <button
@@ -804,20 +868,69 @@ pub fn HomePage(
                                     </button>
                                 </div>
 
+                                <Show when=move || !all_words_for_anime.get().is_empty()>
+                                    <div class="mined-toolbar">
+                                        <input
+                                            type="text"
+                                            class="input input-sm mined-search-input"
+                                            placeholder="Filter word, reading, or sentence…"
+                                            prop:value=move || mined_search.get()
+                                            on:input=move |ev| mined_search.set(event_target_value(&ev))
+                                        />
+                                        <select
+                                            class="select select-sm"
+                                            prop:value=move || mined_ep_filter.get()
+                                            on:change=move |ev| mined_ep_filter.set(event_target_value(&ev))
+                                        >
+                                            <option value="">"All Episodes"</option>
+                                            {move || {
+                                                episode_options
+                                                    .get()
+                                                    .into_iter()
+                                                    .map(|ep| view! {
+                                                        <option value={ep.to_string()}>{format!("Episode {ep}")}</option>
+                                                    })
+                                                    .collect_view()
+                                            }}
+                                        </select>
+                                        <select
+                                            class="select select-sm"
+                                            prop:value=move || mined_sort.get()
+                                            on:change=move |ev| mined_sort.set(event_target_value(&ev))
+                                        >
+                                            <option value="newest">"Newest First"</option>
+                                            <option value="oldest">"Oldest First"</option>
+                                            <option value="episode">"Episode & Time"</option>
+                                            <option value="alpha">"Word (A-Z)"</option>
+                                        </select>
+                                    </div>
+                                </Show>
+
                                 <Show
-                                    when=move || !words_for_anime.get().is_empty()
+                                    when=move || !filtered_words.get().is_empty()
                                     fallback=move || view! {
                                         <p class="text-sub">
-                                            "No words mined for this anime yet. Hover over subtitles while watching and add cards in Yomitan (or press U)."
+                                            {move || {
+                                                if all_words_for_anime.get().is_empty() {
+                                                    "No words mined for this anime yet. Hover over subtitles while watching and add cards in Yomitan (or press U)."
+                                                } else {
+                                                    "No mined words match your current filter."
+                                                }
+                                            }}
                                         </p>
                                     }
                                 >
                                     <div class="mined-words-list">
                                         <For
-                                            each=move || words_for_anime.get()
+                                            each=move || filtered_words.get()
                                             key=|w| w.id
                                             children=move |item| {
                                                 let wid = item.id;
+                                                let play_hash = item.info_hash.clone();
+                                                let play_anime_key = item.anime_key.clone();
+                                                let play_fid = item.file_id;
+                                                let play_ts_ms = item.timestamp_ms;
+                                                let play_title = modal_title_sv.get_value();
                                                 let ep_tag = item
                                                     .episode_number
                                                     .map(|ep| format!("Ep {ep}"))
@@ -830,22 +943,66 @@ pub fn HomePage(
                                                                 <span class="badge badge-accent">{ep_tag}</span>
                                                                 <span class="badge badge-surface">{ts}</span>
                                                             </div>
-                                                            <button
-                                                                type="button"
-                                                                class="btn btn-ghost btn-sm"
-                                                                title="Remove word from list"
-                                                                on:click=move |_| {
-                                                                    leptos::task::spawn_local(async move {
-                                                                        if api::delete_mined_word(wid).await.is_ok() {
-                                                                            mined_words.try_update(|list| {
-                                                                                list.retain(|w| w.id != wid);
-                                                                            });
-                                                                        }
-                                                                    });
-                                                                }
-                                                            >
-                                                                <IconTrash2 size=13 />
-                                                            </button>
+                                                            <div class="mined-word-actions">
+                                                                <button
+                                                                    type="button"
+                                                                    class="btn btn-primary btn-sm"
+                                                                    title="Open player at this word's exact timestamp"
+                                                                    on:click=move |_| {
+                                                                        let hash_lower = play_hash.to_lowercase();
+                                                                        let magnet = sessions
+                                                                            .get_untracked()
+                                                                            .iter()
+                                                                            .find(|s| s.info_hash == play_hash && !s.magnet_or_url.trim().is_empty())
+                                                                            .map(|s| s.magnet_or_url.clone())
+                                                                            .or_else(|| {
+                                                                                favourites
+                                                                                    .get_untracked()
+                                                                                    .iter()
+                                                                                    .find(|f| {
+                                                                                        !f.magnet_or_url.trim().is_empty()
+                                                                                            && (f.magnet_or_url.to_lowercase().contains(&hash_lower)
+                                                                                                || f.anime_key == play_anime_key)
+                                                                                    })
+                                                                                    .map(|f| f.magnet_or_url.clone())
+                                                                            })
+                                                                            .unwrap_or_else(|| format!("magnet:?xt=urn:btih:{play_hash}"));
+                                                                        active_mined_modal_anime.set(None);
+                                                                        launch_stream(
+                                                                            StartStreamRequest {
+                                                                                magnet_or_url: magnet,
+                                                                                title: Some(play_title.clone()),
+                                                                                tracker_id: None,
+                                                                                page_url: None,
+                                                                                preferred_file_id: Some(play_fid),
+                                                                            },
+                                                                            format!("mined-{wid}"),
+                                                                            Some(play_ts_ms as f64 / 1000.0),
+                                                                            None,
+                                                                            0,
+                                                                        );
+                                                                    }
+                                                                >
+                                                                    <IconPlay size=12 />
+                                                                    <span>"Play"</span>
+                                                                </button>
+                                                                <button
+                                                                    type="button"
+                                                                    class="btn btn-ghost btn-sm"
+                                                                    title="Remove word from list"
+                                                                    on:click=move |_| {
+                                                                        leptos::task::spawn_local(async move {
+                                                                            if api::delete_mined_word(wid).await.is_ok() {
+                                                                                mined_words.try_update(|list| {
+                                                                                    list.retain(|w| w.id != wid);
+                                                                                });
+                                                                            }
+                                                                        });
+                                                                    }
+                                                                >
+                                                                    <IconTrash2 size=13 />
+                                                                </button>
+                                                            </div>
                                                         </div>
                                                         <div class="mined-word-head">
                                                             <strong>{item.word.clone()}</strong>

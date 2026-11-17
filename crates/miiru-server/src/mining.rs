@@ -462,3 +462,80 @@ fn extract_word_and_reading_from_note(
 
     (final_word, reading)
 }
+
+fn is_valid_known_word(word: &str) -> bool {
+    let trimmed = word.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("Note #")
+        || trimmed.starts_with("[sound:")
+        || trimmed.contains('<')
+    {
+        return false;
+    }
+    let char_count = trimmed.chars().count();
+    if char_count == 0 || char_count > 28 {
+        return false;
+    }
+    if char_count == 1 {
+        let ch = trimmed.chars().next().unwrap();
+        // Skip single kana / ASCII / punctuation so common particles don't light up whole lines.
+        if ('\u{3040}'..='\u{30FF}').contains(&ch) || ch.is_ascii() {
+            return false;
+        }
+    }
+    trimmed
+        .chars()
+        .any(|c| !c.is_whitespace() && !c.is_ascii_punctuation())
+}
+
+/// Returns unique target words already present in the configured Anki deck and local mined log,
+/// sorted longest-first so client matching can highlight longest expressions first.
+pub async fn known_words(
+    db: &Database,
+    http: &reqwest::Client,
+    settings: &AppSettings,
+) -> Result<Vec<String>> {
+    let mut words = BTreeSet::new();
+
+    if let Ok(local) = db.list_mined_words(None, None, None, None) {
+        for item in local {
+            let trimmed = item.word.trim().to_string();
+            if is_valid_known_word(&trimmed) {
+                words.insert(trimmed);
+            }
+        }
+    }
+
+    let config = &settings.mining;
+    if !config.deck.is_empty() {
+        if let Ok(anki) = AnkiConnect::new(http, &settings.general.ankiconnect_url) {
+            if let Ok(mut ids) = anki.deck_note_ids(&config.deck).await {
+                // Keep the most recent 2500 notes if deck is huge so fetching remains sub-second.
+                ids.sort_unstable_by(|a, b| b.cmp(a));
+                ids.truncate(2500);
+                for chunk in ids.chunks(250) {
+                    if let Ok(notes) = anki.notes_batch(chunk).await {
+                        for (idx, note) in notes.iter().enumerate() {
+                            let note_id = chunk.get(idx).copied().unwrap_or(0);
+                            let (word, _) = extract_word_and_reading_from_note(
+                                None,
+                                &note.fields,
+                                config,
+                                "",
+                                note_id,
+                            );
+                            let trimmed = word.trim().to_string();
+                            if is_valid_known_word(&trimmed) {
+                                words.insert(trimmed);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out: Vec<String> = words.into_iter().collect();
+    out.sort_unstable_by(|a, b| b.chars().count().cmp(&a.chars().count()).then_with(|| a.cmp(b)));
+    Ok(out)
+}
