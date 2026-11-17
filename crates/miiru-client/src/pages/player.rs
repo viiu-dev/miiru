@@ -8,8 +8,8 @@ use leptos::{html, prelude::*};
 use miiru_shared::{
     format_bytes,
     mining::MiningCaptureRequest,
-    parse_episode_number,
-    subtitles::{parse_subtitle_content, SubtitleCue},
+    parse_episode_number, rank_jimaku_files,
+    subtitles::{parse_subtitle_content, SubtitleCue, SubtitleTrack},
     AppSettings, EmbeddedSubtitleInfo, JimakuEntry, JimakuFile, PlaybackHeartbeat,
     WatchSessionRecord,
 };
@@ -67,38 +67,55 @@ fn suggest_anime_search_query(raw: &str) -> String {
     words.join(" ")
 }
 
-fn is_subtitle_filename(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower.ends_with(".ass")
-        || lower.ends_with(".ssa")
-        || lower.ends_with(".srt")
-        || lower.ends_with(".vtt")
+fn track_exceeds_video_duration(track: &SubtitleTrack, video_dur_sec: f64) -> bool {
+    video_dur_sec.is_finite()
+        && video_dur_sec > 60.0
+        && track
+            .cues
+            .last()
+            .is_some_and(|c| (c.end_ms as f64 / 1000.0) > video_dur_sec + 1.5)
 }
 
-fn pick_best_jimaku_file(files: &[JimakuFile], target_ep: Option<u32>) -> Option<JimakuFile> {
-    let sub_files: Vec<&JimakuFile> = files
-        .iter()
-        .filter(|f| is_subtitle_filename(&f.name))
-        .collect();
-    if sub_files.is_empty() {
+/// Fetches ranked Jimaku candidates for an anime episode and returns the first valid track
+/// that contains dialogue and fits within `video_dur_sec`.
+async fn fetch_best_jimaku_track(
+    search_q: &str,
+    context_name: &str,
+    target_ep: Option<u32>,
+    video_dur_sec: f64,
+    jimaku_entries: RwSignal<Vec<JimakuEntry>>,
+    jimaku_selected_entry: RwSignal<Option<JimakuEntry>>,
+    jimaku_files: RwSignal<Vec<JimakuFile>>,
+) -> Option<SubtitleTrack> {
+    if search_q.is_empty() {
         return None;
     }
-    if let Some(ep) = target_ep {
-        if let Some(matched) = sub_files
-            .iter()
-            .find(|f| parse_episode_number(&f.name) == Some(ep))
-        {
-            return Some((*matched).clone());
+    let entries = api::search_jimaku(search_q).await.ok()?;
+    jimaku_entries.try_set(entries.clone());
+    let entry = entries.into_iter().next()?;
+    jimaku_selected_entry.try_set(Some(entry.clone()));
+
+    let mut files = api::fetch_jimaku_files(entry.id, target_ep)
+        .await
+        .unwrap_or_default();
+    if files.is_empty() && target_ep.is_some() {
+        files = api::fetch_jimaku_files(entry.id, None)
+            .await
+            .unwrap_or_default();
+    }
+    jimaku_files.try_set(files.clone());
+
+    for candidate in rank_jimaku_files(&files, target_ep, context_name)
+        .into_iter()
+        .take(4)
+    {
+        if let Ok(track) = api::download_jimaku_subtitle(&candidate.url, &candidate.name).await {
+            if track.cues.len() >= 20 && !track_exceeds_video_duration(&track, video_dur_sec) {
+                return Some(track);
+            }
         }
     }
-    sub_files
-        .iter()
-        .find(|f| {
-            let l = f.name.to_ascii_lowercase();
-            l.ends_with(".ass") || l.ends_with(".srt")
-        })
-        .or_else(|| sub_files.first())
-        .map(|f| (*f).clone())
+    None
 }
 
 fn cue_media_time(ms: u64, offset_ms: i64) -> u64 {
@@ -180,6 +197,7 @@ pub fn PlayerPage(
         RwSignal::new(initial.as_ref().map(|l| l.subtitle_offset_ms).unwrap_or(0));
     let sub_drawer_tab = RwSignal::new(SubtitleDrawerTab::Jimaku);
     let show_transcript = RwSignal::new(false);
+    let last_hovered_cue = RwSignal::new(Option::<SubtitleCue>::None);
 
     // Jimaku search state
     let default_search = initial
@@ -212,6 +230,7 @@ pub fn PlayerPage(
     let embedded_status = RwSignal::new(Option::<String>::None);
 
     let last_auto_fetched_fid = StoredValue::new(Option::<(usize, usize)>::None);
+    let last_dur_checked_track = StoredValue::new(Option::<(usize, String)>::None);
 
     let bump_controls = move || {
         last_activity_ms.set_value(js_sys::Date::now());
@@ -363,10 +382,11 @@ pub fn PlayerPage(
         });
     };
 
-    // Keep launch snapshot updated whenever subtitle track or offset changes
+    // Keep launch snapshot updated and clear hovered cue whenever subtitle track changes
     Effect::new(move |_| {
         let _ = subtitle_track.get();
         let _ = subtitle_offset_ms.get();
+        last_hovered_cue.set(None);
         sync_launch_snapshot();
     });
 
@@ -399,40 +419,33 @@ pub fn PlayerPage(
             .unwrap_or_else(|| info.name.clone());
         let target_ep = parse_episode_number(&fname);
         let search_q = suggest_anime_search_query(&info.name);
+        let context_name = format!("{} {}", info.name, fname);
+        let video_dur_sec = duration.get_untracked();
         let try_jimaku =
             cfg.subtitles.jimaku_enabled && !cfg.subtitles.jimaku_api_key.trim().is_empty();
         let try_embedded = cfg.subtitles.auto_load_japanese;
 
         leptos::task::spawn_local(async move {
             let mut loaded_from_jimaku = false;
-            if try_jimaku && !search_q.is_empty() {
-                if let Ok(entries) = api::search_jimaku(&search_q).await {
-                    jimaku_entries.set(entries.clone());
-                    if let Some(entry) = entries.into_iter().next() {
-                        jimaku_selected_entry.set(Some(entry.clone()));
-                        let mut files = api::fetch_jimaku_files(entry.id, target_ep)
-                            .await
-                            .unwrap_or_default();
-                        if files.is_empty() && target_ep.is_some() {
-                            files = api::fetch_jimaku_files(entry.id, None)
-                                .await
-                                .unwrap_or_default();
-                        }
-                        jimaku_files.set(files.clone());
-                        if let Some(best) = pick_best_jimaku_file(&files, target_ep) {
-                            if let Ok(track) =
-                                api::download_jimaku_subtitle(&best.url, &best.name).await
-                            {
-                                if subtitle_track.get_untracked().is_none()
-                                    && selected_file_id.get_untracked() == fid
-                                {
-                                    subtitle_track.set(Some(track));
-                                    subtitles_enabled.set(true);
-                                    send_heartbeat_now();
-                                    loaded_from_jimaku = true;
-                                }
-                            }
-                        }
+            if try_jimaku {
+                if let Some(track) = fetch_best_jimaku_track(
+                    &search_q,
+                    &context_name,
+                    target_ep,
+                    video_dur_sec,
+                    jimaku_entries,
+                    jimaku_selected_entry,
+                    jimaku_files,
+                )
+                .await
+                {
+                    if subtitle_track.get_untracked().is_none()
+                        && selected_file_id.get_untracked() == fid
+                    {
+                        subtitle_track.set(Some(track));
+                        subtitles_enabled.set(true);
+                        send_heartbeat_now();
+                        loaded_from_jimaku = true;
                     }
                 }
             }
@@ -449,6 +462,66 @@ pub fn PlayerPage(
                             send_heartbeat_now();
                         }
                     }
+                }
+            }
+        });
+    });
+
+    // Replace mismatched Jimaku tracks (e.g. TV-sponsor CC files) once video duration is known
+    Effect::new(move |_| {
+        let dur = duration.get();
+        let Some(track) = subtitle_track.get() else {
+            return;
+        };
+        let Some(info) = stream_info.get_untracked() else {
+            return;
+        };
+        let fid = selected_file_id.get_untracked();
+        if !track.id.starts_with("jimaku-") || !track_exceeds_video_duration(&track, dur) {
+            return;
+        }
+        let check_key = (fid, track.id.clone());
+        if last_dur_checked_track.get_value().as_ref() == Some(&check_key) {
+            return;
+        }
+        last_dur_checked_track.set_value(Some(check_key));
+
+        let cfg = settings.get_untracked();
+        if !cfg.subtitles.jimaku_enabled || cfg.subtitles.jimaku_api_key.trim().is_empty() {
+            return;
+        }
+        let fname = info
+            .files
+            .iter()
+            .find(|f| f.file_id == fid)
+            .map(|f| f.name.clone())
+            .unwrap_or_else(|| info.name.clone());
+        let target_ep = parse_episode_number(&fname);
+        let search_q = suggest_anime_search_query(&info.name);
+        let context_name = format!("{} {}", info.name, fname);
+        let bad_id = track.id;
+
+        leptos::task::spawn_local(async move {
+            if let Some(candidate) = fetch_best_jimaku_track(
+                &search_q,
+                &context_name,
+                target_ep,
+                dur,
+                jimaku_entries,
+                jimaku_selected_entry,
+                jimaku_files,
+            )
+            .await
+            {
+                if candidate.id != bad_id
+                    && selected_file_id.get_untracked() == fid
+                    && subtitle_track
+                        .get_untracked()
+                        .is_some_and(|cur| cur.id == bad_id)
+                {
+                    subtitle_track.set(Some(candidate));
+                    subtitles_enabled.set(true);
+                    send_heartbeat_now();
                 }
             }
         });
@@ -699,11 +772,19 @@ pub fn PlayerPage(
     let mine_current = move || {
         bump_controls();
         let cues = active_cues.get_untracked();
+        let hovered = last_hovered_cue.get_untracked();
         let selection = selected_subtitle_text();
         let cue = selection
             .as_deref()
             .and_then(|word| cues.iter().find(|cue| cue.text.contains(word)))
-            .or_else(|| cues.first());
+            .or_else(|| cues.first())
+            .or_else(|| {
+                hovered.as_ref().filter(|h| {
+                    selection
+                        .as_deref()
+                        .is_none_or(|word| h.text.contains(word))
+                })
+            });
         if let Some(cue) = cue {
             let time_ms =
                 video_ref.get_untracked().map(|v| (v.current_time() * 1000.0).round() as u64);
@@ -1219,10 +1300,14 @@ pub fn PlayerPage(
                                     each=move || active_cues.get()
                                     key=|c| format!("{}-{}", c.index, c.text)
                                     children=move |cue| {
+                                        let cue_hover = cue.clone();
                                         view! {
                                             <div
                                                 class="miiru-subtitle-line"
                                                 style=move || settings.get().subtitles.line_css()
+                                                on:mouseenter=move |_| {
+                                                    last_hovered_cue.set(Some(cue_hover.clone()));
+                                                }
                                             >
                                                 {cue.text}
                                             </div>

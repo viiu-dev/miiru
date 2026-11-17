@@ -662,6 +662,116 @@ pub fn select_initial_video_file(files: &[StreamFileEntry]) -> usize {
         .unwrap_or(0)
 }
 
+fn is_subtitle_filename(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".ass")
+        || lower.ends_with(".ssa")
+        || lower.ends_with(".srt")
+        || lower.ends_with(".vtt")
+}
+
+fn leading_bracket_tag(s: &str) -> Option<&str> {
+    let trimmed = s.trim_start();
+    let rest = trimmed.strip_prefix('[')?;
+    let end = rest.find(']')?;
+    let tag = rest[..end].trim();
+    if tag.is_empty() {
+        None
+    } else {
+        Some(tag)
+    }
+}
+
+fn has_token(haystack_lower: &str, token: &str) -> bool {
+    haystack_lower.match_indices(token).any(|(idx, _)| {
+        let bytes = haystack_lower.as_bytes();
+        let before_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let end = idx + token.len();
+        let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        before_ok && after_ok
+    })
+}
+
+/// Ranks Jimaku subtitle candidates for an anime release and episode, preferring matching
+/// BD/web release codecs and sources while demoting broadcast CC/SDH/AT-X/lyrics tracks.
+pub fn rank_jimaku_files(
+    files: &[JimakuFile],
+    target_ep: Option<u32>,
+    context_name: &str,
+) -> Vec<JimakuFile> {
+    let sub_files: Vec<&JimakuFile> = files
+        .iter()
+        .filter(|f| {
+            let lower = f.name.to_ascii_lowercase();
+            is_subtitle_filename(&lower)
+                && !lower.contains("lyrics")
+                && !lower.contains("op & ed")
+        })
+        .collect();
+    if sub_files.is_empty() {
+        return Vec::new();
+    }
+
+    let ep_matched: Vec<&JimakuFile> = if let Some(ep) = target_ep {
+        let matched: Vec<&JimakuFile> = sub_files
+            .iter()
+            .copied()
+            .filter(|f| parse_episode_number(&f.name) == Some(ep))
+            .collect();
+        if matched.is_empty() {
+            sub_files
+        } else {
+            matched
+        }
+    } else {
+        sub_files
+    };
+
+    let ctx_lower = context_name.to_ascii_lowercase();
+    let mut scored: Vec<(i32, &JimakuFile)> = ep_matched
+        .into_iter()
+        .map(|f| {
+            let name_lower = f.name.to_ascii_lowercase();
+            let mut score = 0i32;
+
+            for codec in ["opus", "flac", "hevc", "x265", "av1"] {
+                if has_token(&ctx_lower, codec) && has_token(&name_lower, codec) {
+                    score += 25;
+                }
+            }
+            for source in [
+                "bd", "bdrip", "bluray", "webrip", "web-dl", "web", "hdtv", "dvdrip", "remux",
+            ] {
+                if has_token(&ctx_lower, source) && has_token(&name_lower, source) {
+                    score += 15;
+                }
+            }
+            if let Some(tag) = leading_bracket_tag(&name_lower) {
+                if leading_bracket_tag(&ctx_lower) == Some(tag) || has_token(&ctx_lower, tag) {
+                    score += 15;
+                }
+            }
+            if name_lower.contains("[cc]") || name_lower.contains("[sdh]") {
+                score -= 30;
+            }
+            if has_token(&name_lower, "at-x") && !has_token(&ctx_lower, "at-x") {
+                score -= 45;
+            }
+            if name_lower.contains("jpn, eng") || name_lower.contains("eng, jpn") {
+                score -= 25;
+            }
+            if name_lower.ends_with(".srt") || name_lower.ends_with(".ass") {
+                score += 5;
+            }
+
+            (score, f)
+        })
+        .collect();
+
+    scored.sort_by(|a, b| b.0.cmp(&a.0));
+    scored.into_iter().map(|(_, f)| f.clone()).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -775,5 +885,52 @@ mod tests {
         assert!(parsed.general.auto_fetch_subtitles);
         assert_eq!(parsed.subtitles.text_color, "#ffffff");
         assert_eq!(parsed.subtitles.background_opacity, 78);
+    }
+
+    #[test]
+    fn ranks_jimaku_files_without_picking_tv_cc_first() {
+        let mk = |name: &str| JimakuFile {
+            name: name.to_string(),
+            url: format!("https://jimaku.cc/dl/{name}"),
+            size: 38_000,
+            last_modified: None,
+        };
+        let files = vec![
+            mk("Sample Series S01E01-[1080p][BDRIP][x265.FLAC].ja[cc].srt"),
+            mk("Sample Series - S01E01 - Episode One HDTV-1080p.ja.srt"),
+            mk("S1 E01 (OP & ED Lyrics).ass"),
+            mk("[ArchiveGroup] Sample Series - S01E01 (BD 1080p HEVC Opus) [66C118C2].srt"),
+            mk("[Studio] Sample the Rock! - 01 (1080p) [E04F4EFB][JPN].srt"),
+            mk("[Studio] Sample the Rock! - 01v2 (1080p) [ABDDAE16][JPN, ENG].ass"),
+            mk("[RawGroup] SAMPLE SERIES [01][Ma10p_1080p][x265_flac].AT-X.ja.ass"),
+            mk("サンプル番組_.S01E01.第一話.WEBRip.StreamA.ja[cc].srt"),
+            mk("サンプル番組！.S01E01.#1.第一話.WEBRip.StreamB.ja-jp[sdh].srt"),
+        ];
+        let ranked = rank_jimaku_files(
+            &files,
+            Some(1),
+            "[EncGroup] Sample Series (Season 01) [BD 1080p][HEVC x265 10bit][Multi-Sub] [EncGroup] Sample Series - 01.mkv",
+        );
+        let names: Vec<&str> = ranked.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(
+            names.first().copied(),
+            Some("[ArchiveGroup] Sample Series - S01E01 (BD 1080p HEVC Opus) [66C118C2].srt")
+        );
+        assert!(!names.contains(&"S1 E01 (OP & ED Lyrics).ass"));
+
+        let cc_pos = names
+            .iter()
+            .position(|&n| n == "Sample Series S01E01-[1080p][BDRIP][x265.FLAC].ja[cc].srt")
+            .unwrap();
+        let web_pos = names
+            .iter()
+            .position(|&n| n == "[Studio] Sample the Rock! - 01 (1080p) [E04F4EFB][JPN].srt")
+            .unwrap();
+        let atx_pos = names
+            .iter()
+            .position(|&n| n == "[RawGroup] SAMPLE SERIES [01][Ma10p_1080p][x265_flac].AT-X.ja.ass")
+            .unwrap();
+        assert!(web_pos < cc_pos);
+        assert!(web_pos < atx_pos);
     }
 }
