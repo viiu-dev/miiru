@@ -1,0 +1,6 @@
+/target
+/*.db
+/*.db-shm
+/*.db-wal
+/tmp-stream-cache
+/crates/miiru-server/assets/pkg/

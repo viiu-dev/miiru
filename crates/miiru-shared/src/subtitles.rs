@@ -1,0 +1,332 @@
+use serde::{Deserialize, Serialize};
+
+/// A single timed subtitle line rendered into the DOM for Yomitan scanning.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubtitleCue {
+    pub index: usize,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub text: String,
+}
+
+/// Supported subtitle file formats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SubtitleFormat {
+    Srt,
+    Vtt,
+    Ass,
+}
+
+/// Parsed subtitle track ready for client playback & cue jumping.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubtitleTrack {
+    pub id: String,
+    pub label: String,
+    pub language: Option<String>,
+    pub format: SubtitleFormat,
+    pub cues: Vec<SubtitleCue>,
+}
+
+/// Parse `.srt`, `.vtt`, or `.ass`/`.ssa` subtitle text into normalized cues.
+pub fn parse_subtitle_content(
+    id: impl Into<String>,
+    label: impl Into<String>,
+    language: Option<String>,
+    filename: &str,
+    content: &str,
+    strip_ass_tags: bool,
+) -> SubtitleTrack {
+    let lower = filename.to_ascii_lowercase();
+    let trimmed = content.trim_start_matches('\u{feff}').trim();
+
+    let format = if lower.ends_with(".ass") || lower.ends_with(".ssa") || trimmed.contains("[Events]")
+    {
+        SubtitleFormat::Ass
+    } else if lower.ends_with(".vtt") || trimmed.starts_with("WEBVTT") {
+        SubtitleFormat::Vtt
+    } else {
+        SubtitleFormat::Srt
+    };
+
+    let cues = match format {
+        SubtitleFormat::Srt | SubtitleFormat::Vtt => parse_srt_or_vtt(trimmed, strip_ass_tags),
+        SubtitleFormat::Ass => parse_ass(trimmed, strip_ass_tags),
+    };
+
+    SubtitleTrack {
+        id: id.into(),
+        label: label.into(),
+        language,
+        format,
+        cues,
+    }
+}
+
+fn parse_srt_or_vtt(content: &str, strip_tags: bool) -> Vec<SubtitleCue> {
+    let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
+    let mut cues = Vec::new();
+
+    for block in normalized.split("\n\n") {
+        let lines: Vec<&str> = block
+            .lines()
+            .map(str::trim_end)
+            .filter(|l| !l.trim().is_empty())
+            .collect();
+        if lines.is_empty() {
+            continue;
+        }
+
+        // Skip WEBVTT header, NOTE, or STYLE blocks.
+        if lines[0].starts_with("WEBVTT")
+            || lines[0].starts_with("NOTE")
+            || lines[0].starts_with("STYLE")
+        {
+            continue;
+        }
+
+        let Some(arrow_pos) = lines.iter().position(|l| l.contains("-->")) else {
+            continue;
+        };
+
+        let timing_line = lines[arrow_pos];
+        let Some((start_raw, rest)) = timing_line.split_once("-->") else {
+            continue;
+        };
+        let end_raw = rest.split_whitespace().next().unwrap_or("");
+
+        let (Some(start_ms), Some(end_ms)) = (
+            parse_timestamp_ms(start_raw.trim()),
+            parse_timestamp_ms(end_raw.trim()),
+        ) else {
+            continue;
+        };
+
+        let raw_text = lines[arrow_pos + 1..].join("\n");
+        let text = clean_cue_text(&raw_text, strip_tags);
+        if text.is_empty() {
+            continue;
+        }
+
+        cues.push(SubtitleCue {
+            index: cues.len(),
+            start_ms,
+            end_ms,
+            text,
+        });
+    }
+
+    cues.sort_by_key(|c| (c.start_ms, c.end_ms));
+    for (idx, cue) in cues.iter_mut().enumerate() {
+        cue.index = idx;
+    }
+    cues
+}
+
+fn parse_ass(content: &str, strip_tags: bool) -> Vec<SubtitleCue> {
+    let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
+    let mut in_events = false;
+    let mut format_fields: Vec<String> = vec![
+        "Layer", "Start", "End", "Style", "Name", "MarginL", "MarginR", "MarginV", "Effect",
+        "Text",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+
+    let mut cues = Vec::new();
+
+    for line in normalized.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_events = trimmed.eq_ignore_ascii_case("[Events]");
+            continue;
+        }
+        if !in_events {
+            continue;
+        }
+
+        if let Some(rest) = trimmed.strip_prefix("Format:") {
+            format_fields = rest
+                .split(',')
+                .map(|f| f.trim().to_string())
+                .collect();
+            continue;
+        }
+
+        let Some(payload) = trimmed.strip_prefix("Dialogue:") else {
+            continue;
+        };
+
+        let field_count = format_fields.len();
+        if field_count < 3 {
+            continue;
+        }
+
+        let parts: Vec<&str> = payload.splitn(field_count, ',').collect();
+        if parts.len() < field_count {
+            continue;
+        }
+
+        let start_idx = format_fields
+            .iter()
+            .position(|f| f.eq_ignore_ascii_case("Start"))
+            .unwrap_or(1);
+        let end_idx = format_fields
+            .iter()
+            .position(|f| f.eq_ignore_ascii_case("End"))
+            .unwrap_or(2);
+        let text_idx = format_fields
+            .iter()
+            .position(|f| f.eq_ignore_ascii_case("Text"))
+            .unwrap_or(field_count - 1);
+
+        let (Some(start_ms), Some(end_ms)) = (
+            parse_timestamp_ms(parts[start_idx].trim()),
+            parse_timestamp_ms(parts[end_idx].trim()),
+        ) else {
+            continue;
+        };
+
+        let raw_text = parts[text_idx]
+            .replace("\\N", "\n")
+            .replace("\\n", "\n")
+            .replace("\\h", " ");
+        let text = clean_cue_text(&raw_text, strip_tags);
+        if text.is_empty() {
+            continue;
+        }
+
+        cues.push(SubtitleCue {
+            index: cues.len(),
+            start_ms,
+            end_ms,
+            text,
+        });
+    }
+
+    cues.sort_by_key(|c| (c.start_ms, c.end_ms));
+    for (idx, cue) in cues.iter_mut().enumerate() {
+        cue.index = idx;
+    }
+    cues
+}
+
+/// Parses `HH:MM:SS,mmm`, `HH:MM:SS.mmm`, `MM:SS.mmm`, or `H:MM:SS.cc` into milliseconds.
+pub fn parse_timestamp_ms(raw: &str) -> Option<u64> {
+    let cleaned = raw.trim();
+    let (hms, frac_str) = match cleaned.split_once(',').or_else(|| cleaned.split_once('.')) {
+        Some((left, right)) => (left, right),
+        None => (cleaned, "0"),
+    };
+
+    let mut parts = hms.split(':').rev();
+    let secs: u64 = parts.next()?.trim().parse().ok()?;
+    let mins: u64 = parts.next().unwrap_or("0").trim().parse().ok()?;
+    let hours: u64 = parts.next().unwrap_or("0").trim().parse().ok()?;
+
+    let frac_digits: String = frac_str.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let ms = match frac_digits.len() {
+        0 => 0,
+        1 => frac_digits.parse::<u64>().ok()? * 100,
+        2 => frac_digits.parse::<u64>().ok()? * 10,
+        _ => frac_digits[..3].parse::<u64>().ok()?,
+    };
+
+    Some((hours * 3600 + mins * 60 + secs) * 1000 + ms)
+}
+
+fn clean_cue_text(input: &str, strip_tags: bool) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_ass_brace = false;
+    let mut in_html_tag = false;
+
+    for ch in input.chars() {
+        if strip_tags {
+            if ch == '{' {
+                in_ass_brace = true;
+                continue;
+            }
+            if ch == '}' && in_ass_brace {
+                in_ass_brace = false;
+                continue;
+            }
+            if ch == '<' {
+                in_html_tag = true;
+                continue;
+            }
+            if ch == '>' && in_html_tag {
+                in_html_tag = false;
+                continue;
+            }
+        }
+        if !in_ass_brace && !in_html_tag {
+            out.push(ch);
+        }
+    }
+
+    out.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_srt_cues() {
+        let srt = "\
+1
+00:00:01,500 --> 00:00:04,250
+今日はいい天気ですね。
+
+2
+00:00:05,000 --> 00:00:08,100
+<i>本当だね！</i>
+";
+        let track = parse_subtitle_content("1", "Test SRT", Some("ja".into()), "ep1.srt", srt, true);
+        assert_eq!(track.format, SubtitleFormat::Srt);
+        assert_eq!(track.cues.len(), 2);
+        assert_eq!(track.cues[0].start_ms, 1500);
+        assert_eq!(track.cues[0].end_ms, 4250);
+        assert_eq!(track.cues[0].text, "今日はいい天気ですね。");
+        assert_eq!(track.cues[1].text, "本当だね！");
+    }
+
+    #[test]
+    fn parses_vtt_cues() {
+        let vtt = "\
+WEBVTT
+
+00:10.500 --> 00:13.000 align:start
+言葉を探す
+";
+        let track = parse_subtitle_content("2", "Test VTT", None, "ep1.vtt", vtt, true);
+        assert_eq!(track.format, SubtitleFormat::Vtt);
+        assert_eq!(track.cues.len(), 1);
+        assert_eq!(track.cues[0].start_ms, 10_500);
+        assert_eq!(track.cues[0].end_ms, 13_000);
+        assert_eq!(track.cues[0].text, "言葉を探す");
+    }
+
+    #[test]
+    fn parses_ass_cues_and_strips_override_tags() {
+        let ass = "\
+[Script Info]
+Title: Test
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:01:02.34,0:01:05.78,Default,,0,0,0,,{\\pos(320,240)\\fad(100,100)}こんにちは\\N世界
+";
+        let track = parse_subtitle_content("3", "Test ASS", Some("ja".into()), "ep1.ass", ass, true);
+        assert_eq!(track.format, SubtitleFormat::Ass);
+        assert_eq!(track.cues.len(), 1);
+        assert_eq!(track.cues[0].start_ms, 62_340);
+        assert_eq!(track.cues[0].end_ms, 65_780);
+        assert_eq!(track.cues[0].text, "こんにちは\n世界");
+    }
+}
