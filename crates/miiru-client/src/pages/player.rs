@@ -781,9 +781,27 @@ pub fn PlayerPage(
 
     let mining_busy = RwSignal::new(false);
     let mining_status = RwSignal::new(Option::<(bool, String)>::None);
+    let mining_status_seq = Arc::new(AtomicU64::new(0));
+    let show_mining_toast = {
+        let mining_status_seq = mining_status_seq.clone();
+        Callback::new(move |(ok, msg): (bool, String)| {
+            let seq = mining_status_seq.fetch_add(1, Ordering::Relaxed) + 1;
+            mining_status.try_set(Some((ok, msg)));
+            let seq_ref = mining_status_seq.clone();
+            let timeout_ms = if ok { 2400 } else { 4500 };
+            leptos::task::spawn_local(async move {
+                TimeoutFuture::new(timeout_ms).await;
+                if seq_ref.load(Ordering::Relaxed) == seq {
+                    mining_status.try_set(None);
+                }
+            });
+        })
+    };
     let mine_cue_cb = Callback::new(
         move |(cue, at_ms, target_note_id, is_auto): (SubtitleCue, Option<u64>, Option<u64>, bool)| {
-            bump_controls();
+            if !is_auto {
+                bump_controls();
+            }
             if mining_busy.try_get_untracked().unwrap_or(true) {
                 return;
             }
@@ -800,7 +818,7 @@ pub fn PlayerPage(
                 }
             }
             if end_ms <= start_ms {
-                mining_status.try_set(Some((false, "This cue is outside the video timeline.".into())));
+                let _ = show_mining_toast.try_run((false, "Cue is outside the video timeline.".into()));
                 return;
             }
             let screenshot_ms = at_ms
@@ -821,9 +839,13 @@ pub fn PlayerPage(
             mining_busy.try_set(true);
             mining_status.try_set(None);
             leptos::task::spawn_local(async move {
-                let prefix = if is_auto { "Auto-updated" } else { "Updated" };
                 let status = match api::request_mining_capture(&req).await {
                     Ok(result) => {
+                        let word_label = result
+                            .mined_word
+                            .as_ref()
+                            .map(|mw| mw.word.clone())
+                            .filter(|w| !w.trim().is_empty());
                         if let Some(mw) = result.mined_word.clone() {
                             mined_words.try_update(|list| {
                                 list.retain(|item| item.id != mw.id && item.note_id != mw.note_id);
@@ -831,19 +853,11 @@ pub fn PlayerPage(
                             });
                         }
                         if result.updated_fields == 0 {
-                            (
-                                true,
-                                "No fields needed updating. Check your field mappings and overwrite settings."
-                                    .into(),
-                            )
+                            (true, "Anki unchanged".to_string())
+                        } else if let Some(w) = word_label {
+                            (true, format!("Anki synced: {w}"))
                         } else {
-                            (
-                                true,
-                                format!(
-                                    "{prefix} Anki note {} ({} fields).",
-                                    result.note_id, result.updated_fields
-                                ),
-                            )
+                            (true, format!("Anki updated ({} fields)", result.updated_fields))
                         }
                     }
                     Err(message) => (false, message),
@@ -851,9 +865,8 @@ pub fn PlayerPage(
                 if mining_busy.is_disposed() {
                     return;
                 }
-                mining_status.try_set(Some(status));
                 mining_busy.try_set(false);
-                bump_controls();
+                let _ = show_mining_toast.try_run(status);
             });
         },
     );
@@ -885,10 +898,10 @@ pub fn PlayerPage(
                 .map(|v| (v.current_time() * 1000.0).round() as u64);
             mine_cue(cue.clone(), time_ms, None, false);
         } else if mining_busy.try_get_untracked() == Some(false) {
-            mining_status.try_set(Some((
+            let _ = show_mining_toast.try_run((
                 false,
                 "Choose a cue in the transcript or wait for a subtitle.".into(),
-            )));
+            ));
         }
     };
 
@@ -1824,6 +1837,24 @@ pub fn PlayerPage(
                             <div class="player-buffering-badge">"Buffering..."</div>
                         </Show>
 
+                        <div role="status" aria-live="polite">
+                            {move || {
+                                let status = if mining_busy.get() {
+                                    Some(("mining-toast", "Syncing Anki…".to_string()))
+                                } else {
+                                    mining_status.get().map(|(ok, message)| {
+                                        let class = if ok {
+                                            "mining-toast"
+                                        } else {
+                                            "mining-toast mining-toast-error"
+                                        };
+                                        (class, message)
+                                    })
+                                };
+                                status.map(|(class, message)| view! { <span class=class>{message}</span> })
+                            }}
+                        </div>
+
                         <Show when=move || !active_cues.get().is_empty()>
                             <div
                                 class="miiru-subtitle-overlay"
@@ -2251,19 +2282,6 @@ pub fn PlayerPage(
                                         </Show>
                                     </button>
                                 </div>
-                            </div>
-                            <div role="status">
-                                {move || {
-                                    let status = if mining_busy.get() {
-                                        Some(("mining-status text-sub", "Updating Anki…".to_string()))
-                                    } else {
-                                        mining_status.get().map(|(ok, message)| {
-                                            let class = if ok { "mining-status alert-success" } else { "mining-status alert-danger" };
-                                            (class, message)
-                                        })
-                                    };
-                                    status.map(|(class, message)| view! { <p class=class>{message}</p> })
-                                }}
                             </div>
                         </div>
                     </div>
