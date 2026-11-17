@@ -61,14 +61,18 @@ impl<'a> AnkiConnect<'a> {
             .with_context(|| format!("AnkiConnect returned an unexpected result for {action}"))
     }
 
-    pub async fn latest_note_id_opt(&self, deck: &str) -> Result<Option<u64>> {
+    pub async fn deck_note_ids(&self, deck: &str) -> Result<Vec<u64>> {
         let deck = deck
             .replace('\\', "\\\\")
             .replace('"', "\\\"")
             .replace('*', "\\*")
             .replace('_', "\\_");
         let query = format!("\"deck:{deck}\" -\"deck:{deck}::*\"");
-        let ids: Vec<u64> = self.call("findNotes", json!({ "query": query })).await?;
+        self.call("findNotes", json!({ "query": query })).await
+    }
+
+    pub async fn latest_note_id_opt(&self, deck: &str) -> Result<Option<u64>> {
+        let ids = self.deck_note_ids(deck).await?;
         Ok(ids.into_iter().max())
     }
 
@@ -84,6 +88,13 @@ impl<'a> AnkiConnect<'a> {
             .into_iter()
             .next()
             .context("The Anki note no longer exists.")
+    }
+
+    pub async fn notes_batch(&self, ids: &[u64]) -> Result<Vec<Note>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.call("notesInfo", json!({ "notes": ids })).await
     }
 
     pub async fn store_media(&self, filename: String, bytes: &[u8]) -> Result<String> {

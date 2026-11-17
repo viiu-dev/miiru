@@ -14,6 +14,8 @@ pub struct MiningSettings {
     pub fields: BTreeMap<MiningField, FieldMapping>,
     #[serde(default = "default_true")]
     pub auto_update_new_notes: bool,
+    #[serde(default)]
+    pub highlight_mined_words: bool,
 }
 
 impl Default for MiningSettings {
@@ -23,6 +25,7 @@ impl Default for MiningSettings {
             model: String::new(),
             fields: BTreeMap::new(),
             auto_update_new_notes: true,
+            highlight_mined_words: false,
         }
     }
 }

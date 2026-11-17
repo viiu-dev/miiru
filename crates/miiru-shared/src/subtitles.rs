@@ -18,6 +18,21 @@ pub enum SubtitleFormat {
     Ass,
 }
 
+/// Automatically detected Opening or Ending segment inside a subtitle track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkipKind {
+    Opening,
+    Ending,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkipSegment {
+    pub kind: SkipKind,
+    pub start_ms: u64,
+    pub end_ms: u64,
+}
+
 /// Parsed subtitle track ready for client playback & cue jumping.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubtitleTrack {
@@ -26,6 +41,8 @@ pub struct SubtitleTrack {
     pub language: Option<String>,
     pub format: SubtitleFormat,
     pub cues: Vec<SubtitleCue>,
+    #[serde(default)]
+    pub segments: Vec<SkipSegment>,
 }
 
 /// Parse `.srt`, `.vtt`, or `.ass`/`.ssa` subtitle text into normalized cues.
@@ -49,8 +66,8 @@ pub fn parse_subtitle_content(
         SubtitleFormat::Srt
     };
 
-    let cues = match format {
-        SubtitleFormat::Srt | SubtitleFormat::Vtt => parse_srt_or_vtt(trimmed, strip_ass_tags),
+    let (cues, segments) = match format {
+        SubtitleFormat::Srt | SubtitleFormat::Vtt => (parse_srt_or_vtt(trimmed, strip_ass_tags), Vec::new()),
         SubtitleFormat::Ass => parse_ass(trimmed, strip_ass_tags),
     };
 
@@ -60,6 +77,7 @@ pub fn parse_subtitle_content(
         language,
         format,
         cues,
+        segments,
     }
 }
 
@@ -123,7 +141,27 @@ fn parse_srt_or_vtt(content: &str, strip_tags: bool) -> Vec<SubtitleCue> {
     cues
 }
 
-fn parse_ass(content: &str, strip_tags: bool) -> Vec<SubtitleCue> {
+fn classify_ass_style_skip(style: &str) -> Option<SkipKind> {
+    let norm = style
+        .to_ascii_lowercase()
+        .replace(['_', '-', '.', '(', ')', '[', ']'], " ");
+    let tokens: Vec<&str> = norm.split_whitespace().collect();
+    if tokens
+        .iter()
+        .any(|t| matches!(*t, "op" | "opening" | "opjp" | "oprom" | "optl" | "opkanji"))
+    {
+        return Some(SkipKind::Opening);
+    }
+    if tokens
+        .iter()
+        .any(|t| matches!(*t, "ed" | "ending" | "edjp" | "edrom" | "edtl" | "edkanji"))
+    {
+        return Some(SkipKind::Ending);
+    }
+    None
+}
+
+fn parse_ass(content: &str, strip_tags: bool) -> (Vec<SubtitleCue>, Vec<SkipSegment>) {
     let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
     let mut in_events = false;
     let mut format_fields: Vec<String> = vec![
@@ -135,6 +173,8 @@ fn parse_ass(content: &str, strip_tags: bool) -> Vec<SubtitleCue> {
     .collect();
 
     let mut cues = Vec::new();
+    let mut op_ranges: Vec<(u64, u64)> = Vec::new();
+    let mut ed_ranges: Vec<(u64, u64)> = Vec::new();
 
     for line in normalized.lines() {
         let trimmed = line.trim();
@@ -176,6 +216,9 @@ fn parse_ass(content: &str, strip_tags: bool) -> Vec<SubtitleCue> {
             .iter()
             .position(|f| f.eq_ignore_ascii_case("End"))
             .unwrap_or(2);
+        let style_idx = format_fields
+            .iter()
+            .position(|f| f.eq_ignore_ascii_case("Style"));
         let text_idx = format_fields
             .iter()
             .position(|f| f.eq_ignore_ascii_case("Text"))
@@ -187,6 +230,15 @@ fn parse_ass(content: &str, strip_tags: bool) -> Vec<SubtitleCue> {
         ) else {
             continue;
         };
+
+        if let Some(kind) = style_idx.and_then(|i| classify_ass_style_skip(parts[i])) {
+            if end_ms > start_ms {
+                match kind {
+                    SkipKind::Opening => op_ranges.push((start_ms, end_ms)),
+                    SkipKind::Ending => ed_ranges.push((start_ms, end_ms)),
+                }
+            }
+        }
 
         let raw_text = parts[text_idx]
             .replace("\\N", "\n")
@@ -209,7 +261,84 @@ fn parse_ass(content: &str, strip_tags: bool) -> Vec<SubtitleCue> {
     for (idx, cue) in cues.iter_mut().enumerate() {
         cue.index = idx;
     }
-    cues
+    let mut segments = Vec::new();
+    for (kind, ranges) in [(SkipKind::Opening, op_ranges), (SkipKind::Ending, ed_ranges)] {
+        if let (Some(min_s), Some(max_e)) = (
+            ranges.iter().map(|r| r.0).min(),
+            ranges.iter().map(|r| r.1).max(),
+        ) {
+            let span = max_e.saturating_sub(min_s);
+            if (40_000..=140_000).contains(&span) {
+                segments.push(SkipSegment {
+                    kind,
+                    start_ms: min_s,
+                    end_ms: max_e,
+                });
+            }
+        }
+    }
+    (cues, segments)
+}
+
+/// Returns OP/ED skip segments combining explicit ASS style segments with dialogue-gap detection.
+pub fn detect_op_ed_segments_for_duration(
+    track: &SubtitleTrack,
+    duration_ms: u64,
+) -> Vec<SkipSegment> {
+    let mut out = track.segments.clone();
+    let has_op = out.iter().any(|s| s.kind == SkipKind::Opening);
+    let has_ed = out.iter().any(|s| s.kind == SkipKind::Ending);
+
+    if duration_ms < 600_000 || track.cues.is_empty() {
+        return out;
+    }
+
+    let mut gaps: Vec<(u64, u64)> = Vec::new();
+    if let Some(first) = track.cues.first() {
+        if (70_000..=115_000).contains(&first.start_ms) {
+            gaps.push((0, first.start_ms));
+        }
+    }
+    for pair in track.cues.windows(2) {
+        let g_start = pair[0].end_ms;
+        let g_end = pair[1].start_ms;
+        if g_end > g_start {
+            let len = g_end - g_start;
+            if (70_000..=120_000).contains(&len) {
+                gaps.push((g_start, g_end));
+            }
+        }
+    }
+    if let Some(last) = track.cues.last() {
+        if duration_ms > last.end_ms {
+            let len = duration_ms - last.end_ms;
+            if (70_000..=125_000).contains(&len) {
+                gaps.push((last.end_ms, duration_ms));
+            }
+        }
+    }
+
+    if !has_op {
+        if let Some(&(start_ms, end_ms)) = gaps.iter().find(|&&(s, _)| s <= 330_000) {
+            out.push(SkipSegment {
+                kind: SkipKind::Opening,
+                start_ms,
+                end_ms,
+            });
+        }
+    }
+    if !has_ed {
+        let ed_floor = duration_ms.saturating_sub(360_000);
+        if let Some(&(start_ms, end_ms)) = gaps.iter().rev().find(|&&(s, _)| s >= ed_floor) {
+            out.push(SkipSegment {
+                kind: SkipKind::Ending,
+                start_ms,
+                end_ms,
+            });
+        }
+    }
+
+    out
 }
 
 /// Parses `HH:MM:SS,mmm`, `HH:MM:SS.mmm`, `MM:SS.mmm`, or `H:MM:SS.cc` into milliseconds.

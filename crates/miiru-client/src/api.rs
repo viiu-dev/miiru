@@ -389,3 +389,11 @@ pub async fn delete_mined_word(id: i64) -> Result<(), String> {
     }
     Ok(())
 }
+
+pub async fn fetch_known_anki_words() -> Result<Vec<String>, String> {
+    let resp = Request::get("/api/mining/known-words")
+        .send()
+        .await
+        .map_err(|e| format!("Network error: {e}"))?;
+    parse_json_response(resp).await
+}

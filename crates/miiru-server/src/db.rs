@@ -782,6 +782,7 @@ mod tests {
             label: "Bocchi Ep 1.ass".into(),
             language: Some("ja".into()),
             format: SubtitleFormat::Ass,
+            segments: Vec::new(),
             cues: vec![SubtitleCue {
                 index: 0,
                 start_ms: 1000,
@@ -815,6 +816,7 @@ mod tests {
             label: "Bocchi Ep 3.ass".into(),
             language: Some("ja".into()),
             format: SubtitleFormat::Ass,
+            segments: Vec::new(),
             cues: vec![SubtitleCue {
                 index: 0,
                 start_ms: 2000,
