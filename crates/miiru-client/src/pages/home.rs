@@ -1,16 +1,23 @@
+use std::collections::HashSet;
+
 use leptos::prelude::*;
 use miiru_shared::{
-    ActiveStreamInfo, AppSettings, StartStreamRequest, TorrentSearchResult, WatchSessionRecord,
+    parse_episode_number, subtitles::SubtitleTrack, ActiveStreamInfo, AppSettings,
+    StartStreamRequest, TorrentSearchResult, WatchSessionRecord,
 };
 
-use crate::api;
+use crate::{
+    api,
+    icons::{IconPlay, IconRefreshCw, IconSearch, IconTrash2},
+};
 
 #[derive(Debug, Clone)]
 pub struct PlayerLaunchState {
     pub stream: ActiveStreamInfo,
     pub magnet_or_url: String,
     pub initial_seek_sec: Option<f64>,
-    pub initial_subtitle_hint: Option<String>,
+    pub subtitle_track: Option<SubtitleTrack>,
+    pub subtitle_offset_ms: i64,
 }
 
 pub fn format_duration_sec(sec: f64) -> String {
@@ -25,6 +32,49 @@ pub fn format_duration_sec(sec: f64) -> String {
         format!("{hrs:02}:{mins:02}:{secs:02}")
     } else {
         format!("{mins:02}:{secs:02}")
+    }
+}
+
+/// Normalizes an anime torrent/file title to group individual episodes of the same series.
+pub fn normalize_anime_group_key(title: &str) -> String {
+    let mut cleaned = String::new();
+    let mut depth = 0usize;
+    for ch in title.chars() {
+        match ch {
+            '[' | '(' => depth += 1,
+            ']' | ')' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => cleaned.push(ch),
+            _ => {}
+        }
+    }
+    let cleaned = cleaned
+        .rsplit_once('.')
+        .map(|(stem, _)| stem)
+        .unwrap_or(&cleaned);
+    let base = cleaned
+        .split(" - ")
+        .next()
+        .unwrap_or(cleaned)
+        .replace(['.', '_'], " ");
+
+    let tokens: Vec<String> = base
+        .split_whitespace()
+        .filter(|w| {
+            let low = w.to_ascii_lowercase();
+            !low.starts_with("ep")
+                && !(low.starts_with('s')
+                    && low.contains('e')
+                    && low.chars().any(|c| c.is_ascii_digit()))
+                && !w.chars().all(|c| c.is_ascii_digit())
+                && !matches!(low.as_str(), "1080p" | "720p" | "480p" | "2160p" | "mkv" | "mp4")
+        })
+        .map(|w| w.to_ascii_lowercase())
+        .collect();
+
+    if tokens.is_empty() {
+        title.to_ascii_lowercase()
+    } else {
+        tokens.join(" ")
     }
 }
 
@@ -43,6 +93,24 @@ pub fn HomePage(
     let launching_id = RwSignal::new(Option::<String>::None);
     let error_msg = RwSignal::new(Option::<String>::None);
     let has_searched = RwSignal::new(false);
+
+    // Deduplicate recent sessions by anime (info_hash + normalized anime title),
+    // keeping only the most recently watched episode per anime.
+    let grouped_sessions = Memo::new(move |_| {
+        let raw = sessions.get();
+        let mut seen_hashes = HashSet::new();
+        let mut seen_names = HashSet::new();
+        let mut grouped = Vec::new();
+        for rec in raw {
+            let hash_ok = seen_hashes.insert(rec.info_hash.clone());
+            let name_key = normalize_anime_group_key(&rec.torrent_title);
+            let name_ok = seen_names.insert(name_key);
+            if hash_ok && name_ok {
+                grouped.push(rec);
+            }
+        }
+        grouped
+    });
 
     let do_search = move || {
         let q = query.get().trim().to_string();
@@ -72,19 +140,38 @@ pub fn HomePage(
     let launch_stream = move |req: StartStreamRequest,
                               key: String,
                               seek_sec: Option<f64>,
-                              sub_hint: Option<String>| {
+                              sub_track: Option<SubtitleTrack>,
+                              sub_offset_ms: i64| {
         let magnet_fallback = req.magnet_or_url.clone();
         launching_id.set(Some(key));
         error_msg.set(None);
         leptos::task::spawn_local(async move {
             match api::start_stream(&req).await {
                 Ok(stream) => {
+                    // Check if we already have saved progress & subtitles for this anime episode
+                    let mut final_seek = seek_sec;
+                    let mut final_sub = sub_track;
+                    let mut final_offset = sub_offset_ms;
+                    if final_seek.is_none() && final_sub.is_none() {
+                        if let Ok(Some(saved)) =
+                            api::fetch_episode_session(&stream.info_hash, stream.selected_file_id)
+                                .await
+                        {
+                            if saved.position_sec > 0.0 {
+                                final_seek = Some(saved.position_sec);
+                            }
+                            final_sub = saved.subtitle_track_data;
+                            final_offset = saved.subtitle_offset_ms;
+                        }
+                    }
+
                     launching_id.set(None);
                     on_open_player.run(PlayerLaunchState {
                         stream,
                         magnet_or_url: magnet_fallback,
-                        initial_seek_sec: seek_sec,
-                        initial_subtitle_hint: sub_hint,
+                        initial_seek_sec: final_seek,
+                        subtitle_track: final_sub,
+                        subtitle_offset_ms: final_offset,
                     });
                 }
                 Err(e) => {
@@ -118,6 +205,7 @@ pub fn HomePage(
             "direct-magnet".to_string(),
             None,
             None,
+            0,
         );
     };
 
@@ -136,7 +224,7 @@ pub fn HomePage(
                     <div>
                         <h1 class="page-title">"Stream Media & Mine Vocabulary"</h1>
                         <p class="page-subtitle">
-                            "Search torrents across your configured trackers, stream straight in-browser with Yomitan-scannable subtitles."
+                            "Play magnet links, .torrent files, or search your user-configured sources with Yomitan-ready subtitles."
                         </p>
                     </div>
                 </div>
@@ -175,7 +263,8 @@ pub fn HomePage(
                         type="submit"
                         disabled=move || searching.get()
                     >
-                        {move || if searching.get() { "Searching..." } else { "Search" }}
+                        <IconSearch size=15 />
+                        <span>{move || if searching.get() { "Searching..." } else { "Search" }}</span>
                     </button>
                 </form>
 
@@ -192,13 +281,16 @@ pub fn HomePage(
                         type="submit"
                         disabled=move || launching_id.get().as_deref() == Some("direct-magnet")
                     >
-                        {move || {
-                            if launching_id.get().as_deref() == Some("direct-magnet") {
-                                "Connecting..."
-                            } else {
-                                "Play Magnet / URL"
-                            }
-                        }}
+                        <IconPlay size=15 />
+                        <span>
+                            {move || {
+                                if launching_id.get().as_deref() == Some("direct-magnet") {
+                                    "Connecting..."
+                                } else {
+                                    "Play Magnet / URL"
+                                }
+                            }}
+                        </span>
                     </button>
                 </form>
 
@@ -217,17 +309,18 @@ pub fn HomePage(
                 />
             </section>
 
-            <Show when=move || !sessions.get().is_empty()>
+            <Show when=move || !grouped_sessions.get().is_empty()>
                 <section class="card">
                     <div class="section-header">
-                        <h2>"Active & Recent Playback (Tracked by Server)"</h2>
-                        <button class="btn btn-ghost btn-sm" type="button" on:click=refresh_sessions>
-                            "Refresh"
+                        <h2>"Currently Watching"</h2>
+                        <button class="btn btn-ghost btn-sm" type="button" on:click=refresh_sessions title="Refresh recent anime list">
+                            <IconRefreshCw size=14 />
+                            <span>"Refresh"</span>
                         </button>
                     </div>
                     <div class="session-grid">
                         <For
-                            each=move || sessions.get()
+                            each=move || grouped_sessions.get()
                             key=|s| format!("{}-{}-{}", s.id, s.updated_at, s.position_sec as u64)
                             children=move |s| {
                                 let pct = if s.duration_sec > 0.0 {
@@ -241,17 +334,21 @@ pub fn HomePage(
                                 let title = s.torrent_title.clone();
                                 let file_id = s.file_id;
                                 let pos = s.position_sec;
-                                let sub_hint = s.subtitle_track.clone();
+                                let sub_track = s.subtitle_track_data.clone();
+                                let sub_offset = s.subtitle_offset_ms;
                                 let sid = s.id;
+                                let hash_del = s.info_hash.clone();
+
+                                let ep_label = parse_episode_number(&s.file_name)
+                                    .map(|ep| format!("Episode {ep}"))
+                                    .unwrap_or_else(|| "Recent Episode".to_string());
 
                                 view! {
                                     <div class="session-card">
                                         <div class="session-top">
-                                            <span class="badge badge-accent">
+                                            <span class="badge badge-accent">{ep_label}</span>
+                                            <span class="badge badge-surface">
                                                 {if s.is_playing { "Playing" } else { "Paused" }}
-                                            </span>
-                                            <span class="session-rate">
-                                                {format!("{:.2}x", s.playback_rate)}
                                             </span>
                                         </div>
                                         <div class="session-title" title=s.torrent_title.clone()>
@@ -290,27 +387,30 @@ pub fn HomePage(
                                                             },
                                                             session_key.clone(),
                                                             Some(pos),
-                                                            sub_hint.clone(),
+                                                            sub_track.clone(),
+                                                            sub_offset,
                                                         );
                                                     }
                                                 >
-                                                    "Resume"
+                                                    <IconPlay size=13 />
+                                                    <span>"Resume"</span>
                                                 </button>
                                                 <button
                                                     class="btn btn-ghost btn-sm"
                                                     type="button"
-                                                    title="Remove from history"
+                                                    title="Remove anime from history"
                                                     on:click=move |_| {
+                                                        let del_hash = hash_del.clone();
                                                         leptos::task::spawn_local(async move {
                                                             if api::delete_watch_session(sid).await.is_ok() {
                                                                 sessions.update(|list| {
-                                                                    list.retain(|item| item.id != sid);
+                                                                    list.retain(|item| item.id != sid && item.info_hash != del_hash);
                                                                 });
                                                             }
                                                         });
                                                     }
                                                 >
-                                                    "✕"
+                                                    <IconTrash2 size=14 />
                                                 </button>
                                             </div>
                                         </div>
@@ -405,19 +505,23 @@ pub fn HomePage(
                                                                     rid.clone(),
                                                                     None,
                                                                     None,
+                                                                    0,
                                                                 );
                                                             }
                                                         >
-                                                            {
-                                                                let rid_lbl = item.id.clone();
-                                                                move || {
-                                                                    if launching_id.get().as_deref() == Some(rid_lbl.as_str()) {
-                                                                        "Loading..."
-                                                                    } else {
-                                                                        "▶ Play"
+                                                            <IconPlay size=13 />
+                                                            <span>
+                                                                {
+                                                                    let rid_lbl = item.id.clone();
+                                                                    move || {
+                                                                        if launching_id.get().as_deref() == Some(rid_lbl.as_str()) {
+                                                                            "Loading..."
+                                                                        } else {
+                                                                            "Play"
+                                                                        }
                                                                     }
                                                                 }
-                                                            }
+                                                            </span>
                                                         </button>
                                                     </td>
                                                 </tr>

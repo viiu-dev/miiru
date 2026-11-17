@@ -1,6 +1,8 @@
 mod api;
+mod icons;
 mod pages;
 
+use icons::{IconAlertTriangle, IconPlay, IconSearch, IconSettings};
 use leptos::prelude::*;
 use miiru_shared::{AppSettings, WatchSessionRecord};
 use pages::{
@@ -21,12 +23,17 @@ enum ActiveRoute {
 fn App() -> impl IntoView {
     let route = RwSignal::new(ActiveRoute::Home);
     let settings = RwSignal::new(AppSettings::default());
+    let saved_settings = RwSignal::new(AppSettings::default());
     let sessions = RwSignal::new(Vec::<WatchSessionRecord>::new());
     let launch_state = RwSignal::new(Option::<PlayerLaunchState>::None);
+    let pending_route = RwSignal::new(Option::<ActiveRoute>::None);
+    let modal_saving = RwSignal::new(false);
+    let modal_error = RwSignal::new(Option::<String>::None);
 
     // Load initial settings & server-tracked playback sessions
     leptos::task::spawn_local(async move {
         if let Ok(loaded) = api::fetch_settings().await {
+            saved_settings.set(loaded.clone());
             settings.set(loaded);
         }
         if let Ok(history) = api::fetch_watch_sessions().await {
@@ -46,6 +53,25 @@ fn App() -> impl IntoView {
             }
         }
     });
+
+    let navigate_to = move |target: ActiveRoute| {
+        if route.get_untracked() == ActiveRoute::Settings
+            && target != ActiveRoute::Settings
+            && settings.get_untracked() != saved_settings.get_untracked()
+        {
+            modal_error.set(None);
+            pending_route.set(Some(target));
+            return;
+        }
+        route.set(target);
+        if target == ActiveRoute::Home {
+            leptos::task::spawn_local(async move {
+                if let Ok(history) = api::fetch_watch_sessions().await {
+                    sessions.set(history);
+                }
+            });
+        }
+    };
 
     let on_open_player = Callback::new(move |next: PlayerLaunchState| {
         launch_state.set(Some(next));
@@ -68,38 +94,40 @@ fn App() -> impl IntoView {
                     <button
                         type="button"
                         class="brand-btn"
-                        on:click=move |_| route.set(ActiveRoute::Home)
+                        on:click=move |_| navigate_to(ActiveRoute::Home)
                     >
                         <span class="brand-mark">"観"</span>
                         <span class="brand-name">"Miiru"</span>
-                        <span class="brand-tag">"Torrent + Yomitan"</span>
                     </button>
 
                     <nav class="nav-links">
                         <button
                             type="button"
                             class=move || if route.get() == ActiveRoute::Home { "nav-btn active" } else { "nav-btn" }
-                            on:click=move |_| route.set(ActiveRoute::Home)
+                            on:click=move |_| navigate_to(ActiveRoute::Home)
                         >
-                            "Search"
+                            <IconSearch size=15 />
+                            <span>"Search"</span>
                         </button>
 
                         <Show when=move || launch_state.get().is_some()>
                             <button
                                 type="button"
                                 class=move || if route.get() == ActiveRoute::Player { "nav-btn active" } else { "nav-btn" }
-                                on:click=move |_| route.set(ActiveRoute::Player)
+                                on:click=move |_| navigate_to(ActiveRoute::Player)
                             >
-                                "▶ Player"
+                                <IconPlay size=15 />
+                                <span>"Player"</span>
                             </button>
                         </Show>
 
                         <button
                             type="button"
                             class=move || if route.get() == ActiveRoute::Settings { "nav-btn active" } else { "nav-btn" }
-                            on:click=move |_| route.set(ActiveRoute::Settings)
+                            on:click=move |_| navigate_to(ActiveRoute::Settings)
                         >
-                            "Settings"
+                            <IconSettings size=15 />
+                            <span>"Settings"</span>
                         </button>
                     </nav>
                 </div>
@@ -124,9 +152,83 @@ fn App() -> impl IntoView {
                 </Show>
 
                 <Show when=move || route.get() == ActiveRoute::Settings>
-                    <SettingsPage settings=settings />
+                    <SettingsPage
+                        settings=settings
+                        saved_settings=saved_settings
+                    />
                 </Show>
             </main>
+
+            <Show when=move || pending_route.get().is_some()>
+                <div class="modal-backdrop">
+                    <div class="modal-card card" role="dialog" aria-modal="true" aria-labelledby="unsaved-modal-title">
+                        <div class="modal-header">
+                            <span class="modal-warn-icon"><IconAlertTriangle size=20 /></span>
+                            <h3 id="unsaved-modal-title">"Unsaved Changes"</h3>
+                        </div>
+                        <p class="page-subtitle">
+                            "You have unsaved changes in Settings. If you leave now without saving, those edits will be discarded."
+                        </p>
+
+                        <Show when=move || modal_error.get().is_some()>
+                            <div class="alert alert-danger">
+                                {move || modal_error.get().unwrap_or_default()}
+                            </div>
+                        </Show>
+
+                        <div class="modal-actions">
+                            <button
+                                type="button"
+                                class="btn btn-ghost"
+                                disabled=move || modal_saving.get()
+                                on:click=move |_| pending_route.set(None)
+                            >
+                                "Stay"
+                            </button>
+                            <button
+                                type="button"
+                                class="btn btn-danger"
+                                disabled=move || modal_saving.get()
+                                on:click=move |_| {
+                                    let target = pending_route.get_untracked().unwrap_or(ActiveRoute::Home);
+                                    settings.set(saved_settings.get_untracked());
+                                    pending_route.set(None);
+                                    route.set(target);
+                                }
+                            >
+                                "Discard Changes"
+                            </button>
+                            <button
+                                type="button"
+                                class="btn btn-primary"
+                                disabled=move || modal_saving.get()
+                                on:click=move |_| {
+                                    let target = pending_route.get_untracked().unwrap_or(ActiveRoute::Home);
+                                    let to_save = settings.get_untracked();
+                                    modal_saving.set(true);
+                                    modal_error.set(None);
+                                    leptos::task::spawn_local(async move {
+                                        match api::save_settings(&to_save).await {
+                                            Ok(saved) => {
+                                                saved_settings.set(saved.clone());
+                                                settings.set(saved);
+                                                pending_route.set(None);
+                                                route.set(target);
+                                            }
+                                            Err(e) => {
+                                                modal_error.set(Some(format!("Save failed: {e}")));
+                                            }
+                                        }
+                                        modal_saving.set(false);
+                                    });
+                                }
+                            >
+                                {move || if modal_saving.get() { "Saving..." } else { "Save & Leave" }}
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            </Show>
         </div>
     }
 }

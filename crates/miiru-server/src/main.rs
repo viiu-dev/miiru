@@ -22,7 +22,7 @@ use miiru_shared::{
 use serde::{Deserialize, Serialize};
 use stream::StreamManager;
 use tower_http::{cors::CorsLayer, services::ServeDir, trace::TraceLayer};
-use trackers::flaresolverr::FlareSolverrClient;
+use trackers::flaresolverr::{FlareSolverrClient, FlareSolverrProcessManager};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 #[derive(Clone)]
@@ -30,6 +30,7 @@ struct AppState {
     db: Arc<Database>,
     http: reqwest::Client,
     flaresolverr: FlareSolverrClient,
+    flaresolverr_mgr: FlareSolverrProcessManager,
     jimaku: JimakuClient,
     streams: Arc<StreamManager>,
     mining: Arc<dyn MiningBackend>,
@@ -79,10 +80,31 @@ async fn main() -> anyhow::Result<()> {
     let streams = Arc::new(StreamManager::new(initial_settings.general.stream_cache_mb).await?);
     streams.set_server_port(port);
 
+    let data_dir = db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.join(".miiru-data"))
+        .unwrap_or_else(|| PathBuf::from(".miiru-data"));
+    let flaresolverr_mgr = FlareSolverrProcessManager::new(data_dir);
+
+    if initial_settings.flaresolverr.enabled
+        && initial_settings.flaresolverr.auto_start
+        && flaresolverr_mgr.binary_path().exists()
+    {
+        let mgr_bg = flaresolverr_mgr.clone();
+        let cfg_bg = initial_settings.flaresolverr.clone();
+        tokio::spawn(async move {
+            if let Err(e) = mgr_bg.start(&cfg_bg).await {
+                tracing::warn!("Failed auto-starting FlareSolverr: {e:#}");
+            }
+        });
+    }
+
     let state = AppState {
         db,
         http: http.clone(),
         flaresolverr: FlareSolverrClient::new(http.clone()),
+        flaresolverr_mgr,
         jimaku: JimakuClient::new(http),
         streams,
         mining: Arc::new(PlannedAsbMiningBackend),
@@ -100,6 +122,10 @@ async fn main() -> anyhow::Result<()> {
         // Tracker search & FlareSolverr
         .route("/api/search", get(search_torrents))
         .route("/api/flaresolverr/test", post(test_flaresolverr))
+        .route("/api/flaresolverr/manage/status", get(manage_flaresolverr_status))
+        .route("/api/flaresolverr/manage/install", post(manage_flaresolverr_install))
+        .route("/api/flaresolverr/manage/start", post(manage_flaresolverr_start))
+        .route("/api/flaresolverr/manage/stop", post(manage_flaresolverr_stop))
         // Torrent streaming
         .route("/api/stream/start", post(start_stream))
         .route("/api/stream/{torrent_id}/status", get(stream_status))
@@ -115,6 +141,7 @@ async fn main() -> anyhow::Result<()> {
             post(post_playback_heartbeat),
         )
         .route("/api/playback/sessions", get(list_watch_sessions))
+        .route("/api/playback/episode", get(get_watch_episode))
         .route(
             "/api/playback/sessions/{session_id}",
             delete(delete_watch_session),
@@ -229,6 +256,52 @@ async fn test_flaresolverr(
     Json(res).into_response()
 }
 
+async fn manage_flaresolverr_status(State(state): State<AppState>) -> Response {
+    let cfg = state
+        .db
+        .get_settings(None)
+        .map(|s| s.flaresolverr)
+        .unwrap_or_default();
+    let res = state.flaresolverr_mgr.status(&cfg).await;
+    Json(res).into_response()
+}
+
+async fn manage_flaresolverr_install(State(state): State<AppState>) -> Response {
+    let cfg = state
+        .db
+        .get_settings(None)
+        .map(|s| s.flaresolverr)
+        .unwrap_or_default();
+    match state.flaresolverr_mgr.install_and_start(&cfg).await {
+        Ok(res) => Json(res).into_response(),
+        Err(e) => json_error(StatusCode::BAD_GATEWAY, format!("{e:#}")),
+    }
+}
+
+async fn manage_flaresolverr_start(State(state): State<AppState>) -> Response {
+    let cfg = state
+        .db
+        .get_settings(None)
+        .map(|s| s.flaresolverr)
+        .unwrap_or_default();
+    match state.flaresolverr_mgr.start(&cfg).await {
+        Ok(res) => Json(res).into_response(),
+        Err(e) => json_error(StatusCode::BAD_GATEWAY, format!("{e:#}")),
+    }
+}
+
+async fn manage_flaresolverr_stop(State(state): State<AppState>) -> Response {
+    let cfg = state
+        .db
+        .get_settings(None)
+        .map(|s| s.flaresolverr)
+        .unwrap_or_default();
+    match state.flaresolverr_mgr.stop(&cfg).await {
+        Ok(res) => Json(res).into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
+    }
+}
+
 async fn start_stream(
     State(state): State<AppState>,
     Json(req): Json<StartStreamRequest>,
@@ -335,6 +408,25 @@ async fn post_playback_heartbeat(
 async fn list_watch_sessions(State(state): State<AppState>) -> Response {
     match state.db.list_watch_sessions(None) {
         Ok(list) => Json(list).into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+#[derive(Deserialize)]
+struct EpisodeSessionQuery {
+    info_hash: String,
+    file_id: usize,
+}
+
+async fn get_watch_episode(
+    State(state): State<AppState>,
+    Query(query): Query<EpisodeSessionQuery>,
+) -> Response {
+    match state
+        .db
+        .get_watch_session(None, &query.info_hash, query.file_id)
+    {
+        Ok(rec) => Json(rec).into_response(),
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }

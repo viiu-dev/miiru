@@ -38,6 +38,11 @@ features = [
     "FileReader",
     "Location",
     "Storage",
+    "Blob",
+    "BlobPropertyBag",
+    "Url",
+    "HtmlAnchorElement",
+    "EventTarget",
     "CssStyleDeclaration",
     "TimeRanges",
 ]
