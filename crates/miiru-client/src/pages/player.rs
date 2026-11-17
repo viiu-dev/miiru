@@ -4,9 +4,10 @@ use std::sync::{
 };
 
 use gloo_timers::future::TimeoutFuture;
-use leptos::{html, prelude::*};
+use leptos::{ev, html, leptos_dom::helpers::window_event_listener, prelude::*};
 use miiru_shared::{
     format_bytes,
+    mining::MiningCaptureRequest,
     subtitles::{parse_subtitle_content, SubtitleCue, SubtitleTrack},
     AppSettings, EmbeddedSubtitleInfo, JimakuEntry, JimakuFile, PlaybackHeartbeat,
     WatchSessionRecord,
@@ -58,6 +59,23 @@ fn suggest_anime_search_query(raw: &str) -> String {
         }
     }
     words.join(" ")
+}
+
+fn cue_media_time(ms: u64, offset_ms: i64) -> u64 {
+    ms.saturating_add_signed(offset_ms.saturating_neg())
+}
+
+fn selected_subtitle_text() -> Option<String> {
+    let selection = web_sys::window()?.get_selection().ok()??;
+    if selection.is_collapsed() {
+        return None;
+    }
+    let range = selection.get_range_at(0).ok()?;
+    let ancestor = range.common_ancestor_container().ok()?;
+    let element = ancestor.dyn_ref::<web_sys::Element>().cloned().or_else(|| ancestor.parent_element())?;
+    element.closest(".miiru-subtitle-overlay, .cue-text").ok()??;
+    let text = range.clone_contents().ok()?.text_content()?.trim().to_string();
+    (!text.is_empty()).then_some(text)
 }
 
 #[component]
@@ -360,6 +378,94 @@ pub fn PlayerPage(
             is_fullscreen.set(true);
         }
     };
+
+    let mining_busy = RwSignal::new(false);
+    let mining_status = RwSignal::new(Option::<(bool, String)>::None);
+    let mine_cue = move |cue: SubtitleCue, at_ms: Option<u64>| {
+        if mining_busy.get_untracked() {
+            return;
+        }
+        let Some(info) = stream_info.get_untracked() else {
+            return;
+        };
+        let offset = subtitle_offset_ms.get_untracked();
+        let start_ms = cue_media_time(cue.start_ms, offset);
+        let mut end_ms = cue_media_time(cue.end_ms, offset);
+        if let Some(video) = video_ref.get_untracked() {
+            let duration_sec = video.duration();
+            if duration_sec.is_finite() && duration_sec > 0.0 {
+                end_ms = end_ms.min((duration_sec * 1000.0).round() as u64);
+            }
+        }
+        if end_ms <= start_ms {
+            mining_status.set(Some((false, "This cue is outside the video timeline.".into())));
+            return;
+        }
+        let screenshot_ms = at_ms
+            .unwrap_or_else(|| start_ms + (end_ms - start_ms) / 2)
+            .clamp(start_ms, end_ms - 1);
+        let word = selected_subtitle_text().filter(|text| cue.text.contains(text.as_str()));
+        let req = MiningCaptureRequest {
+            torrent_id: info.torrent_id,
+            file_id: selected_file_id.get_untracked(),
+            start_ms,
+            end_ms,
+            screenshot_ms,
+            sentence: cue.text,
+            word,
+        };
+
+        mining_busy.set(true);
+        mining_status.set(None);
+        leptos::task::spawn_local(async move {
+            let status = match api::request_mining_capture(&req).await {
+                Ok(result) if result.updated_fields == 0 => (
+                    true,
+                    "No fields needed updating. Check your field mappings and overwrite settings.".into(),
+                ),
+                Ok(result) => (
+                    true,
+                    format!("Updated Anki note {} ({} fields).", result.note_id, result.updated_fields),
+                ),
+                Err(message) => (false, message),
+            };
+            mining_status.try_set(Some(status));
+            mining_busy.try_set(false);
+        });
+    };
+
+    let mine_current = move || {
+        let cues = active_cues.get_untracked();
+        let selection = selected_subtitle_text();
+        let cue = selection
+            .as_deref()
+            .and_then(|word| cues.iter().find(|cue| cue.text.contains(word)))
+            .or_else(|| cues.first());
+        if let Some(cue) = cue {
+            let time_ms = video_ref.get_untracked().map(|v| (v.current_time() * 1000.0).round() as u64);
+            mine_cue(cue.clone(), time_ms);
+        } else if !mining_busy.get_untracked() {
+            mining_status.set(Some((false, "Choose a cue in the transcript or wait for a subtitle.".into())));
+        }
+    };
+
+    let mining_shortcut = window_event_listener(ev::keydown, move |event| {
+        if event.default_prevented() || event.repeat() || event.is_composing()
+            || event.ctrl_key() || event.alt_key() || event.meta_key()
+            || !event.key().eq_ignore_ascii_case("u")
+        {
+            return;
+        }
+        if let Some(element) = event.target().and_then(|target| target.dyn_into::<web_sys::Element>().ok()) {
+            let editing = element.dyn_ref::<web_sys::HtmlElement>().is_some_and(|el| el.is_content_editable());
+            if editing || matches!(element.tag_name().as_str(), "INPUT" | "TEXTAREA" | "SELECT") {
+                return;
+            }
+        }
+        event.prevent_default();
+        mine_current();
+    });
+    on_cleanup(move || mining_shortcut.remove());
 
     let on_keydown = move |ev: leptos::ev::KeyboardEvent| {
         if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
@@ -912,12 +1018,41 @@ pub fn PlayerPage(
                                     <button
                                         class="ctrl-btn"
                                         type="button"
+                                        title="Update the latest Anki card (U)"
+                                        aria-keyshortcuts="U"
+                                        disabled=move || mining_busy.get()
+                                        on:mousedown=move |ev| {
+                                            if selected_subtitle_text().is_some() {
+                                                ev.prevent_default();
+                                            }
+                                        }
+                                        on:click=move |_| mine_current()
+                                    >
+                                        "Update Anki"
+                                    </button>
+
+                                    <button
+                                        class="ctrl-btn"
+                                        type="button"
                                         title="Fullscreen (F)"
                                         on:click=move |_| toggle_fullscreen()
                                     >
                                         {move || if is_fullscreen.get() { "⤢ Exit" } else { "⛶ Fullscreen" }}
                                     </button>
                                 </div>
+                            </div>
+                            <div role="status">
+                                {move || {
+                                    let status = if mining_busy.get() {
+                                        Some(("mining-status text-sub", "Updating Anki…".to_string()))
+                                    } else {
+                                        mining_status.get().map(|(ok, message)| {
+                                            let class = if ok { "mining-status alert-success" } else { "mining-status alert-danger" };
+                                            (class, message)
+                                        })
+                                    };
+                                    status.map(|(class, message)| view! { <p class=class>{message}</p> })
+                                }}
                             </div>
                         </div>
                     </div>
@@ -941,22 +1076,39 @@ pub fn PlayerPage(
                                 <div class="cue-list">
                                     <For
                                         each=move || subtitle_track.get().map(|t| t.cues).unwrap_or_default()
-                                        key=|c| c.index
+                                        key=|c| (c.index, c.start_ms, c.end_ms, c.text.clone())
                                         children=move |cue| {
-                                            let start_sec = cue.start_ms as f64 / 1000.0;
                                             let cue_idx = cue.index;
+                                            let cue_text = cue.text.clone();
+                                            let start_sec = move || cue_media_time(cue.start_ms, subtitle_offset_ms.get()) as f64 / 1000.0;
                                             let is_current = move || {
                                                 active_cues.get().iter().any(|a| a.index == cue_idx)
                                             };
                                             view! {
-                                                <button
-                                                    type="button"
-                                                    class=move || if is_current() { "cue-item active" } else { "cue-item" }
-                                                    on:click=move |_| seek_to(start_sec)
-                                                >
-                                                    <span class="cue-time">{format_duration_sec(start_sec)}</span>
-                                                    <span class="cue-text">{cue.text.clone()}</span>
-                                                </button>
+                                                <div class="cue-row">
+                                                    <button
+                                                        type="button"
+                                                        class=move || if is_current() { "cue-item active" } else { "cue-item" }
+                                                        on:click=move |_| seek_to(start_sec())
+                                                    >
+                                                        <span class="cue-time">{move || format_duration_sec(start_sec())}</span>
+                                                        <span class="cue-text">{cue_text}</span>
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        class="ctrl-btn"
+                                                        title="Update the latest Anki card from this cue"
+                                                        disabled=move || mining_busy.get()
+                                                        on:mousedown=move |ev| {
+                                                            if selected_subtitle_text().is_some() {
+                                                                ev.prevent_default();
+                                                            }
+                                                        }
+                                                        on:click=move |_| mine_cue(cue.clone(), None)
+                                                    >
+                                                        "Mine"
+                                                    </button>
+                                                </div>
                                             }
                                         }
                                     />
