@@ -1,3 +1,5 @@
+mod mining;
+
 use leptos::prelude::*;
 use miiru_shared::{
     theme::ThemeId, AppSettings, TrackerConfig, TrackerKind,
@@ -11,6 +13,7 @@ pub enum SettingsTab {
     Trackers,
     Subtitles,
     General,
+    Mining,
 }
 
 #[component]
@@ -140,7 +143,14 @@ pub fn SettingsPage(settings: RwSignal<AppSettings>) -> impl IntoView {
                             class=move || if active_tab.get() == SettingsTab::General { "settings-tab active" } else { "settings-tab" }
                             on:click=move |_| active_tab.set(SettingsTab::General)
                         >
-                            "General & Mining"
+                            "General"
+                        </button>
+                        <button
+                            type="button"
+                            class=move || if active_tab.get() == SettingsTab::Mining { "settings-tab active" } else { "settings-tab" }
+                            on:click=move |_| active_tab.set(SettingsTab::Mining)
+                        >
+                            "Mining"
                         </button>
                     </nav>
 
@@ -693,7 +703,7 @@ pub fn SettingsPage(settings: RwSignal<AppSettings>) -> impl IntoView {
                         </section>
                     </Show>
 
-                    // TAB 4: GENERAL & FUTURE MINING
+                    // TAB 4: GENERAL
                     <Show when=move || active_tab.get() == SettingsTab::General>
                         <section class="card">
                             <h2 class="section-title">"General Playback & Streaming Preferences"</h2>
@@ -763,63 +773,10 @@ pub fn SettingsPage(settings: RwSignal<AppSettings>) -> impl IntoView {
                             </div>
                         </section>
 
-                        <section class="card">
-                            <h2 class="section-title">"Built-in Mining & AnkiConnect (Upcoming Milestone 2)"</h2>
-                            <p class="page-subtitle">
-                                "These preferences are persisted now as part of the asbplayer-style audio/screenshot mining architecture planned for the next milestone."
-                            </p>
-                            <div class="form-grid">
-                                <label class="field">
-                                    <span class="field-label">"AnkiConnect URL"</span>
-                                    <input
-                                        class="input"
-                                        type="text"
-                                        prop:value=move || settings.get().general.ankiconnect_url
-                                        on:input=move |ev| {
-                                            let v = event_target_value(&ev);
-                                            settings.update(|s| s.general.ankiconnect_url = v);
-                                        }
-                                    />
-                                </label>
-                                <label class="field">
-                                    <span class="field-label">"Audio Clip Padding (ms)"</span>
-                                    <input
-                                        class="input"
-                                        type="number"
-                                        min="0"
-                                        max="2000"
-                                        step="50"
-                                        prop:value=move || settings.get().general.mining_audio_padding_ms.to_string()
-                                        on:input=move |ev| {
-                                            if let Ok(v) = event_target_value(&ev).parse::<u64>() {
-                                                settings.update(|s| s.general.mining_audio_padding_ms = v);
-                                            }
-                                        }
-                                    />
-                                </label>
-                                <label class="field">
-                                    <span class="field-label">"Screenshot Format"</span>
-                                    <select
-                                        class="select"
-                                        prop:value=move || settings.get().general.mining_screenshot_format
-                                        on:change=move |ev| {
-                                            let v = event_target_value(&ev);
-                                            settings.update(|s| s.general.mining_screenshot_format = v);
-                                        }
-                                    >
-                                        <option value="webp">"WebP"</option>
-                                        <option value="jpg">"JPEG"</option>
-                                        <option value="png">"PNG"</option>
-                                    </select>
-                                </label>
-                            </div>
+                    </Show>
 
-                            <div class="action-row">
-                                <button type="button" class="btn btn-primary" on:click=save_current>
-                                    "Save General Preferences"
-                                </button>
-                            </div>
-                        </section>
+                    <Show when=move || active_tab.get() == SettingsTab::Mining>
+                        <mining::MiningSettingsPanel settings=settings />
                     </Show>
                 </main>
             </div>
