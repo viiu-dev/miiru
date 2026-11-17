@@ -1,8 +1,9 @@
+use miiru_shared::mining::{MiningCaptureRequest, MiningCaptureResponse};
 use gloo_net::http::Request;
 use miiru_shared::{
     subtitles::SubtitleTrack, ActiveStreamInfo, AppSettings, EmbeddedSubtitlesResponse,
     FlareSolverrConfig, FlareSolverrTestResponse, JimakuEntry, JimakuFile, JimakuTestResponse,
-    MiningCaptureRequest, MiningCaptureResponse, PlaybackHeartbeat, StartStreamRequest,
+    PlaybackHeartbeat, StartStreamRequest,
     TorrentSearchResponse, WatchSessionRecord,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};

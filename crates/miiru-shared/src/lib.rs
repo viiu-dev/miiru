@@ -1,3 +1,4 @@
+pub mod mining;
 pub mod subtitles;
 pub mod theme;
 
@@ -86,7 +87,7 @@ impl Default for SubtitleProviderConfig {
     }
 }
 
-/// General playback, streaming cache, and future mining preferences.
+/// Playback and streaming cache preferences, plus existing mining media defaults.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GeneralPreferences {
     pub stream_cache_mb: u64,
@@ -120,6 +121,8 @@ pub struct AppSettings {
     pub flaresolverr: FlareSolverrConfig,
     pub subtitles: SubtitleProviderConfig,
     pub general: GeneralPreferences,
+    #[serde(default)]
+    pub mining: mining::MiningSettings,
 }
 
 impl Default for AppSettings {
@@ -130,6 +133,7 @@ impl Default for AppSettings {
             flaresolverr: FlareSolverrConfig::default(),
             subtitles: SubtitleProviderConfig::default(),
             general: GeneralPreferences::default(),
+            mining: mining::MiningSettings::default(),
         }
     }
 }
@@ -289,36 +293,6 @@ pub struct EmbeddedSubtitleInfo {
 pub struct EmbeddedSubtitlesResponse {
     pub available_tracks: Vec<EmbeddedSubtitleInfo>,
     pub loaded_track: Option<SubtitleTrack>,
-}
-
-/// Architecture contract for Milestone 2 built-in asbplayer capture.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct MiningCaptureRequest {
-    pub torrent_id: usize,
-    pub file_id: usize,
-    pub start_ms: u64,
-    pub end_ms: u64,
-    pub screenshot_ms: u64,
-    pub sentence: String,
-    pub word: Option<String>,
-    pub reading: Option<String>,
-    pub definition: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MiningCaptureResponse {
-    pub implemented: bool,
-    pub message: String,
-    pub note: Option<AnkiNotePayload>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AnkiNotePayload {
-    pub deck_name: String,
-    pub model_name: String,
-    pub sentence: String,
-    pub audio_base64: Option<String>,
-    pub screenshot_base64: Option<String>,
 }
 
 /// Formats byte sizes cleanly for UI tables.
