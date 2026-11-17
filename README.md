@@ -29,7 +29,7 @@ crates/
 - **Server-Side Playback Tracking**: The client sends playback heartbeats (`POST /api/playback/heartbeat`) so the server knows what episode, position, playback speed, and state each client is currently watching/listening to.
 - **Future-Ready Boundaries**:
   - SQLite tables (`users`, `user_settings`, `watch_sessions`) are already scoped by `user_id` (`local-default` today) so authentication and multi-user accounts can be layered on without rewriting schemas.
-  - `crates/miiru-server/src/mining.rs` defines the `MiningBackend` contract and `/api/mining/*` routes for adding built-in `asbplayer`-style audio/frame capture and AnkiConnect export in Milestone 2.
+- **Server-Side Mining**: FFmpeg reads the episode through its own torrent range requests and AnkiConnect updates the selected note while the browser continues playback.
 
 ---
 
@@ -37,7 +37,8 @@ crates/
 
 ### Prerequisites
 - Rust toolchain with `wasm32-unknown-unknown` target (`rustup target add wasm32-unknown-unknown`)
-- `ffmpeg` and `ffprobe` on `PATH` (for extracting embedded MKV subtitle tracks; optional for external `.srt`/`.ass` or Jimaku.cc subtitles)
+- `ffmpeg` on `PATH` for mining audio and screenshots. Embedded MKV subtitle extraction also uses `ffprobe`.
+- For mining, Anki Desktop with the [AnkiConnect add-on](https://ankiweb.net/shared/info/2055492159), and Yomitan configured to add notes to Anki.
 - Optional: [FlareSolverr](https://github.com/FlareSolverr/FlareSolverr) running locally (default `http://localhost:8191/v1`) for user-configured sources protected by Cloudflare
 
 ### Start the Server
@@ -55,6 +56,16 @@ Environment variables:
 
 ---
 
+## Mining with Yomitan
+
+1. Keep Anki Desktop open and go to **Settings → Mining**. The AnkiConnect URL is relative to the Miiru server. With both apps on the same machine, use `http://127.0.0.1:8765`.
+2. Choose the same **Deck** and **Note type** as in Yomitan. Map the screenshot, sentence audio, sentence, word, or source to individual Anki fields, then click **Save All Settings**. Overwrite is on by default for mapped fields. Turn it off to fill only an empty field. Leave Yomitan’s definition field unmapped.
+3. Play an episode with subtitles and add a card with Yomitan. Once Yomitan confirms it, press **U** or click **Update Anki** while the cue is visible. Open **Cues** and click **Mine** on a specific row to use that cue at any playback position.
+
+Miiru updates the newest note in the configured deck. The note must match the configured note type. The screenshot uses the current position for the player controls and the cue midpoint for a transcript row. The clip uses the first audio track and respects subtitle timing offsets and the configured padding. The optional Word mapping uses text explicitly selected from the subtitle. Without a selection, Yomitan’s word stays as entered.
+
+---
+
 ## Roadmap
 
 ### Phase 1 — Core Streaming, Trackers, Subtitles & Settings (`v0.1`)
@@ -68,14 +79,14 @@ Environment variables:
   - [x] **Themes**: Catppuccin (`Mocha`, `Macchiato`, `Frappé`, `Latte`) and Rosé Pine (`Main`, `Moon`, `Dawn`) with official palettes
   - [x] **Trackers & FlareSolverr**: Direct **Magnet Links** out of the box, plus adding/deleting user-configured RSS, HTML, & Torznab indexers and automatic/per-source **FlareSolverr** Cloudflare bypass
   - [x] **Subtitles**: Jimaku.cc API key & base URL, connection test, font size, bottom offset, ASS tag stripping
-  - [x] **General**: Stream cache budget, default playback speed, seek step, Yomitan hover-pause, and future mining preferences
+  - [x] **General**: Stream cache budget, default playback speed, seek step, Yomitan hover-pause, and playback preferences
 - [x] Server-Side Playback State Tracking: Persistent SQLite `watch_sessions` updated via client heartbeats
 
-### Phase 2 — Built-in `asbplayer` Mining & AnkiConnect (`v0.2`)
-- [ ] FFmpeg audio clip slicing around active subtitle cues (with configurable padding)
-- [ ] High-resolution video frame screenshot capture at cue timestamp
-- [ ] Direct **AnkiConnect** card creation / audio+image attachment from the player & Yomitan workflow
-- [ ] One-key mining shortcuts inside the player and subtitle transcript sidebar
+### Phase 2 — Mining & AnkiConnect (`v0.2`)
+- [x] Server-side FFmpeg audio clips with configurable padding and full-resolution screenshots
+- [x] AnkiConnect updates for notes created with Yomitan, with deck and field mapping
+- [x] Player shortcut and per-cue mining from the subtitle transcript
+- [ ] Direct creation of new Anki notes from Miiru
 
 ### Phase 3 — Accounts, Authentication & Sync (`v0.3`)
 - [ ] User registration and session authentication layered onto the existing `user_id`-scoped SQLite tables
