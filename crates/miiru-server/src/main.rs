@@ -1,0 +1,460 @@
+mod db;
+mod jimaku;
+mod mining;
+mod stream;
+mod trackers;
+
+use std::{net::SocketAddr, path::PathBuf, sync::Arc};
+
+use axum::{
+    extract::{Path, Query, State},
+    http::{header, HeaderMap, StatusCode},
+    response::{Html, IntoResponse, Json, Response},
+    routing::{delete, get, post},
+    Router,
+};
+use db::Database;
+use jimaku::JimakuClient;
+use mining::{MiningBackend, PlannedAsbMiningBackend};
+use miiru_shared::{
+    AppSettings, FlareSolverrConfig, MiningCaptureRequest, PlaybackHeartbeat, StartStreamRequest,
+};
+use serde::{Deserialize, Serialize};
+use stream::StreamManager;
+use tower_http::{cors::CorsLayer, services::ServeDir, trace::TraceLayer};
+use trackers::flaresolverr::FlareSolverrClient;
+use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+
+#[derive(Clone)]
+struct AppState {
+    db: Arc<Database>,
+    http: reqwest::Client,
+    flaresolverr: FlareSolverrClient,
+    jimaku: JimakuClient,
+    streams: Arc<StreamManager>,
+    mining: Arc<dyn MiningBackend>,
+    assets_dir: PathBuf,
+}
+
+#[derive(Serialize)]
+struct ApiError {
+    error: String,
+}
+
+fn json_error(status: StatusCode, err: impl std::fmt::Display) -> Response {
+    (
+        status,
+        Json(ApiError {
+            error: err.to_string(),
+        }),
+    )
+        .into_response()
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "miiru_server=info,librqbit=warn,tower_http=info".into()),
+        )
+        .with(tracing_subscriber::fmt::layer())
+        .init();
+
+    let port: u16 = std::env::var("MIIRU_PORT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(3000);
+    let db_path = std::env::var("MIIRU_DB_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("miiru.db"));
+
+    let assets_dir = resolve_assets_dir();
+    let db = Arc::new(Database::open(&db_path)?);
+    let initial_settings = db.get_settings(None)?;
+    let http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(60))
+        .build()?;
+
+    let streams = Arc::new(StreamManager::new(initial_settings.general.stream_cache_mb).await?);
+    streams.set_server_port(port);
+
+    let state = AppState {
+        db,
+        http: http.clone(),
+        flaresolverr: FlareSolverrClient::new(http.clone()),
+        jimaku: JimakuClient::new(http),
+        streams,
+        mining: Arc::new(PlannedAsbMiningBackend),
+        assets_dir: assets_dir.clone(),
+    };
+
+    let pkg_dir = assets_dir.join("pkg");
+
+    let app = Router::new()
+        .route("/", get(serve_index))
+        .route("/style.css", get(serve_css))
+        .nest_service("/pkg", ServeDir::new(pkg_dir))
+        // Settings API
+        .route("/api/settings", get(get_settings).put(put_settings))
+        // Tracker search & FlareSolverr
+        .route("/api/search", get(search_torrents))
+        .route("/api/flaresolverr/test", post(test_flaresolverr))
+        // Torrent streaming
+        .route("/api/stream/start", post(start_stream))
+        .route("/api/stream/{torrent_id}/status", get(stream_status))
+        .route("/api/stream/{torrent_id}", delete(stop_stream))
+        .route("/api/stream/{torrent_id}/{file_id}", get(stream_video))
+        .route(
+            "/api/stream/{torrent_id}/{file_id}/embedded-subs",
+            get(stream_embedded_subs),
+        )
+        // Server-side playback tracking
+        .route(
+            "/api/playback/heartbeat",
+            post(post_playback_heartbeat),
+        )
+        .route("/api/playback/sessions", get(list_watch_sessions))
+        .route(
+            "/api/playback/sessions/{session_id}",
+            delete(delete_watch_session),
+        )
+        // Subtitle providers (Jimaku.cc)
+        .route("/api/subtitles/jimaku/test", post(test_jimaku))
+        .route("/api/subtitles/jimaku/search", get(search_jimaku))
+        .route(
+            "/api/subtitles/jimaku/entries/{entry_id}/files",
+            get(list_jimaku_files),
+        )
+        .route("/api/subtitles/jimaku/download", get(download_jimaku))
+        // Future Milestone 2 Mining endpoints
+        .route("/api/mining/status", get(mining_status))
+        .route("/api/mining/capture", post(mining_capture))
+        .fallback(get(serve_index))
+        .layer(CorsLayer::permissive())
+        .layer(TraceLayer::new_for_http())
+        .with_state(state);
+
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    tracing::info!("Miiru server listening on http://{addr}");
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+fn resolve_assets_dir() -> PathBuf {
+    let manifest_assets = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets");
+    if manifest_assets.exists() {
+        return manifest_assets;
+    }
+    let cwd_assets = PathBuf::from("crates/miiru-server/assets");
+    if cwd_assets.exists() {
+        return cwd_assets;
+    }
+    PathBuf::from("assets")
+}
+
+async fn serve_index(State(state): State<AppState>) -> Response {
+    let path = state.assets_dir.join("index.html");
+    match tokio::fs::read_to_string(&path).await {
+        Ok(html) => Html(html).into_response(),
+        Err(e) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("missing index.html at {}: {e}", path.display()),
+        ),
+    }
+}
+
+async fn serve_css(State(state): State<AppState>) -> Response {
+    let path = state.assets_dir.join("style.css");
+    match tokio::fs::read_to_string(&path).await {
+        Ok(css) => ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], css).into_response(),
+        Err(e) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("missing style.css at {}: {e}", path.display()),
+        ),
+    }
+}
+
+async fn get_settings(State(state): State<AppState>) -> Response {
+    match state.db.get_settings(None) {
+        Ok(settings) => Json(settings).into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn put_settings(
+    State(state): State<AppState>,
+    Json(payload): Json<AppSettings>,
+) -> Response {
+    state
+        .streams
+        .update_cache_mb(payload.general.stream_cache_mb);
+    match state.db.save_settings(None, payload) {
+        Ok(saved) => Json(saved).into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+#[derive(Deserialize)]
+struct SearchParams {
+    q: String,
+    tracker: Option<String>,
+}
+
+async fn search_torrents(
+    State(state): State<AppState>,
+    Query(params): Query<SearchParams>,
+) -> Response {
+    let settings = match state.db.get_settings(None) {
+        Ok(s) => s,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let resp = trackers::search_across_trackers(
+        &state.http,
+        &state.flaresolverr,
+        &settings,
+        &params.q,
+        params.tracker.as_deref(),
+    )
+    .await;
+    Json(resp).into_response()
+}
+
+async fn test_flaresolverr(
+    State(state): State<AppState>,
+    Json(cfg): Json<FlareSolverrConfig>,
+) -> Response {
+    let res = state.flaresolverr.test_connection(&cfg).await;
+    Json(res).into_response()
+}
+
+async fn start_stream(
+    State(state): State<AppState>,
+    Json(req): Json<StartStreamRequest>,
+) -> Response {
+    let settings = match state.db.get_settings(None) {
+        Ok(s) => s,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let playable_url =
+        match trackers::resolve_playable_url(&state.http, &state.flaresolverr, &settings, &req)
+            .await
+        {
+            Ok(u) => u,
+            Err(e) => return json_error(StatusCode::BAD_REQUEST, format!("{e:#}")),
+        };
+
+    match state
+        .streams
+        .start_stream(&playable_url, req.preferred_file_id)
+        .await
+    {
+        Ok(mut info) => {
+            if let Some(title) = req.title.filter(|t| !t.trim().is_empty()) {
+                if info.name == info.info_hash {
+                    info.name = title;
+                }
+            }
+            Json(info).into_response()
+        }
+        Err(e) => json_error(StatusCode::BAD_GATEWAY, format!("{e:#}")),
+    }
+}
+
+async fn stream_status(
+    State(state): State<AppState>,
+    Path(torrent_id): Path<usize>,
+) -> Response {
+    match state.streams.get_status(torrent_id) {
+        Ok(info) => Json(info).into_response(),
+        Err(e) => json_error(StatusCode::NOT_FOUND, format!("{e:#}")),
+    }
+}
+
+async fn stop_stream(
+    State(state): State<AppState>,
+    Path(torrent_id): Path<usize>,
+) -> Response {
+    match state.streams.stop_stream(torrent_id).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
+    }
+}
+
+async fn stream_video(
+    State(state): State<AppState>,
+    Path((torrent_id, file_id)): Path<(usize, usize)>,
+    headers: HeaderMap,
+) -> Response {
+    match state
+        .streams
+        .serve_http_range(torrent_id, file_id, &headers)
+        .await
+    {
+        Ok(resp) => resp,
+        Err(e) => json_error(StatusCode::BAD_GATEWAY, format!("{e:#}")),
+    }
+}
+
+#[derive(Deserialize)]
+struct EmbeddedSubQuery {
+    stream_index: Option<usize>,
+}
+
+async fn stream_embedded_subs(
+    State(state): State<AppState>,
+    Path((torrent_id, file_id)): Path<(usize, usize)>,
+    Query(query): Query<EmbeddedSubQuery>,
+) -> Response {
+    let strip_ass = state
+        .db
+        .get_settings(None)
+        .map(|s| s.subtitles.strip_ass_tags)
+        .unwrap_or(true);
+    match state
+        .streams
+        .extract_embedded_subtitles(torrent_id, file_id, query.stream_index, strip_ass)
+        .await
+    {
+        Ok(res) => Json(res).into_response(),
+        Err(e) => json_error(StatusCode::BAD_GATEWAY, format!("{e:#}")),
+    }
+}
+
+async fn post_playback_heartbeat(
+    State(state): State<AppState>,
+    Json(hb): Json<PlaybackHeartbeat>,
+) -> Response {
+    match state.db.upsert_playback_heartbeat(&hb) {
+        Ok(rec) => Json(rec).into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn list_watch_sessions(State(state): State<AppState>) -> Response {
+    match state.db.list_watch_sessions(None) {
+        Ok(list) => Json(list).into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn delete_watch_session(
+    State(state): State<AppState>,
+    Path(session_id): Path<i64>,
+) -> Response {
+    match state.db.delete_watch_session(None, session_id) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+#[derive(Deserialize)]
+struct JimakuTestBody {
+    base_url: String,
+    api_key: String,
+}
+
+async fn test_jimaku(
+    State(state): State<AppState>,
+    Json(body): Json<JimakuTestBody>,
+) -> Response {
+    let res = state
+        .jimaku
+        .test_connection(&body.base_url, &body.api_key)
+        .await;
+    Json(res).into_response()
+}
+
+#[derive(Deserialize)]
+struct JimakuSearchQuery {
+    q: String,
+}
+
+async fn search_jimaku(
+    State(state): State<AppState>,
+    Query(params): Query<JimakuSearchQuery>,
+) -> Response {
+    let settings = match state.db.get_settings(None) {
+        Ok(s) => s,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    match state
+        .jimaku
+        .search_entries(&settings.subtitles, &params.q)
+        .await
+    {
+        Ok(entries) => Json(entries).into_response(),
+        Err(e) => json_error(StatusCode::BAD_GATEWAY, format!("{e:#}")),
+    }
+}
+
+#[derive(Deserialize)]
+struct JimakuFilesQuery {
+    episode: Option<u32>,
+}
+
+async fn list_jimaku_files(
+    State(state): State<AppState>,
+    Path(entry_id): Path<u64>,
+    Query(params): Query<JimakuFilesQuery>,
+) -> Response {
+    let settings = match state.db.get_settings(None) {
+        Ok(s) => s,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    match state
+        .jimaku
+        .list_files(&settings.subtitles, entry_id, params.episode)
+        .await
+    {
+        Ok(files) => Json(files).into_response(),
+        Err(e) => json_error(StatusCode::BAD_GATEWAY, format!("{e:#}")),
+    }
+}
+
+#[derive(Deserialize)]
+struct JimakuDownloadQuery {
+    url: String,
+    name: String,
+}
+
+async fn download_jimaku(
+    State(state): State<AppState>,
+    Query(params): Query<JimakuDownloadQuery>,
+) -> Response {
+    let settings = match state.db.get_settings(None) {
+        Ok(s) => s,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    match state
+        .jimaku
+        .download_subtitle(&settings.subtitles, &params.url, &params.name)
+        .await
+    {
+        Ok(track) => Json(track).into_response(),
+        Err(e) => json_error(StatusCode::BAD_GATEWAY, format!("{e:#}")),
+    }
+}
+
+#[derive(Serialize)]
+struct MiningStatusResponse {
+    ready: bool,
+    planned_milestone: &'static str,
+}
+
+async fn mining_status(State(state): State<AppState>) -> Response {
+    Json(MiningStatusResponse {
+        ready: state.mining.is_ready(),
+        planned_milestone: "Milestone 2 (Built-in asbplayer audio/screenshot capture + AnkiConnect)",
+    })
+    .into_response()
+}
+
+async fn mining_capture(
+    State(state): State<AppState>,
+    Json(req): Json<MiningCaptureRequest>,
+) -> Response {
+    let resp = state.mining.capture_preview(&req);
+    (StatusCode::NOT_IMPLEMENTED, Json(resp)).into_response()
+}
