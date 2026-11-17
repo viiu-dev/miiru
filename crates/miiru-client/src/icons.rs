@@ -322,3 +322,54 @@ pub fn IconSparkles(#[prop(default = 16)] size: u32) -> impl IntoView {
         </svg>
     }
 }
+
+#[component]
+pub fn IconHeart(
+    #[prop(default = 16)] size: u32,
+    #[prop(into, default = Signal::derive(|| false))] filled: Signal<bool>,
+) -> impl IntoView {
+    view! {
+        <svg
+            class="lucide-icon"
+            width=size
+            height=size
+            viewBox="0 0 24 24"
+            fill=move || if filled.get() { "currentColor" } else { "none" }
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+        >
+            <path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z" />
+        </svg>
+    }
+}
+
+#[component]
+pub fn IconChevronLeft(#[prop(default = 16)] size: u32) -> impl IntoView {
+    view! {
+        <svg class="lucide-icon" width=size height=size viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="m15 18-6-6 6-6" />
+        </svg>
+    }
+}
+
+#[component]
+pub fn IconChevronRight(#[prop(default = 16)] size: u32) -> impl IntoView {
+    view! {
+        <svg class="lucide-icon" width=size height=size viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="m9 18 6-6-6-6" />
+        </svg>
+    }
+}
+
+#[component]
+pub fn IconBookOpen(#[prop(default = 16)] size: u32) -> impl IntoView {
+    view! {
+        <svg class="lucide-icon" width=size height=size viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 7v14" />
+            <path d="M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3z" />
+        </svg>
+    }
+}

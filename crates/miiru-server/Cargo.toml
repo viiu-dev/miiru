@@ -11,6 +11,7 @@ axum = "0.8"
 base64 = "0.22"
 bytes = "1"
 futures = "0.3"
+encoding_rs = "0.8"
 http = "1"
 librqbit = "9.1.0"
 mime_guess = "2"
@@ -28,6 +29,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
 urlencoding = "2"
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 
 [build-dependencies]
 wasm-bindgen-cli-support = { workspace = true }

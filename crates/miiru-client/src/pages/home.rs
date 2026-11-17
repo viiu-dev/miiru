@@ -2,13 +2,14 @@ use std::collections::HashSet;
 
 use leptos::prelude::*;
 use miiru_shared::{
-    parse_episode_number, subtitles::SubtitleTrack, ActiveStreamInfo, AppSettings,
-    StartStreamRequest, TorrentSearchResult, WatchSessionRecord,
+    clean_anime_title, normalize_anime_group_key, parse_episode_number, subtitles::SubtitleTrack,
+    ActiveStreamInfo, AppSettings, FavouriteRecord, MinedWordRecord, StartStreamRequest,
+    TorrentSearchResult, UpsertFavouriteRequest, WatchSessionRecord,
 };
 
 use crate::{
     api,
-    icons::{IconPlay, IconRefreshCw, IconSearch, IconTrash2},
+    icons::{IconBookOpen, IconHeart, IconPlay, IconRefreshCw, IconSearch, IconTrash2},
 };
 
 #[derive(Debug, Clone)]
@@ -35,53 +36,12 @@ pub fn format_duration_sec(sec: f64) -> String {
     }
 }
 
-/// Normalizes an anime torrent/file title to group individual episodes of the same series.
-pub fn normalize_anime_group_key(title: &str) -> String {
-    let mut cleaned = String::new();
-    let mut depth = 0usize;
-    for ch in title.chars() {
-        match ch {
-            '[' | '(' => depth += 1,
-            ']' | ')' => depth = depth.saturating_sub(1),
-            _ if depth == 0 => cleaned.push(ch),
-            _ => {}
-        }
-    }
-    let cleaned = cleaned
-        .rsplit_once('.')
-        .map(|(stem, _)| stem)
-        .unwrap_or(&cleaned);
-    let base = cleaned
-        .split(" - ")
-        .next()
-        .unwrap_or(cleaned)
-        .replace(['.', '_'], " ");
-
-    let tokens: Vec<String> = base
-        .split_whitespace()
-        .filter(|w| {
-            let low = w.to_ascii_lowercase();
-            !low.starts_with("ep")
-                && !(low.starts_with('s')
-                    && low.contains('e')
-                    && low.chars().any(|c| c.is_ascii_digit()))
-                && !w.chars().all(|c| c.is_ascii_digit())
-                && !matches!(low.as_str(), "1080p" | "720p" | "480p" | "2160p" | "mkv" | "mp4")
-        })
-        .map(|w| w.to_ascii_lowercase())
-        .collect();
-
-    if tokens.is_empty() {
-        title.to_ascii_lowercase()
-    } else {
-        tokens.join(" ")
-    }
-}
-
 #[component]
 pub fn HomePage(
     settings: RwSignal<AppSettings>,
     sessions: RwSignal<Vec<WatchSessionRecord>>,
+    favourites: RwSignal<Vec<FavouriteRecord>>,
+    mined_words: RwSignal<Vec<MinedWordRecord>>,
     on_open_player: Callback<PlayerLaunchState>,
 ) -> impl IntoView {
     let query = RwSignal::new(String::new());
@@ -93,6 +53,7 @@ pub fn HomePage(
     let launching_id = RwSignal::new(Option::<String>::None);
     let error_msg = RwSignal::new(Option::<String>::None);
     let has_searched = RwSignal::new(false);
+    let active_mined_modal_anime = RwSignal::new(Option::<(String, String)>::None);
 
     // Deduplicate recent sessions by anime (info_hash + normalized anime title),
     // keeping only the most recently watched episode per anime.
@@ -126,14 +87,14 @@ pub fn HomePage(
         leptos::task::spawn_local(async move {
             match api::search_torrents(&q, Some(&tracker)).await {
                 Ok(resp) => {
-                    results.set(resp.results);
-                    warnings.set(resp.warnings);
+                    results.try_set(resp.results);
+                    warnings.try_set(resp.warnings);
                 }
                 Err(e) => {
-                    error_msg.set(Some(e));
+                    error_msg.try_set(Some(e));
                 }
             }
-            searching.set(false);
+            searching.try_set(false);
         });
     };
 
@@ -165,7 +126,7 @@ pub fn HomePage(
                         }
                     }
 
-                    launching_id.set(None);
+                    launching_id.try_set(None);
                     on_open_player.run(PlayerLaunchState {
                         stream,
                         magnet_or_url: magnet_fallback,
@@ -175,8 +136,8 @@ pub fn HomePage(
                     });
                 }
                 Err(e) => {
-                    launching_id.set(None);
-                    error_msg.set(Some(format!("Failed to start torrent stream: {e}")));
+                    launching_id.try_set(None);
+                    error_msg.try_set(Some(format!("Failed to start torrent stream: {e}")));
                 }
             }
         });
@@ -212,9 +173,40 @@ pub fn HomePage(
     let refresh_sessions = move |_| {
         leptos::task::spawn_local(async move {
             if let Ok(list) = api::fetch_watch_sessions().await {
-                sessions.set(list);
+                sessions.try_set(list);
+            }
+            if let Ok(favs) = api::fetch_favourites().await {
+                favourites.try_set(favs);
+            }
+            if let Ok(words) = api::fetch_mined_words(None, None, None).await {
+                mined_words.try_set(words);
             }
         });
+    };
+
+    let toggle_favourite = move |req: UpsertFavouriteRequest| {
+        let key = normalize_anime_group_key(&req.torrent_title);
+        let existing_id = favourites
+            .get_untracked()
+            .into_iter()
+            .find(|f| f.anime_key == key)
+            .map(|f| f.id);
+        if let Some(id) = existing_id {
+            leptos::task::spawn_local(async move {
+                if api::delete_favourite(id).await.is_ok() {
+                    favourites.try_update(|list| list.retain(|f| f.id != id));
+                }
+            });
+        } else {
+            leptos::task::spawn_local(async move {
+                if let Ok(saved) = api::save_favourite(&req).await {
+                    favourites.try_update(|list| {
+                        list.retain(|f| f.anime_key != saved.anime_key);
+                        list.insert(0, saved);
+                    });
+                }
+            });
+        }
     };
 
     view! {
@@ -338,80 +330,298 @@ pub fn HomePage(
                                 let sub_offset = s.subtitle_offset_ms;
                                 let sid = s.id;
                                 let hash_del = s.info_hash.clone();
+                                let display_title = s
+                                    .anime_title
+                                    .clone()
+                                    .unwrap_or_else(|| clean_anime_title(&s.torrent_title));
+                                let cover_url = s.cover_url.clone();
+                                let fav_key = normalize_anime_group_key(&s.torrent_title);
+                                let mined_key = fav_key.clone();
+                                let mined_key_click = fav_key.clone();
+                                let mined_title_click = display_title.clone();
+                                let fav_req = UpsertFavouriteRequest {
+                                    torrent_title: s.torrent_title.clone(),
+                                    magnet_or_url: s.magnet_or_url.clone(),
+                                    tracker_id: None,
+                                    page_url: None,
+                                    size_formatted: None,
+                                };
+                                let is_fav = Signal::derive(move || {
+                                    favourites.get().iter().any(|f| f.anime_key == fav_key)
+                                });
+                                let mined_count = move || {
+                                    mined_words
+                                        .get()
+                                        .iter()
+                                        .filter(|w| w.anime_key == mined_key)
+                                        .count()
+                                };
 
                                 let ep_label = parse_episode_number(&s.file_name)
                                     .map(|ep| format!("Episode {ep}"))
                                     .unwrap_or_else(|| "Recent Episode".to_string());
 
                                 view! {
-                                    <div class="session-card">
-                                        <div class="session-top">
-                                            <span class="badge badge-accent">{ep_label}</span>
-                                            <span class="badge badge-surface">
-                                                {if s.is_playing { "Playing" } else { "Paused" }}
-                                            </span>
+                                    <div class="session-card session-card-with-poster">
+                                        <div class="media-poster">
+                                            {match cover_url {
+                                                Some(url) => view! {
+                                                    <img src=url alt=display_title.clone() loading="lazy" />
+                                                }.into_any(),
+                                                None => view! {
+                                                    <div class="poster-fallback">"観"</div>
+                                                }.into_any(),
+                                            }}
                                         </div>
-                                        <div class="session-title" title=s.torrent_title.clone()>
-                                            {s.torrent_title.clone()}
+                                        <div class="session-body">
+                                            <div class="session-top">
+                                                <span class="badge badge-accent">{ep_label}</span>
+                                                <span class="badge badge-surface">
+                                                    {if s.is_playing { "Playing" } else { "Paused" }}
+                                                </span>
+                                            </div>
+                                            <div class="session-title" title=s.torrent_title.clone()>
+                                                {display_title}
+                                            </div>
+                                            <div class="session-file" title=s.file_name.clone()>
+                                                {s.file_name.clone()}
+                                            </div>
+                                            <div class="session-progress-track">
+                                                <div
+                                                    class="session-progress-fill"
+                                                    style=format!("width: {pct:.1}%")
+                                                ></div>
+                                            </div>
+                                            <div class="session-meta">
+                                                <span>
+                                                    {format!(
+                                                        "{} / {}",
+                                                        format_duration_sec(s.position_sec),
+                                                        format_duration_sec(s.duration_sec)
+                                                    )}
+                                                </span>
+                                                <div class="session-actions">
+                                                    <button
+                                                        class="btn btn-primary btn-sm"
+                                                        type="button"
+                                                        disabled=move || launching_id.get().as_deref() == Some(session_key_btn.as_str())
+                                                        on:click=move |_| {
+                                                            launch_stream(
+                                                                StartStreamRequest {
+                                                                    magnet_or_url: magnet.clone(),
+                                                                    title: Some(title.clone()),
+                                                                    tracker_id: None,
+                                                                    page_url: None,
+                                                                    preferred_file_id: Some(file_id),
+                                                                },
+                                                                session_key.clone(),
+                                                                Some(pos),
+                                                                sub_track.clone(),
+                                                                sub_offset,
+                                                            );
+                                                        }
+                                                    >
+                                                        <IconPlay size=13 />
+                                                        <span>"Resume"</span>
+                                                    </button>
+                                                    <button
+                                                        class="btn btn-ghost btn-sm"
+                                                        type="button"
+                                                        title="View mined words for this anime"
+                                                        on:click=move |_| {
+                                                            active_mined_modal_anime.set(Some((
+                                                                mined_key_click.clone(),
+                                                                mined_title_click.clone(),
+                                                            )));
+                                                        }
+                                                    >
+                                                        <IconBookOpen size=14 />
+                                                        {move || {
+                                                            let count = mined_count();
+                                                            (count > 0).then(|| view! { <span>{count}</span> })
+                                                        }}
+                                                    </button>
+                                                    <button
+                                                        class=move || if is_fav.get() { "btn btn-secondary btn-sm" } else { "btn btn-ghost btn-sm" }
+                                                        type="button"
+                                                        title=move || if is_fav.get() { "Remove from Favourites" } else { "Save to Favourites" }
+                                                        on:click=move |_| toggle_favourite(fav_req.clone())
+                                                    >
+                                                        <IconHeart size=14 filled=is_fav />
+                                                    </button>
+                                                    <button
+                                                        class="btn btn-ghost btn-sm"
+                                                        type="button"
+                                                        title="Remove anime from history"
+                                                        on:click=move |_| {
+                                                            let del_hash = hash_del.clone();
+                                                            leptos::task::spawn_local(async move {
+                                                                if api::delete_watch_session(sid).await.is_ok() {
+                                                                    sessions.try_update(|list| {
+                                                                        list.retain(|item| item.id != sid && item.info_hash != del_hash);
+                                                                    });
+                                                                }
+                                                            });
+                                                        }
+                                                    >
+                                                        <IconTrash2 size=14 />
+                                                    </button>
+                                                </div>
+                                            </div>
                                         </div>
-                                        <div class="session-file" title=s.file_name.clone()>
-                                            {s.file_name.clone()}
+                                    </div>
+                                }
+                            }
+                        />
+                    </div>
+                </section>
+            </Show>
+
+            <Show when=move || !favourites.get().is_empty()>
+                <section class="card">
+                    <div class="section-header">
+                        <h2>{move || format!("Favourites ({})", favourites.get().len())}</h2>
+                    </div>
+                    <div class="session-grid">
+                        <For
+                            each=move || favourites.get()
+                            key=|f| format!("{}-{}", f.id, f.cover_url.as_deref().unwrap_or(""))
+                            children=move |fav| {
+                                let fid = fav.id;
+                                let fav_key = fav.anime_key.clone();
+                                let fav_mined_key = fav_key.clone();
+                                let fav_mined_key_click = fav_key.clone();
+                                let fav_launch_key = format!("fav-{}", fav.id);
+                                let fav_launch_btn = fav_launch_key.clone();
+                                let fav_title = fav.anime_title.clone();
+                                let fav_mined_title_click = fav_title.clone();
+                                let fav_torrent_title = fav.torrent_title.clone();
+                                let fav_magnet = fav.magnet_or_url.clone();
+                                let fav_tracker = fav.tracker_id.clone();
+                                let fav_page = fav.page_url.clone();
+                                let fav_size = fav.size_formatted.clone();
+                                let matched_session = Memo::new(move |_| {
+                                    sessions.get().into_iter().find(|s| {
+                                        normalize_anime_group_key(&s.torrent_title) == fav_key
+                                    })
+                                });
+                                let fav_mined_count = move || {
+                                    mined_words
+                                        .get()
+                                        .iter()
+                                        .filter(|w| w.anime_key == fav_mined_key)
+                                        .count()
+                                };
+
+                                view! {
+                                    <div class="session-card session-card-with-poster">
+                                        <div class="media-poster">
+                                            {match fav.cover_url.clone() {
+                                                Some(url) => view! {
+                                                    <img src=url alt=fav_title.clone() loading="lazy" />
+                                                }.into_any(),
+                                                None => view! {
+                                                    <div class="poster-fallback">"観"</div>
+                                                }.into_any(),
+                                            }}
                                         </div>
-                                        <div class="session-progress-track">
-                                            <div
-                                                class="session-progress-fill"
-                                                style=format!("width: {pct:.1}%")
-                                            ></div>
-                                        </div>
-                                        <div class="session-meta">
-                                            <span>
-                                                {format!(
-                                                    "{} / {}",
-                                                    format_duration_sec(s.position_sec),
-                                                    format_duration_sec(s.duration_sec)
-                                                )}
-                                            </span>
-                                            <div class="session-actions">
-                                                <button
-                                                    class="btn btn-primary btn-sm"
-                                                    type="button"
-                                                    disabled=move || launching_id.get().as_deref() == Some(session_key_btn.as_str())
-                                                    on:click=move |_| {
-                                                        launch_stream(
-                                                            StartStreamRequest {
-                                                                magnet_or_url: magnet.clone(),
-                                                                title: Some(title.clone()),
-                                                                tracker_id: None,
-                                                                page_url: None,
-                                                                preferred_file_id: Some(file_id),
-                                                            },
-                                                            session_key.clone(),
-                                                            Some(pos),
-                                                            sub_track.clone(),
-                                                            sub_offset,
-                                                        );
-                                                    }
-                                                >
-                                                    <IconPlay size=13 />
-                                                    <span>"Resume"</span>
-                                                </button>
-                                                <button
-                                                    class="btn btn-ghost btn-sm"
-                                                    type="button"
-                                                    title="Remove anime from history"
-                                                    on:click=move |_| {
-                                                        let del_hash = hash_del.clone();
-                                                        leptos::task::spawn_local(async move {
-                                                            if api::delete_watch_session(sid).await.is_ok() {
-                                                                sessions.update(|list| {
-                                                                    list.retain(|item| item.id != sid && item.info_hash != del_hash);
-                                                                });
+                                        <div class="session-body">
+                                            <div class="session-top">
+                                                <span class="badge badge-accent">"Saved"</span>
+                                                {fav_size.map(|sz| view! {
+                                                    <span class="badge badge-surface">{sz}</span>
+                                                })}
+                                            </div>
+                                            <div class="session-title" title=fav_torrent_title.clone()>
+                                                {fav_title}
+                                            </div>
+                                            <div class="session-file" title=fav_torrent_title.clone()>
+                                                {fav_torrent_title.clone()}
+                                            </div>
+                                            <div class="session-meta">
+                                                <span class="text-sub">
+                                                    {move || {
+                                                        if let Some(s) = matched_session.get() {
+                                                            parse_episode_number(&s.file_name)
+                                                                .map(|ep| format!("Ep {ep} · {}", format_duration_sec(s.position_sec)))
+                                                                .unwrap_or_else(|| "Ready to resume".to_string())
+                                                        } else {
+                                                            "Saved for later".to_string()
+                                                        }
+                                                    }}
+                                                </span>
+                                                <div class="session-actions">
+                                                    <button
+                                                        class="btn btn-primary btn-sm"
+                                                        type="button"
+                                                        disabled=move || launching_id.get().as_deref() == Some(fav_launch_btn.as_str())
+                                                        on:click=move |_| {
+                                                            if let Some(s) = matched_session.get_untracked() {
+                                                                launch_stream(
+                                                                    StartStreamRequest {
+                                                                        magnet_or_url: s.magnet_or_url,
+                                                                        title: Some(s.torrent_title),
+                                                                        tracker_id: None,
+                                                                        page_url: None,
+                                                                        preferred_file_id: Some(s.file_id),
+                                                                    },
+                                                                    fav_launch_key.clone(),
+                                                                    Some(s.position_sec),
+                                                                    s.subtitle_track_data,
+                                                                    s.subtitle_offset_ms,
+                                                                );
+                                                            } else {
+                                                                launch_stream(
+                                                                    StartStreamRequest {
+                                                                        magnet_or_url: fav_magnet.clone(),
+                                                                        title: Some(fav_torrent_title.clone()),
+                                                                        tracker_id: fav_tracker.clone(),
+                                                                        page_url: fav_page.clone(),
+                                                                        preferred_file_id: None,
+                                                                    },
+                                                                    fav_launch_key.clone(),
+                                                                    None,
+                                                                    None,
+                                                                    0,
+                                                                );
                                                             }
-                                                        });
-                                                    }
-                                                >
-                                                    <IconTrash2 size=14 />
-                                                </button>
+                                                        }
+                                                    >
+                                                        <IconPlay size=13 />
+                                                        <span>{move || if matched_session.get().is_some() { "Resume" } else { "Watch" }}</span>
+                                                    </button>
+                                                    <button
+                                                        class="btn btn-ghost btn-sm"
+                                                        type="button"
+                                                        title="View mined words for this anime"
+                                                        on:click=move |_| {
+                                                            active_mined_modal_anime.set(Some((
+                                                                fav_mined_key_click.clone(),
+                                                                fav_mined_title_click.clone(),
+                                                            )));
+                                                        }
+                                                    >
+                                                        <IconBookOpen size=14 />
+                                                        {move || {
+                                                            let count = fav_mined_count();
+                                                            (count > 0).then(|| view! { <span>{count}</span> })
+                                                        }}
+                                                    </button>
+                                                    <button
+                                                        class="btn btn-ghost btn-sm"
+                                                        type="button"
+                                                        title="Remove from Favourites"
+                                                        on:click=move |_| {
+                                                            leptos::task::spawn_local(async move {
+                                                                if api::delete_favourite(fid).await.is_ok() {
+                                                                    favourites.try_update(|list| list.retain(|item| item.id != fid));
+                                                                }
+                                                            });
+                                                        }
+                                                    >
+                                                        <IconTrash2 size=14 />
+                                                    </button>
+                                                </div>
                                             </div>
                                         </div>
                                     </div>
@@ -482,6 +692,18 @@ pub fn HomePage(
                                                 .clone()
                                                 .unwrap_or_else(|| "-".to_string());
 
+                                            let item_fav_key = normalize_anime_group_key(&item.title);
+                                            let item_fav_req = UpsertFavouriteRequest {
+                                                torrent_title: item.title.clone(),
+                                                magnet_or_url: item.magnet_or_url.clone(),
+                                                tracker_id: Some(item.tracker_id.clone()),
+                                                page_url: item.page_url.clone(),
+                                                size_formatted: Some(item.size_formatted.clone()),
+                                            };
+                                            let is_item_fav = Signal::derive(move || {
+                                                favourites.get().iter().any(|f| f.anime_key == item_fav_key)
+                                            });
+
                                             view! {
                                                 <tr>
                                                     <td>
@@ -495,34 +717,44 @@ pub fn HomePage(
                                                     <td class="mono-cell text-danger">{leech}</td>
                                                     <td class="mono-cell text-sub">{date}</td>
                                                     <td>
-                                                        <button
-                                                            class="btn btn-primary btn-sm"
-                                                            type="button"
-                                                            disabled=move || launching_id.get().as_deref() == Some(rid_cmp.as_str())
-                                                            on:click=move |_| {
-                                                                launch_stream(
-                                                                    req.clone(),
-                                                                    rid.clone(),
-                                                                    None,
-                                                                    None,
-                                                                    0,
-                                                                );
-                                                            }
-                                                        >
-                                                            <IconPlay size=13 />
-                                                            <span>
-                                                                {
-                                                                    let rid_lbl = item.id.clone();
-                                                                    move || {
-                                                                        if launching_id.get().as_deref() == Some(rid_lbl.as_str()) {
-                                                                            "Loading..."
-                                                                        } else {
-                                                                            "Play"
+                                                        <div class="table-actions">
+                                                            <button
+                                                                class="btn btn-primary btn-sm"
+                                                                type="button"
+                                                                disabled=move || launching_id.get().as_deref() == Some(rid_cmp.as_str())
+                                                                on:click=move |_| {
+                                                                    launch_stream(
+                                                                        req.clone(),
+                                                                        rid.clone(),
+                                                                        None,
+                                                                        None,
+                                                                        0,
+                                                                    );
+                                                                }
+                                                            >
+                                                                <IconPlay size=13 />
+                                                                <span>
+                                                                    {
+                                                                        let rid_lbl = item.id.clone();
+                                                                        move || {
+                                                                            if launching_id.get().as_deref() == Some(rid_lbl.as_str()) {
+                                                                                "Loading..."
+                                                                            } else {
+                                                                                "Play"
+                                                                            }
                                                                         }
                                                                     }
-                                                                }
-                                                            </span>
-                                                        </button>
+                                                                </span>
+                                                            </button>
+                                                            <button
+                                                                class=move || if is_item_fav.get() { "btn btn-secondary btn-sm" } else { "btn btn-ghost btn-sm" }
+                                                                type="button"
+                                                                title=move || if is_item_fav.get() { "Remove from Favourites" } else { "Save to Favourites" }
+                                                                on:click=move |_| toggle_favourite(item_fav_req.clone())
+                                                            >
+                                                                <IconHeart size=14 filled=is_item_fav />
+                                                            </button>
+                                                        </div>
                                                     </td>
                                                 </tr>
                                             }
@@ -534,6 +766,107 @@ pub fn HomePage(
                     </Show>
                 </section>
             </Show>
+
+            {move || {
+                active_mined_modal_anime.get().map(|(modal_key, modal_title)| {
+                    let words_for_anime = Memo::new(move |_| {
+                        mined_words
+                            .get()
+                            .into_iter()
+                            .filter(|w| w.anime_key == modal_key)
+                            .collect::<Vec<_>>()
+                    });
+                    view! {
+                        <div
+                            class="modal-backdrop"
+                            on:click=move |_| active_mined_modal_anime.set(None)
+                        >
+                            <div
+                                class="modal-card card mined-modal-card"
+                                role="dialog"
+                                aria-modal="true"
+                                on:click=move |ev| ev.stop_propagation()
+                            >
+                                <div class="section-header">
+                                    <div class="modal-header">
+                                        <IconBookOpen size=18 />
+                                        <h3>{format!("Mined Words — {modal_title}")}</h3>
+                                        <span class="badge badge-accent">
+                                            {move || words_for_anime.get().len()}
+                                        </span>
+                                    </div>
+                                    <button
+                                        type="button"
+                                        class="btn btn-ghost btn-sm"
+                                        on:click=move |_| active_mined_modal_anime.set(None)
+                                    >
+                                        "Close"
+                                    </button>
+                                </div>
+
+                                <Show
+                                    when=move || !words_for_anime.get().is_empty()
+                                    fallback=move || view! {
+                                        <p class="text-sub">
+                                            "No words mined for this anime yet. Hover over subtitles while watching and add cards in Yomitan (or press U)."
+                                        </p>
+                                    }
+                                >
+                                    <div class="mined-words-list">
+                                        <For
+                                            each=move || words_for_anime.get()
+                                            key=|w| w.id
+                                            children=move |item| {
+                                                let wid = item.id;
+                                                let ep_tag = item
+                                                    .episode_number
+                                                    .map(|ep| format!("Ep {ep}"))
+                                                    .unwrap_or_else(|| "Episode".to_string());
+                                                let ts = format_duration_sec(item.timestamp_ms as f64 / 1000.0);
+                                                view! {
+                                                    <div class="mined-word-item">
+                                                        <div class="mined-word-top">
+                                                            <div class="mined-word-badges">
+                                                                <span class="badge badge-accent">{ep_tag}</span>
+                                                                <span class="badge badge-surface">{ts}</span>
+                                                            </div>
+                                                            <button
+                                                                type="button"
+                                                                class="btn btn-ghost btn-sm"
+                                                                title="Remove word from list"
+                                                                on:click=move |_| {
+                                                                    leptos::task::spawn_local(async move {
+                                                                        if api::delete_mined_word(wid).await.is_ok() {
+                                                                            mined_words.try_update(|list| {
+                                                                                list.retain(|w| w.id != wid);
+                                                                            });
+                                                                        }
+                                                                    });
+                                                                }
+                                                            >
+                                                                <IconTrash2 size=13 />
+                                                            </button>
+                                                        </div>
+                                                        <div class="mined-word-head">
+                                                            <strong>{item.word.clone()}</strong>
+                                                            {item.reading.clone().map(|r| view! {
+                                                                <span class="mined-word-reading">{format!(" ({r})")}</span>
+                                                            })}
+                                                        </div>
+                                                        {(!item.sentence.trim().is_empty()).then(|| view! {
+                                                            <div class="mined-word-sentence">{item.sentence.clone()}</div>
+                                                        })}
+                                                    </div>
+                                                }
+                                            }
+                                        />
+                                    </div>
+                                </Show>
+                            </div>
+                        </div>
+                    }
+                })
+            }}
         </div>
     }
 }

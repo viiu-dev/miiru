@@ -44,14 +44,161 @@ pub struct FlareSolverrSolution {
 #[derive(Clone)]
 pub struct FlareSolverrClient {
     http: reqwest::Client,
+    data_dir: Option<PathBuf>,
+}
+
+#[derive(Deserialize)]
+struct DohResponse {
+    #[serde(rename = "Answer", default)]
+    answer: Vec<DohAnswer>,
+}
+
+#[derive(Deserialize)]
+struct DohAnswer {
+    #[serde(rename = "type")]
+    rtype: u16,
+    data: String,
+}
+
+/// Resolves `host` via OS DNS first, then falls back to Cloudflare / Google DNS-over-HTTPS
+/// when local DNS (e.g. Warp/systemd-resolved) returns no answer.
+pub async fn resolve_host_doh(http: &reqwest::Client, host: &str) -> Option<String> {
+    if let Ok(addrs) = tokio::net::lookup_host((host, 443)).await {
+        let mut fallback = None;
+        for addr in addrs {
+            let ip = addr.ip();
+            if ip.is_ipv4() {
+                return Some(ip.to_string());
+            }
+            if fallback.is_none() {
+                fallback = Some(ip.to_string());
+            }
+        }
+        if fallback.is_some() {
+            return fallback;
+        }
+    }
+
+    let encoded_host = urlencoding::encode(host);
+    for endpoint in ["https://1.1.1.1/dns-query", "https://dns.google/resolve"] {
+        let url = format!("{endpoint}?name={encoded_host}&type=A");
+        let resp = match http
+            .get(&url)
+            .timeout(Duration::from_secs(6))
+            .header(reqwest::header::ACCEPT, "application/dns-json")
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => r,
+            _ => continue,
+        };
+        if let Ok(parsed) = resp.json::<DohResponse>().await {
+            if let Some(ans) = parsed
+                .answer
+                .into_iter()
+                .find(|a| a.rtype == 1 && a.data.parse::<std::net::Ipv4Addr>().is_ok())
+            {
+                return Some(ans.data);
+            }
+        }
+    }
+    None
+}
+
+fn host_rules_path(data_dir: &Path) -> PathBuf {
+    data_dir
+        .join("flaresolverr")
+        .join("_internal")
+        .join("chrome")
+        .join("host_resolver_rules.txt")
+}
+
+/// Writes or updates `--host-resolver-rules` entries in the Chrome wrapper directory.
+fn update_chrome_host_rules(data_dir: &Path, host: &str, ip: &str) {
+    let path = host_rules_path(data_dir);
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if !parent.exists() {
+        return;
+    }
+
+    let bare = host.strip_prefix("www.").unwrap_or(host);
+    let www = format!("www.{bare}");
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut entries: Vec<String> = existing
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter(|entry| {
+            let lower = entry.to_ascii_lowercase();
+            !lower.starts_with(&format!("map {} ", bare.to_ascii_lowercase()))
+                && !lower.starts_with(&format!("map {} ", www.to_ascii_lowercase()))
+        })
+        .map(ToString::to_string)
+        .collect();
+    entries.push(format!("MAP {bare} {ip}"));
+    entries.push(format!("MAP {www} {ip}"));
+    let _ = std::fs::write(&path, entries.join(", "));
+}
+
+fn clean_flaresolverr_error(raw: &str) -> String {
+    let trimmed = raw
+        .split("\nStacktrace:")
+        .next()
+        .unwrap_or(raw)
+        .split("Stacktrace:")
+        .next()
+        .unwrap_or(raw)
+        .split("\n  (Session info:")
+        .next()
+        .unwrap_or(raw)
+        .trim();
+    if trimmed.is_empty() {
+        raw.trim().to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 impl FlareSolverrClient {
+    #[allow(dead_code)]
     pub fn new(http: reqwest::Client) -> Self {
-        Self { http }
+        Self {
+            http,
+            data_dir: None,
+        }
     }
 
-    pub async fn fetch_get(&self, cfg: &FlareSolverrConfig, target_url: &str) -> Result<String> {
+    pub fn with_data_dir(http: reqwest::Client, data_dir: PathBuf) -> Self {
+        Self {
+            http,
+            data_dir: Some(data_dir),
+        }
+    }
+
+    async fn pre_seed_host_dns(&self, target_url: &str, force_doh: bool) -> bool {
+        let Some(data_dir) = &self.data_dir else {
+            return false;
+        };
+        let Ok(parsed) = url::Url::parse(target_url) else {
+            return false;
+        };
+        let Some(host) = parsed.host_str() else {
+            return false;
+        };
+        if !force_doh && tokio::net::lookup_host((host, 443)).await.is_ok() {
+            return false;
+        }
+        if let Some(ip) = resolve_host_doh(&self.http, host).await {
+            update_chrome_host_rules(data_dir, host, &ip);
+            tracing::info!(host, ip = %ip, "Seeded FlareSolverr Chrome host resolver rule via DoH");
+            return true;
+        }
+        false
+    }
+
+    async fn send_fetch_get(&self, cfg: &FlareSolverrConfig, target_url: &str) -> Result<String> {
         let payload = FlareSolverrGetRequest {
             cmd: "request.get",
             url: target_url,
@@ -72,14 +219,28 @@ impl FlareSolverrClient {
             .with_context(|| format!("invalid FlareSolverr JSON (HTTP {status})"))?;
 
         if body.status != "ok" {
-            bail!(
-                "FlareSolverr error: {}",
-                body.message.unwrap_or_else(|| body.status.clone())
-            );
+            let msg = body.message.unwrap_or_else(|| body.status.clone());
+            bail!("FlareSolverr error: {}", clean_flaresolverr_error(&msg));
         }
 
         let solution = body.solution.context("FlareSolverr returned no solution")?;
         Ok(solution.response)
+    }
+
+    pub async fn fetch_get(&self, cfg: &FlareSolverrConfig, target_url: &str) -> Result<String> {
+        self.pre_seed_host_dns(target_url, false).await;
+        match self.send_fetch_get(cfg, target_url).await {
+            Ok(html) => Ok(html),
+            Err(err) => {
+                let err_str = err.to_string();
+                if err_str.contains("ERR_NAME_NOT_RESOLVED")
+                    && self.pre_seed_host_dns(target_url, true).await
+                {
+                    return self.send_fetch_get(cfg, target_url).await;
+                }
+                Err(err)
+            }
+        }
     }
 
     pub async fn test_connection(&self, cfg: &FlareSolverrConfig) -> FlareSolverrTestResponse {
@@ -485,7 +646,15 @@ for arg in "$@"; do
             ;;
     esac
 done
-exec "$DIR/chrome-bin" --headless=new --disable-gpu "$@"
+RULES_ARG=""
+if [ -s "$DIR/host_resolver_rules.txt" ]; then
+    RULES_ARG="--host-resolver-rules=$(cat "$DIR/host_resolver_rules.txt")"
+fi
+if [ -n "$RULES_ARG" ]; then
+    exec "$DIR/chrome-bin" --headless=new --disable-gpu --no-sandbox --disable-dev-shm-usage --disable-blink-features=AutomationControlled "$RULES_ARG" "$@"
+else
+    exec "$DIR/chrome-bin" --headless=new --disable-gpu --no-sandbox --disable-dev-shm-usage --disable-blink-features=AutomationControlled "$@"
+fi
 "#;
 
     std::fs::write(&chrome_path, WRAPPER_SCRIPT)

@@ -1,8 +1,28 @@
+use std::time::Duration;
+
 use anyhow::{Context, Result};
-use miiru_shared::{FlareSolverrConfig, TorrentSearchResult, TrackerConfig};
+use miiru_shared::{format_bytes, FlareSolverrConfig, TorrentSearchResult, TrackerConfig};
 use scraper::{Html, Selector};
+use serde::Deserialize;
 
 use super::{fetch_with_fallback, flaresolverr::FlareSolverrClient};
+
+const APIBAY_TRACKERS: &[&str] = &[
+    "udp://tracker.opentrackr.org:1337/announce",
+    "udp://open.stealth.si:80/announce",
+    "udp://tracker.torrent.eu.org:451/announce",
+    "udp://exodus.desync.com:6969/announce",
+];
+
+#[derive(Deserialize)]
+struct ApiBayRow {
+    id: String,
+    name: String,
+    info_hash: String,
+    leechers: String,
+    seeders: String,
+    size: String,
+}
 
 pub async fn search_1337x(
     http: &reqwest::Client,
@@ -25,8 +45,92 @@ pub async fn search_1337x(
         format!("{base}/search/{encoded}/1/")
     };
 
-    let html = fetch_with_fallback(http, flare, flare_cfg, tracker, &url).await?;
-    Ok(parse_1337x_search_html(tracker, base, &html))
+    let primary = tokio::time::timeout(
+        Duration::from_secs(20),
+        fetch_with_fallback(http, flare, flare_cfg, tracker, &url),
+    )
+    .await;
+
+    if let Ok(Ok(html)) = primary {
+        let parsed = parse_1337x_search_html(tracker, base, &html);
+        if !parsed.is_empty() || !html.contains("Just a moment") {
+            return Ok(parsed);
+        }
+    } else if let Ok(Err(ref err)) = primary {
+        tracing::debug!(tracker = %tracker.name, error = %err, "1337x primary scrape failed; falling back to apibay");
+    } else {
+        tracing::debug!(tracker = %tracker.name, "1337x primary scrape timed out; falling back to apibay");
+    }
+
+    search_apibay_fallback(http, tracker, query).await
+}
+
+async fn search_apibay_fallback(
+    http: &reqwest::Client,
+    tracker: &TrackerConfig,
+    query: &str,
+) -> Result<Vec<TorrentSearchResult>> {
+    let encoded = urlencoding::encode(query.trim());
+    let url = format!("https://apibay.org/q.php?q={encoded}&cat=200");
+    let resp = http
+        .get(&url)
+        .timeout(Duration::from_secs(12))
+        .header(
+            reqwest::header::USER_AGENT,
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
+        )
+        .send()
+        .await
+        .with_context(|| format!("GET {url}"))?;
+    if !resp.status().is_success() {
+        anyhow::bail!("1337x fallback returned HTTP {}", resp.status().as_u16());
+    }
+    let rows: Vec<ApiBayRow> = resp
+        .json()
+        .await
+        .context("parsing apibay fallback JSON")?;
+
+    let mut out = Vec::new();
+    for row in rows.into_iter().take(40) {
+        if row.id == "0"
+            || row.info_hash.trim().is_empty()
+            || row.info_hash.bytes().all(|b| b == b'0')
+        {
+            continue;
+        }
+        let clean_hash = row.info_hash.trim().to_ascii_lowercase();
+        let size_bytes = row.size.trim().parse::<u64>().ok();
+        let size_formatted = size_bytes
+            .map(format_bytes)
+            .unwrap_or_else(|| "-".to_string());
+        let seeders = row.seeders.trim().parse::<u32>().ok();
+        let leechers = row.leechers.trim().parse::<u32>().ok();
+
+        let mut magnet = format!(
+            "magnet:?xt=urn:btih:{clean_hash}&dn={}",
+            urlencoding::encode(row.name.trim())
+        );
+        for tr in APIBAY_TRACKERS {
+            magnet.push_str("&tr=");
+            magnet.push_str(&urlencoding::encode(tr));
+        }
+
+        out.push(TorrentSearchResult {
+            id: format!("{}-{}", tracker.id, row.id),
+            title: row.name.trim().to_string(),
+            tracker_id: tracker.id.clone(),
+            tracker_name: tracker.name.clone(),
+            size_bytes,
+            size_formatted,
+            seeders,
+            leechers,
+            published_at: None,
+            magnet_or_url: magnet,
+            info_hash: Some(clean_hash),
+            page_url: None,
+        });
+    }
+    Ok(out)
 }
 
 pub async fn resolve_1337x_magnet(

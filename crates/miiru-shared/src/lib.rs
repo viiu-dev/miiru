@@ -392,7 +392,56 @@ pub struct WatchSessionRecord {
     pub subtitle_track_data: Option<SubtitleTrack>,
     #[serde(default)]
     pub subtitle_offset_ms: i64,
+    #[serde(default)]
+    pub anime_title: Option<String>,
+    #[serde(default)]
+    pub cover_url: Option<String>,
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FavouriteRecord {
+    pub id: i64,
+    pub user_id: String,
+    pub anime_key: String,
+    pub anime_title: String,
+    pub torrent_title: String,
+    pub magnet_or_url: String,
+    pub tracker_id: Option<String>,
+    pub page_url: Option<String>,
+    pub size_formatted: Option<String>,
+    pub cover_url: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpsertFavouriteRequest {
+    pub torrent_title: String,
+    pub magnet_or_url: String,
+    #[serde(default)]
+    pub tracker_id: Option<String>,
+    #[serde(default)]
+    pub page_url: Option<String>,
+    #[serde(default)]
+    pub size_formatted: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MinedWordRecord {
+    pub id: i64,
+    pub anime_key: String,
+    pub anime_title: String,
+    pub info_hash: String,
+    pub file_id: usize,
+    pub file_name: String,
+    pub episode_number: Option<u32>,
+    pub note_id: u64,
+    pub word: String,
+    #[serde(default)]
+    pub reading: Option<String>,
+    pub sentence: String,
+    pub timestamp_ms: u64,
+    pub created_at: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -417,6 +466,25 @@ pub struct JimakuFile {
     pub url: String,
     pub size: u64,
     pub last_modified: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubtitleArchiveEntry {
+    pub path: String,
+    pub name: String,
+    pub size: u64,
+    #[serde(default)]
+    pub season: Option<u32>,
+    #[serde(default)]
+    pub episode: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VideoSeasonGroup {
+    pub key: String,
+    pub label: String,
+    pub sort_key: (u8, u32, String),
+    pub files: Vec<StreamFileEntry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -659,8 +727,202 @@ pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     }
 }
 
+/// Extracts a season number from folder names, torrent filenames, or subtitle titles
+/// (e.g. `S01E01`, `Season 2`, `2nd Season`, `S2`, `第2期`).
+pub fn parse_season_number(raw: &str) -> Option<u32> {
+    let lower = raw.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+
+    // 1. SxxEyy or standalone Sxx token
+    for i in 0..bytes.len() {
+        let at_boundary = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        if bytes[i] == b's' && at_boundary {
+            let mut j = i + 1;
+            let mut digits = String::new();
+            while j < bytes.len() && bytes[j].is_ascii_digit() && digits.len() < 3 {
+                digits.push(bytes[j] as char);
+                j += 1;
+            }
+            if !digits.is_empty() {
+                let next_ok = j == bytes.len()
+                    || bytes[j] == b'e'
+                    || !bytes[j].is_ascii_alphanumeric();
+                if next_ok {
+                    if let Ok(s) = digits.parse::<u32>() {
+                        if s <= 30 {
+                            return Some(s);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. "Season N" / "Season.02"
+    let norm = lower.replace(['.', '_', '-', '[', ']', '(', ')', '/', '\\'], " ");
+    let words: Vec<&str> = norm.split_whitespace().collect();
+    for pair in words.windows(2) {
+        if pair[0] == "season" {
+            if let Ok(n) = pair[1].parse::<u32>() {
+                if n <= 30 {
+                    return Some(n);
+                }
+            }
+        }
+        if pair[1] == "season" {
+            let num_part = pair[0].trim_end_matches(|c: char| c.is_ascii_alphabetic());
+            if let Ok(n) = num_part.parse::<u32>() {
+                if (1..=30).contains(&n) {
+                    return Some(n);
+                }
+            }
+        }
+    }
+
+    // 3. Japanese `第2期` / `2期`
+    if let Some(idx) = raw.find('期') {
+        let before = &raw[..idx];
+        let digits: String = before
+            .chars()
+            .rev()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        if let Ok(n) = digits.parse::<u32>() {
+            if (1..=30).contains(&n) {
+                return Some(n);
+            }
+        }
+    }
+
+    None
+}
+
+pub fn is_special_or_extra(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    for tok in ["ncop", "nced", "creditless", "pv", "teaser", "trailer", "menu"] {
+        if has_token(&lower, tok) {
+            return true;
+        }
+    }
+    for tok in ["special", "specials", "ova", "oad", "ovas", "extra", "extras", "s00"] {
+        if has_token(&lower, tok) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Groups a torrent file path/name into a display section such as `Season 1`, `Specials / OVAs`, etc.
+pub fn classify_video_group(path: &str) -> (String, String, (u8, u32, String)) {
+    let lower = path.to_ascii_lowercase();
+    for tok in ["ncop", "nced", "creditless", "pv", "teaser", "trailer", "menu"] {
+        if has_token(&lower, tok) {
+            return (
+                "extras".to_string(),
+                "OP / ED / Extras".to_string(),
+                (2, 0, "extras".to_string()),
+            );
+        }
+    }
+
+    if parse_season_number(path) == Some(0) {
+        return (
+            "specials".to_string(),
+            "Specials / OVAs".to_string(),
+            (1, 0, "specials".to_string()),
+        );
+    }
+
+    if let Some(season) = parse_season_number(path).filter(|&s| s >= 1) {
+        return (
+            format!("season-{season}"),
+            format!("Season {season}"),
+            (0, season, String::new()),
+        );
+    }
+
+    for tok in ["special", "specials", "ova", "oad", "ovas", "extra", "extras"] {
+        if has_token(&lower, tok) {
+            return (
+                "specials".to_string(),
+                "Specials / OVAs".to_string(),
+                (1, 0, "specials".to_string()),
+            );
+        }
+    }
+
+    if let Some((folder, _)) = path.rsplit_once(['/', '\\']) {
+        let top = folder.split(['/', '\\']).next().unwrap_or(folder).trim();
+        if !top.is_empty() {
+            let key = format!("dir-{}", top.to_ascii_lowercase());
+            return (key.clone(), top.to_string(), (0, 900, key));
+        }
+    }
+
+    (
+        "episodes".to_string(),
+        "Episodes".to_string(),
+        (0, 1, String::new()),
+    )
+}
+
+/// Groups torrent video files by season/specials and sorts episodes within each group.
+pub fn group_torrent_videos(files: &[StreamFileEntry]) -> Vec<VideoSeasonGroup> {
+    let has_video = files.iter().any(|f| f.is_video);
+    let videos: Vec<StreamFileEntry> = files
+        .iter()
+        .filter(|f| !has_video || f.is_video)
+        .cloned()
+        .collect();
+
+    let mut groups: Vec<VideoSeasonGroup> = Vec::new();
+    for file in videos {
+        let (key, label, sort_key) = classify_video_group(&file.name);
+        if let Some(existing) = groups.iter_mut().find(|g| g.key == key) {
+            existing.files.push(file);
+        } else {
+            groups.push(VideoSeasonGroup {
+                key,
+                label,
+                sort_key,
+                files: vec![file],
+            });
+        }
+    }
+
+    for g in &mut groups {
+        g.files.sort_by(|a, b| {
+            let ea = parse_episode_number(&a.name).unwrap_or(u32::MAX);
+            let eb = parse_episode_number(&b.name).unwrap_or(u32::MAX);
+            ea.cmp(&eb).then_with(|| natural_cmp(&a.name, &b.name))
+        });
+    }
+    groups.sort_by(|a, b| a.sort_key.cmp(&b.sort_key));
+    groups
+}
+
+/// Sorts torrent files in canonical Season -> Episode order for Next/Previous episode navigation.
+pub fn sort_stream_files_for_playback(files: &mut [StreamFileEntry]) {
+    files.sort_by(|a, b| {
+        let video_ord = (!a.is_video).cmp(&(!b.is_video));
+        if video_ord != std::cmp::Ordering::Equal {
+            return video_ord;
+        }
+        let ga = classify_video_group(&a.name).2;
+        let gb = classify_video_group(&b.name).2;
+        let ea = parse_episode_number(&a.name).unwrap_or(u32::MAX);
+        let eb = parse_episode_number(&b.name).unwrap_or(u32::MAX);
+        ga.cmp(&gb)
+            .then_with(|| ea.cmp(&eb))
+            .then_with(|| natural_cmp(&a.name, &b.name))
+    });
+}
+
 /// Selects the starting video file when opening an anime torrent for the first time,
-/// preferring Episode 1 (lowest numbered main episode) rather than largest file size.
+/// preferring Season 1 Episode 1 rather than specials, later seasons, or largest file size.
 pub fn select_initial_video_file(files: &[StreamFileEntry]) -> usize {
     let videos: Vec<&StreamFileEntry> = files.iter().filter(|f| f.is_video).collect();
     if videos.is_empty() {
@@ -670,12 +932,14 @@ pub fn select_initial_video_file(files: &[StreamFileEntry]) -> usize {
     videos
         .into_iter()
         .min_by(|a, b| {
-            let rank = |f: &StreamFileEntry| -> (u8, u32) {
-                match parse_episode_number(&f.name) {
-                    Some(ep) if ep >= 1 => (0, ep),
-                    Some(ep) => (1, ep),
-                    None => (2, u32::MAX),
-                }
+            let rank = |f: &StreamFileEntry| {
+                let (_, _, group_key) = classify_video_group(&f.name);
+                let ep_rank = match parse_episode_number(&f.name) {
+                    Some(ep) if ep >= 1 => (0u8, ep),
+                    Some(ep) => (1u8, ep),
+                    None => (2u8, u32::MAX),
+                };
+                (group_key, ep_rank)
             };
             rank(a)
                 .cmp(&rank(b))
@@ -685,12 +949,16 @@ pub fn select_initial_video_file(files: &[StreamFileEntry]) -> usize {
         .unwrap_or(0)
 }
 
-fn is_subtitle_filename(name: &str) -> bool {
+pub fn is_subtitle_filename(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower.ends_with(".ass")
         || lower.ends_with(".ssa")
         || lower.ends_with(".srt")
         || lower.ends_with(".vtt")
+}
+
+pub fn is_archive_filename(name: &str) -> bool {
+    name.to_ascii_lowercase().ends_with(".zip")
 }
 
 fn has_token(haystack_lower: &str, token: &str) -> bool {
@@ -703,85 +971,595 @@ fn has_token(haystack_lower: &str, token: &str) -> bool {
     })
 }
 
+fn entry_season_marker(entry: &JimakuEntry) -> Option<u32> {
+    let combined = format!(
+        "{} {} {}",
+        entry.name,
+        entry.english_name.as_deref().unwrap_or(""),
+        entry.japanese_name.as_deref().unwrap_or("")
+    );
+    if let Some(s) = parse_season_number(&combined) {
+        return Some(s);
+    }
+    let check = |raw: &str| -> Option<u32> {
+        let trimmed = raw.trim();
+        let last = trimmed.split_whitespace().last()?;
+        if let Ok(n) = last.parse::<u32>() {
+            if (2..=20).contains(&n) {
+                return Some(n);
+            }
+        }
+        match last.to_ascii_uppercase().as_str() {
+            "II" => Some(2),
+            "III" => Some(3),
+            "IV" => Some(4),
+            "V" => Some(5),
+            _ => None,
+        }
+    };
+    check(&entry.name)
+        .or_else(|| entry.english_name.as_deref().and_then(check))
+        .or_else(|| entry.japanese_name.as_deref().and_then(check))
+}
+
+fn is_spinoff_or_special_entry(entry: &JimakuEntry) -> bool {
+    let lower = format!(
+        "{} {} {}",
+        entry.name,
+        entry.english_name.as_deref().unwrap_or(""),
+        entry.japanese_name.as_deref().unwrap_or("")
+    )
+    .to_ascii_lowercase();
+    for tok in [
+        "ova",
+        "oad",
+        "movie",
+        "recap",
+        "special",
+        "picture drama",
+        "short",
+    ] {
+        if has_token(&lower, tok) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Ranks Jimaku series entries by matching season number and demoting spin-offs/movies/OVAs
+/// unless explicitly present in `context_name`.
+pub fn rank_jimaku_entries(
+    entries: &[JimakuEntry],
+    target_season: Option<u32>,
+    context_name: &str,
+) -> Vec<JimakuEntry> {
+    let want_special = is_special_or_extra(context_name);
+    let mut scored: Vec<(i32, usize, &JimakuEntry)> = entries
+        .iter()
+        .enumerate()
+        .map(|(idx, e)| {
+            let mut score = 0i32;
+            let entry_season = entry_season_marker(e);
+            let is_spin = is_spinoff_or_special_entry(e);
+            let lower = format!(
+                "{} {}",
+                e.name,
+                e.english_name.as_deref().unwrap_or("")
+            )
+            .to_ascii_lowercase();
+
+            if is_spin && !want_special {
+                score -= 70;
+            }
+
+            match target_season {
+                None | Some(1) => match entry_season {
+                    None | Some(1) => score += 100,
+                    Some(_) => score -= 80,
+                },
+                Some(s) => match entry_season {
+                    Some(es) if es == s => score += 120,
+                    None | Some(1) => {
+                        // Base entry is preferred fallback over wrong seasons because complete-series packs live there
+                        if s >= 3 && (lower.contains("final") || lower.contains("kanketsu")) {
+                            score += 60;
+                        } else {
+                            score += 15;
+                        }
+                    }
+                    Some(_) => score -= 80,
+                },
+            }
+            if lower.contains("part 2") || lower.contains("part.2") {
+                score -= 10;
+            }
+            (score, idx, e)
+        })
+        .collect();
+
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.into_iter().map(|(_, _, e)| e.clone()).collect()
+}
+
 /// Ranks Jimaku subtitle candidates for an anime release and episode, preferring matching
 /// BD/web release codecs and sources while demoting broadcast CC/SDH/AT-X/lyrics tracks.
+/// Includes `.zip` subtitle packs at lower priority so episodes packed in `.zip` archives also work.
 pub fn rank_jimaku_files(
     files: &[JimakuFile],
     target_ep: Option<u32>,
     context_name: &str,
 ) -> Vec<JimakuFile> {
-    let sub_files: Vec<&JimakuFile> = files
+    rank_jimaku_files_with_season(files, parse_season_number(context_name), target_ep, context_name)
+}
+
+pub fn rank_jimaku_files_with_season(
+    files: &[JimakuFile],
+    target_season: Option<u32>,
+    target_ep: Option<u32>,
+    context_name: &str,
+) -> Vec<JimakuFile> {
+    let valid_files: Vec<&JimakuFile> = files
         .iter()
         .filter(|f| {
             let lower = f.name.to_ascii_lowercase();
-            is_subtitle_filename(&lower)
+            (is_subtitle_filename(&lower) || is_archive_filename(&lower))
                 && !lower.contains("lyrics")
                 && !lower.contains("op & ed")
         })
         .collect();
-    if sub_files.is_empty() {
+    if valid_files.is_empty() {
         return Vec::new();
     }
 
-    let ep_matched: Vec<&JimakuFile> = if let Some(ep) = target_ep {
-        let matched: Vec<&JimakuFile> = sub_files
+    let loose: Vec<&JimakuFile> = valid_files
+        .iter()
+        .copied()
+        .filter(|f| is_subtitle_filename(&f.name))
+        .collect();
+    let archives: Vec<&JimakuFile> = valid_files
+        .iter()
+        .copied()
+        .filter(|f| is_archive_filename(&f.name))
+        .collect();
+
+    let filtered_loose: Vec<&JimakuFile> = if let Some(ep) = target_ep {
+        let ep_matched: Vec<&JimakuFile> = loose
             .iter()
             .copied()
             .filter(|f| parse_episode_number(&f.name) == Some(ep))
             .collect();
-        if matched.is_empty() {
-            sub_files
+        if ep_matched.is_empty() {
+            Vec::new()
         } else {
-            matched
+            ep_matched
         }
     } else {
-        sub_files
+        loose
     };
 
     let ctx_lower = context_name.to_ascii_lowercase();
-    let mut scored: Vec<(i32, &JimakuFile)> = ep_matched
+    let score_name = |name_lower: &str, is_zip: bool| -> i32 {
+        let mut score = if is_zip { -35 } else { 0 };
+
+        if let Some(ts) = target_season {
+            if let Some(fs) = parse_season_number(name_lower) {
+                if fs == ts {
+                    if ts >= 2 {
+                        score += 45;
+                    }
+                } else if !is_zip {
+                    score -= 80;
+                }
+            }
+        }
+
+        if is_zip {
+            if name_lower.contains("complete")
+                || name_lower.contains("season")
+                || name_lower.contains("episode")
+                || name_lower.contains("all")
+            {
+                score += 20;
+            }
+        }
+
+        for codec in ["opus", "flac", "hevc", "x265", "av1"] {
+            if has_token(&ctx_lower, codec) && has_token(name_lower, codec) {
+                score += 25;
+            }
+        }
+        for source in [
+            "bd",
+            "bdrip",
+            "webrip",
+            "subsplease",
+            "erai",
+            "judas",
+            "recluse",
+        ] {
+            if has_token(&ctx_lower, source) && has_token(name_lower, source) {
+                score += 15;
+            }
+        }
+        if name_lower.contains("[cc]") || name_lower.contains("[sdh]") {
+            score -= 30;
+        }
+        if has_token(name_lower, "at-x") && !has_token(&ctx_lower, "at-x") {
+            score -= 45;
+        }
+        if name_lower.contains("jpn, eng") || name_lower.contains("eng, jpn") {
+            score -= 25;
+        }
+        if name_lower.ends_with(".srt") || name_lower.ends_with(".ass") {
+            score += 5;
+        }
+
+        score
+    };
+
+    let mut scored: Vec<(i32, &JimakuFile)> = filtered_loose
         .into_iter()
-        .map(|f| {
-            let name_lower = f.name.to_ascii_lowercase();
-            let mut score = 0i32;
-
-            for codec in ["opus", "flac", "hevc", "x265", "av1"] {
-                if has_token(&ctx_lower, codec) && has_token(&name_lower, codec) {
-                    score += 25;
-                }
-            }
-            for source in [
-                "bd",
-                "bdrip",
-                "webrip",
-                "subsplease",
-                "erai",
-                "judas",
-                "recluse",
-            ] {
-                if has_token(&ctx_lower, source) && has_token(&name_lower, source) {
-                    score += 15;
-                }
-            }
-            if name_lower.contains("[cc]") || name_lower.contains("[sdh]") {
-                score -= 30;
-            }
-            if has_token(&name_lower, "at-x") && !has_token(&ctx_lower, "at-x") {
-                score -= 45;
-            }
-            if name_lower.contains("jpn, eng") || name_lower.contains("eng, jpn") {
-                score -= 25;
-            }
-            if name_lower.ends_with(".srt") || name_lower.ends_with(".ass") {
-                score += 5;
-            }
-
-            (score, f)
-        })
+        .chain(archives)
+        .map(|f| (score_name(&f.name.to_ascii_lowercase(), is_archive_filename(&f.name)), f))
         .collect();
 
     scored.sort_by(|a, b| b.0.cmp(&a.0));
     scored.into_iter().map(|(_, f)| f.clone()).collect()
+}
+
+/// Ranks subtitle files extracted from inside a `.zip` archive pack against `(target_season, target_ep)`.
+pub fn rank_subtitle_archive_entries<'a>(
+    entries: &'a [SubtitleArchiveEntry],
+    target_season: Option<u32>,
+    target_ep: Option<u32>,
+    context_name: &str,
+) -> Vec<&'a SubtitleArchiveEntry> {
+    let ctx_lower = context_name.to_ascii_lowercase();
+    let mut scored: Vec<(i32, usize, &'a SubtitleArchiveEntry)> = entries
+        .iter()
+        .enumerate()
+        .map(|(idx, e)| {
+            let lower = e.path.to_ascii_lowercase();
+            let mut score = 0i32;
+
+            if lower.contains("lyrics") || lower.contains("op & ed") || lower.contains("ncop") || lower.contains("nced") {
+                score -= 100;
+            }
+
+            if let Some(ep) = target_ep {
+                if e.episode == Some(ep) {
+                    score += 120;
+                } else if e.episode.is_some() {
+                    score -= 80;
+                }
+            }
+
+            if let Some(ts) = target_season {
+                if e.season == Some(ts) {
+                    score += 80;
+                } else if let Some(es) = e.season {
+                    if es != ts {
+                        score -= 90;
+                    }
+                }
+            }
+
+            for codec in ["opus", "flac", "hevc", "x265", "av1"] {
+                if has_token(&ctx_lower, codec) && has_token(&lower, codec) {
+                    score += 15;
+                }
+            }
+            for source in ["bd", "bdrip", "webrip", "subsplease", "erai", "judas", "recluse", "netflix"] {
+                if has_token(&ctx_lower, source) && has_token(&lower, source) {
+                    score += 10;
+                }
+            }
+            if lower.contains("[cc]") || lower.contains("[sdh]") {
+                score -= 25;
+            }
+            if lower.ends_with(".srt") || lower.ends_with(".ass") {
+                score += 5;
+            }
+            (score, idx, e)
+        })
+        .collect();
+
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.into_iter().map(|(_, _, e)| e).collect()
+}
+
+fn is_episode_or_release_suffix(part: &str) -> bool {
+    let trimmed = part.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let first = trimmed.split_whitespace().next().unwrap_or("");
+    let low = first.to_ascii_lowercase();
+    let stripped = low.trim_start_matches(['e', 'p', 's', '#']);
+    low.chars().next().is_some_and(|c| c.is_ascii_digit())
+        || (!stripped.is_empty()
+            && stripped.chars().next().is_some_and(|c| c.is_ascii_digit())
+            && (low.starts_with("ep")
+                || low.starts_with('e')
+                || (low.starts_with('s') && low.contains('e'))
+                || low.starts_with('#')))
+        || matches!(
+            low.as_str(),
+            "batch"
+                | "season"
+                | "part"
+                | "ova"
+                | "oad"
+                | "special"
+                | "movie"
+                | "1080p"
+                | "720p"
+                | "480p"
+                | "2160p"
+                | "bdrip"
+                | "bluray"
+                | "webrip"
+                | "hevc"
+        )
+}
+
+fn is_trailing_noise_token(token: &str) -> bool {
+    let low = token.to_ascii_lowercase();
+    if matches!(
+        low.as_str(),
+        "1080p"
+            | "720p"
+            | "540p"
+            | "480p"
+            | "2160p"
+            | "4k"
+            | "uhd"
+            | "fhd"
+            | "hd"
+            | "bd"
+            | "bdrip"
+            | "bdremux"
+            | "bluray"
+            | "blu-ray"
+            | "webrip"
+            | "web-dl"
+            | "webdl"
+            | "web"
+            | "hdtv"
+            | "dvd"
+            | "dvdrip"
+            | "remux"
+            | "repack"
+            | "uncensored"
+            | "hevc"
+            | "avc"
+            | "x265"
+            | "x264"
+            | "h264"
+            | "h265"
+            | "h.264"
+            | "h.265"
+            | "av1"
+            | "xvid"
+            | "flac"
+            | "opus"
+            | "aac"
+            | "ac3"
+            | "eac3"
+            | "ddp"
+            | "dts"
+            | "truehd"
+            | "alac"
+            | "10bit"
+            | "10-bit"
+            | "8bit"
+            | "8-bit"
+            | "hi10"
+            | "hi10p"
+            | "hdr"
+            | "hdr10"
+            | "dv"
+            | "multi"
+            | "multi-sub"
+            | "multisub"
+            | "multisubs"
+            | "dual"
+            | "dual-audio"
+            | "dualaudio"
+            | "audio"
+            | "sub"
+            | "subs"
+            | "dub"
+            | "dubbed"
+            | "subbed"
+            | "raw"
+            | "raws"
+            | "complete"
+            | "series"
+            | "collection"
+            | "batch"
+            | "season"
+            | "part"
+            | "cour"
+            | "ova"
+            | "oad"
+            | "ovas"
+            | "special"
+            | "specials"
+            | "end"
+            | "final"
+            | "fin"
+            | "reseed"
+    ) {
+        return true;
+    }
+    if (low.starts_with("ep") || (low.starts_with('e') && !low.starts_with("ed")))
+        && low.chars().skip(1).any(|c| c.is_ascii_digit())
+    {
+        return true;
+    }
+    if low.starts_with('s')
+        && low.chars().skip(1).all(|c| c.is_ascii_digit() || c == '-')
+        && low.chars().any(|c| c.is_ascii_digit())
+        && low.len() <= 7
+    {
+        return true;
+    }
+    if low.starts_with('s') && low.contains('e') && low.chars().any(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    // Plain episode number or versioned episode number like `01` or `02v2`
+    let base = low.split('v').next().unwrap_or("");
+    !base.is_empty() && base.chars().all(|c| c.is_ascii_digit())
+}
+
+fn strip_brackets(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut depth = 0usize;
+    for ch in s.chars() {
+        match ch {
+            '[' | '(' | '【' => depth += 1,
+            ']' | ')' | '】' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn clean_single_title_segment(segment: &str) -> String {
+    let mut working = segment.trim();
+    // If segment is a file path (e.g. "Season 1/Show - 01.mkv"), drop the directory prefix.
+    if working.contains('\\')
+        || (working.contains('/') && !working.contains(" / "))
+    {
+        let lower_w = working.to_ascii_lowercase();
+        let ends_media = [".mkv", ".mp4", ".avi", ".webm", ".m4v", ".ts", ".srt", ".ass", ".ssa", ".vtt"]
+            .iter()
+            .any(|ext| lower_w.ends_with(ext));
+        let starts_folder = ["season", "special", "extra", "ova", "oad", "movie"]
+            .iter()
+            .any(|p| lower_w.starts_with(p));
+        if ends_media || starts_folder {
+            working = working.rsplit(['/', '\\']).next().unwrap_or(working).trim();
+        }
+    }
+
+    let no_brackets = strip_brackets(working);
+    let mut trimmed = no_brackets.trim();
+    let lower_trimmed = trimmed.to_ascii_lowercase();
+    for ext in [".mkv", ".mp4", ".avi", ".webm", ".m4v", ".ts", ".srt", ".ass", ".ssa", ".vtt"] {
+        if lower_trimmed.ends_with(ext) && trimmed.len() > ext.len() {
+            trimmed = trimmed[..trimmed.len() - ext.len()].trim();
+            break;
+        }
+    }
+
+    let replaced = if trimmed.contains(' ') {
+        trimmed.replace('_', " ")
+    } else {
+        trimmed.replace(['.', '_'], " ")
+    };
+
+    // Strip trailing ` - 01` / ` - Episode ...` segments while preserving hyphens in titles.
+    let mut title_part = replaced.as_str();
+    while let Some((left, right)) = title_part.rsplit_once(" - ") {
+        if is_episode_or_release_suffix(right) {
+            title_part = left.trim();
+        } else {
+            break;
+        }
+    }
+
+    let mut words: Vec<&str> = title_part.split_whitespace().collect();
+    while words.len() > 1 && is_trailing_noise_token(words.last().copied().unwrap_or("")) {
+        words.pop();
+    }
+    words
+        .join(" ")
+        .trim_matches(['-', ':', '|', '/', ' '])
+        .to_string()
+}
+
+/// Extracts all distinct anime title candidates from a noisy torrent or filename, splitting
+/// multi-title aliases (`Title A | Title B`, `Title A / Title B`) and stripping codec/release tags.
+pub fn extract_anime_title_candidates(raw: &str) -> Vec<String> {
+    let no_brackets = strip_brackets(raw);
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+
+    for pipe_part in no_brackets.split('|') {
+        for piece in pipe_part.split(" / ") {
+            let cleaned = clean_single_title_segment(piece);
+            if cleaned.is_empty() {
+                continue;
+            }
+            let key = cleaned.to_ascii_lowercase();
+            if !seen.contains(&key) {
+                seen.push(key);
+                out.push(cleaned);
+            }
+        }
+    }
+
+    // Also try clean_single_title_segment directly on raw in case title aliases were inside brackets or paths
+    if out.is_empty() {
+        let fallback = clean_single_title_segment(raw);
+        if !fallback.is_empty() {
+            out.push(fallback);
+        }
+    }
+    out
+}
+
+/// Generates clean search queries for Jimaku/AniList from torrent + filename, stripping codecs
+/// (`AV1`, `x265`, `10-bit`, `FLAC`, `Complete Series`) and providing secondary aliases as fallbacks.
+pub fn suggest_anime_search_queries(torrent_name: &str, file_name: Option<&str>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = Vec::new();
+
+    for source in std::iter::once(torrent_name).chain(file_name) {
+        for cand in extract_anime_title_candidates(source) {
+            let key = cand.to_ascii_lowercase();
+            if !seen.contains(&key) {
+                seen.push(key);
+                out.push(cand);
+            }
+        }
+    }
+    out
+}
+
+/// Extracts a clean human-readable anime title from a torrent or filename.
+pub fn clean_anime_title(raw: &str) -> String {
+    extract_anime_title_candidates(raw)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| raw.trim().to_string())
+}
+
+/// Normalizes a torrent or episode filename into a consistent lowercase grouping key per anime.
+pub fn normalize_anime_group_key(raw: &str) -> String {
+    let cleaned = clean_anime_title(raw);
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    for ch in cleaned.chars() {
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                cur.push(lc);
+            }
+        } else if !cur.is_empty() {
+            words.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    if words.is_empty() {
+        raw.trim().to_ascii_lowercase()
+    } else {
+        words.join(" ")
+    }
 }
 
 #[cfg(test)]
@@ -944,5 +1722,133 @@ mod tests {
             .unwrap();
         assert!(subsplease_pos < cc_pos);
         assert!(subsplease_pos < atx_pos);
+    }
+
+    #[test]
+    fn cleans_and_groups_anime_titles_across_releases() {
+        let ep1 = "[SubsPlease] Bocchi the Rock! - 01 (1080p) [E04F4EFB].mkv";
+        let ep2 = "[SubsPlease] Bocchi the Rock! - 02v2 (1080p).mkv";
+        let batch = "[Judas] Bocchi the Rock! (Season 01) [BD 1080p][HEVC x265 10bit][Multi-Sub]";
+        assert_eq!(clean_anime_title(ep1), "Bocchi the Rock!");
+        assert_eq!(clean_anime_title(ep2), "Bocchi the Rock!");
+        assert_eq!(clean_anime_title(batch), "Bocchi the Rock!");
+        assert_eq!(normalize_anime_group_key(ep1), "bocchi the rock");
+        assert_eq!(normalize_anime_group_key(ep2), "bocchi the rock");
+        assert_eq!(normalize_anime_group_key(batch), "bocchi the rock");
+    }
+
+    #[test]
+    fn cleans_japanese_and_multibyte_titles_without_panicking() {
+        for sample in [
+            "進撃の巨人",
+            "REPACK Shingeki.no.Kyojin.Chronicle.Movie.2020 進撃の巨人 〜クロニクル〜",
+            "[7³ACG] Shingeki no Kyojin 進撃の巨人 The Last Attack 完結編 2024 [BDRip 1080p x265 OPUS]",
+            "進撃の巨人.mkv",
+        ] {
+            let cleaned = clean_anime_title(sample);
+            assert!(!cleaned.is_empty());
+            let key = normalize_anime_group_key(sample);
+            assert!(!key.is_empty());
+        }
+        assert_eq!(clean_anime_title("進撃の巨人.mkv"), "進撃の巨人");
+    }
+
+    #[test]
+    fn cleans_multi_alias_and_av1_torrents_and_separates_seasons() {
+        let tor = "[Trix] Shingeki no Kyojin | Attack On Titan (Complete Series) [AV1 1080p Dual Audio]";
+        assert_eq!(clean_anime_title(tor), "Shingeki no Kyojin");
+        assert_eq!(
+            extract_anime_title_candidates(tor),
+            vec!["Shingeki no Kyojin", "Attack On Titan"]
+        );
+        assert_eq!(
+            clean_anime_title("[Trix] Shingeki no Kyojin AV1"),
+            "Shingeki no Kyojin"
+        );
+        assert_eq!(
+            normalize_anime_group_key(tor),
+            normalize_anime_group_key("[Trix] Shingeki no Kyojin")
+        );
+
+        let files = vec![
+            StreamFileEntry {
+                file_id: 0,
+                name: "Season 2/[Trix] Shingeki no Kyojin S02E01.mkv".into(),
+                length: 200,
+                is_video: true,
+                is_subtitle: false,
+            },
+            StreamFileEntry {
+                file_id: 1,
+                name: "Season 1/[Trix] Shingeki no Kyojin S01E02.mkv".into(),
+                length: 200,
+                is_video: true,
+                is_subtitle: false,
+            },
+            StreamFileEntry {
+                file_id: 2,
+                name: "Season 1/[Trix] Shingeki no Kyojin S01E01.mkv".into(),
+                length: 200,
+                is_video: true,
+                is_subtitle: false,
+            },
+            StreamFileEntry {
+                file_id: 3,
+                name: "Specials/OVA 01.mkv".into(),
+                length: 100,
+                is_video: true,
+                is_subtitle: false,
+            },
+        ];
+        assert_eq!(select_initial_video_file(&files), 2);
+
+        let groups = group_torrent_videos(&files);
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[0].label, "Season 1");
+        assert_eq!(groups[0].files[0].file_id, 2);
+        assert_eq!(groups[0].files[1].file_id, 1);
+        assert_eq!(groups[1].label, "Season 2");
+        assert_eq!(groups[2].label, "Specials / OVAs");
+    }
+
+    #[test]
+    fn ranks_jimaku_entries_by_season_and_includes_zip_packs() {
+        let entries = vec![
+            JimakuEntry {
+                id: 1,
+                name: "Shingeki no Kyojin".into(),
+                english_name: Some("Attack on Titan".into()),
+                japanese_name: Some("進撃の巨人".into()),
+                anilist_id: None,
+            },
+            JimakuEntry {
+                id: 2,
+                name: "Shingeki no Kyojin 2".into(),
+                english_name: Some("Attack on Titan Season 2".into()),
+                japanese_name: Some("進撃の巨人 2".into()),
+                anilist_id: None,
+            },
+            JimakuEntry {
+                id: 3,
+                name: "Shingeki no Kyojin 3".into(),
+                english_name: Some("Attack on Titan Season 3".into()),
+                japanese_name: Some("進撃の巨人 3".into()),
+                anilist_id: None,
+            },
+        ];
+        let s1 = rank_jimaku_entries(&entries, Some(1), "Season 1/S01E01.mkv");
+        assert_eq!(s1[0].id, 1);
+        let s2 = rank_jimaku_entries(&entries, Some(2), "Season 2/S02E01.mkv");
+        assert_eq!(s2[0].id, 2);
+        assert_eq!(s2[1].id, 1);
+
+        let zip_only = vec![JimakuFile {
+            name: ".JAPANESE Episode 1-87 Season 1-4.zip".into(),
+            url: "https://jimaku.cc/dl/pack.zip".into(),
+            size: 800_000,
+            last_modified: None,
+        }];
+        let ranked = rank_jimaku_files_with_season(&zip_only, Some(2), Some(1), "S02E01");
+        assert_eq!(ranked.len(), 1);
     }
 }

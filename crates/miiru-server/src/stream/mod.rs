@@ -399,7 +399,7 @@ fn build_stream_info(
             .collect()
     })?;
 
-    files.sort_by(|a, b| miiru_shared::natural_cmp(&a.name, &b.name));
+    miiru_shared::sort_stream_files_for_playback(&mut files);
 
     let selected_file_id = preferred_file_id
         .filter(|fid| files.iter().any(|f| f.file_id == *fid))

@@ -15,10 +15,12 @@ use axum::{
     Router,
 };
 use db::Database;
+use futures::future::join_all;
 use jimaku::JimakuClient;
 use miiru_shared::{
-    AppSettings, FlareSolverrConfig, PlaybackHeartbeat, StartStreamRequest,
+    clean_anime_title, extract_anime_title_candidates, normalize_anime_group_key,
     mining::{MiningCaptureRequest, MiningCatalogRequest},
+    AppSettings, FlareSolverrConfig, PlaybackHeartbeat, StartStreamRequest, UpsertFavouriteRequest,
 };
 use serde::{Deserialize, Serialize};
 use stream::StreamManager;
@@ -86,7 +88,7 @@ async fn main() -> anyhow::Result<()> {
         .filter(|p| !p.as_os_str().is_empty())
         .map(|p| p.join(".miiru-data"))
         .unwrap_or_else(|| PathBuf::from(".miiru-data"));
-    let flaresolverr_mgr = FlareSolverrProcessManager::new(data_dir);
+    let flaresolverr_mgr = FlareSolverrProcessManager::new(data_dir.clone());
 
     if initial_settings.flaresolverr.enabled
         && initial_settings.flaresolverr.auto_start
@@ -104,7 +106,7 @@ async fn main() -> anyhow::Result<()> {
     let state = AppState {
         db,
         http: http.clone(),
-        flaresolverr: FlareSolverrClient::new(http.clone()),
+        flaresolverr: FlareSolverrClient::with_data_dir(http.clone(), data_dir),
         flaresolverr_mgr,
         jimaku: JimakuClient::new(http),
         streams,
@@ -145,12 +147,19 @@ async fn main() -> anyhow::Result<()> {
             "/api/playback/sessions/{session_id}",
             delete(delete_watch_session),
         )
+        // Favourites & Save for Later
+        .route("/api/favourites", get(list_favourites).post(post_favourite))
+        .route("/api/favourites/{id}", delete(delete_favourite))
         // Subtitle providers (Jimaku.cc)
         .route("/api/subtitles/jimaku/test", post(test_jimaku))
         .route("/api/subtitles/jimaku/search", get(search_jimaku))
         .route(
             "/api/subtitles/jimaku/entries/{entry_id}/files",
             get(list_jimaku_files),
+        )
+        .route(
+            "/api/subtitles/jimaku/archive-files",
+            get(list_jimaku_archive_files),
         )
         .route("/api/subtitles/jimaku/download", get(download_jimaku))
         .fallback(get(serve_index))
@@ -160,7 +169,10 @@ async fn main() -> anyhow::Result<()> {
             Router::new()
                 .route("/api/settings", get(get_settings).put(put_settings))
                 .route("/api/mining/catalog", post(mining_catalog))
+                .route("/api/mining/latest", get(mining_latest_note))
                 .route("/api/mining/capture", post(mining_capture))
+                .route("/api/mining/words", get(get_mined_words))
+                .route("/api/mining/words/{id}", delete(delete_mined_word))
                 .route_layer(middleware::from_fn(local_origin)),
         )
         .layer(TraceLayer::new_for_http())
@@ -409,9 +421,174 @@ async fn post_playback_heartbeat(
     }
 }
 
+async fn resolve_anime_cover(
+    http: &reqwest::Client,
+    db: &Database,
+    raw_title: &str,
+) -> (String, Option<String>) {
+    let key = normalize_anime_group_key(raw_title);
+    let fallback_title = clean_anime_title(raw_title);
+
+    if let Ok(Some((cached_title, cached_cover))) = db.get_cached_anime_metadata(&key) {
+        if cached_cover.is_some() {
+            return (cached_title, cached_cover);
+        }
+    }
+
+    #[derive(Deserialize)]
+    struct AniListEnvelope {
+        data: Option<AniListData>,
+    }
+    #[derive(Deserialize)]
+    struct AniListData {
+        #[serde(rename = "Media")]
+        media: Option<AniListMedia>,
+    }
+    #[derive(Deserialize)]
+    struct AniListMedia {
+        title: Option<AniListTitle>,
+        #[serde(rename = "coverImage")]
+        cover_image: Option<AniListCover>,
+    }
+    #[derive(Deserialize)]
+    struct AniListTitle {
+        english: Option<String>,
+        romaji: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct AniListCover {
+        large: Option<String>,
+        #[serde(rename = "extraLarge")]
+        extra_large: Option<String>,
+    }
+
+    let endpoint = std::env::var("MIIRU_ANILIST_URL")
+        .unwrap_or_else(|_| "https://graphql.anilist.co".to_string());
+    let query = "query ($s: String) { Media(search: $s, type: ANIME) { title { english romaji } coverImage { large extraLarge } } }";
+
+    let mut search_candidates = extract_anime_title_candidates(raw_title);
+    if search_candidates.is_empty() && !fallback_title.is_empty() {
+        search_candidates.push(fallback_title.clone());
+    }
+
+    for candidate in search_candidates.into_iter().take(4) {
+        let resp = http
+            .post(&endpoint)
+            .timeout(std::time::Duration::from_secs(3))
+            .json(&serde_json::json!({
+                "query": query,
+                "variables": { "s": candidate },
+            }))
+            .send()
+            .await;
+
+        if let Ok(r) = resp {
+            if r.status().is_success() {
+                if let Ok(parsed) = r.json::<AniListEnvelope>().await {
+                    if let Some(media) = parsed.data.and_then(|d| d.media) {
+                        let title = media
+                            .title
+                            .and_then(|t| t.english.or(t.romaji))
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| fallback_title.clone());
+                        let cover = media
+                            .cover_image
+                            .and_then(|c| c.large.or(c.extra_large));
+                        let _ = db.save_cached_anime_metadata(&key, &title, cover.as_deref());
+                        return (title, cover);
+                    }
+                }
+            }
+        }
+    }
+
+    (fallback_title, None)
+}
+
 async fn list_watch_sessions(State(state): State<AppState>) -> Response {
-    match state.db.list_watch_sessions(None) {
-        Ok(list) => Json(list).into_response(),
+    let mut list = match state.db.list_watch_sessions(None) {
+        Ok(list) => list,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+
+    let futs: Vec<_> = list
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.cover_url.is_none())
+        .map(|(idx, s)| {
+            let http = state.http.clone();
+            let db = state.db.clone();
+            let raw = s.torrent_title.clone();
+            async move { (idx, resolve_anime_cover(&http, &db, &raw).await) }
+        })
+        .collect();
+
+    for (idx, (title, cover)) in join_all(futs).await {
+        if let Some(rec) = list.get_mut(idx) {
+            rec.anime_title = Some(title);
+            rec.cover_url = cover;
+        }
+    }
+
+    Json(list).into_response()
+}
+
+async fn list_favourites(State(state): State<AppState>) -> Response {
+    let mut list = match state.db.list_favourites(None) {
+        Ok(list) => list,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+
+    let futs: Vec<_> = list
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.cover_url.is_none())
+        .map(|(idx, f)| {
+            let http = state.http.clone();
+            let db = state.db.clone();
+            let raw = f.torrent_title.clone();
+            async move { (idx, resolve_anime_cover(&http, &db, &raw).await) }
+        })
+        .collect();
+
+    for (idx, (title, cover)) in join_all(futs).await {
+        if let Some(rec) = list.get_mut(idx) {
+            if !title.is_empty() {
+                rec.anime_title = title.clone();
+            }
+            if cover.is_some() {
+                let _ = state
+                    .db
+                    .update_favourite_metadata(rec.id, &rec.anime_title, cover.as_deref());
+            }
+            rec.cover_url = cover;
+        }
+    }
+
+    Json(list).into_response()
+}
+
+async fn post_favourite(
+    State(state): State<AppState>,
+    Json(req): Json<UpsertFavouriteRequest>,
+) -> Response {
+    let (anime_title, cover_url) =
+        resolve_anime_cover(&state.http, &state.db, &req.torrent_title).await;
+    match state
+        .db
+        .upsert_favourite(None, &req, &anime_title, cover_url.as_deref())
+    {
+        Ok(rec) => (StatusCode::OK, Json(rec)).into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn delete_favourite(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Response {
+    match state.db.delete_favourite(None, id) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
@@ -510,9 +687,37 @@ async fn list_jimaku_files(
 }
 
 #[derive(Deserialize)]
+struct JimakuArchiveQuery {
+    url: String,
+    name: String,
+}
+
+async fn list_jimaku_archive_files(
+    State(state): State<AppState>,
+    Query(params): Query<JimakuArchiveQuery>,
+) -> Response {
+    let settings = match state.db.get_settings(None) {
+        Ok(s) => s,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    match state
+        .jimaku
+        .list_archive_entries(&settings.subtitles, &params.url, &params.name)
+        .await
+    {
+        Ok(entries) => Json(entries).into_response(),
+        Err(e) => json_error(StatusCode::BAD_GATEWAY, format!("{e:#}")),
+    }
+}
+
+#[derive(Deserialize)]
 struct JimakuDownloadQuery {
     url: String,
     name: String,
+    archive_path: Option<String>,
+    episode: Option<u32>,
+    season: Option<u32>,
+    context: Option<String>,
 }
 
 async fn download_jimaku(
@@ -525,7 +730,15 @@ async fn download_jimaku(
     };
     match state
         .jimaku
-        .download_subtitle(&settings.subtitles, &params.url, &params.name)
+        .download_subtitle(
+            &settings.subtitles,
+            &params.url,
+            &params.name,
+            params.archive_path.as_deref(),
+            params.episode,
+            params.season,
+            params.context.as_deref(),
+        )
         .await
     {
         Ok(track) => Json(track).into_response(),
@@ -557,6 +770,17 @@ async fn mining_catalog(
     }
 }
 
+async fn mining_latest_note(State(state): State<AppState>) -> Response {
+    let settings = match state.db.get_settings(None) {
+        Ok(settings) => settings,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    match mining::latest_note(&state.http, &settings).await {
+        Ok(note) => Json(note).into_response(),
+        Err(e) => json_error(StatusCode::BAD_GATEWAY, format!("{e:#}")),
+    }
+}
+
 async fn mining_capture(
     State(state): State<AppState>,
     Json(req): Json<MiningCaptureRequest>,
@@ -568,8 +792,37 @@ async fn mining_capture(
         Ok(settings) => settings,
         Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
-    match mining::update_latest(&state.http, &state.streams, &settings, req).await {
+    match mining::update_latest(&state.db, &state.http, &state.streams, &settings, req).await {
         Ok(result) => Json(result).into_response(),
         Err(e) => json_error(StatusCode::BAD_REQUEST, format!("{e:#}")),
+    }
+}
+
+#[derive(Deserialize)]
+struct MinedWordsQuery {
+    anime_key: Option<String>,
+    info_hash: Option<String>,
+    file_id: Option<usize>,
+}
+
+async fn get_mined_words(
+    State(state): State<AppState>,
+    Query(query): Query<MinedWordsQuery>,
+) -> Response {
+    match state.db.list_mined_words(
+        None,
+        query.anime_key.as_deref(),
+        query.info_hash.as_deref(),
+        query.file_id,
+    ) {
+        Ok(list) => Json(list).into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn delete_mined_word(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
+    match state.db.delete_mined_word(None, id) {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }

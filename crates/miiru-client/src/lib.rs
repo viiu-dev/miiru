@@ -4,7 +4,7 @@ mod pages;
 
 use icons::{IconAlertTriangle, IconPlay, IconSearch, IconSettings};
 use leptos::prelude::*;
-use miiru_shared::{AppSettings, WatchSessionRecord};
+use miiru_shared::{AppSettings, FavouriteRecord, MinedWordRecord, WatchSessionRecord};
 use pages::{
     home::{HomePage, PlayerLaunchState},
     player::PlayerPage,
@@ -25,12 +25,14 @@ fn App() -> impl IntoView {
     let settings = RwSignal::new(AppSettings::default());
     let saved_settings = RwSignal::new(AppSettings::default());
     let sessions = RwSignal::new(Vec::<WatchSessionRecord>::new());
+    let favourites = RwSignal::new(Vec::<FavouriteRecord>::new());
+    let mined_words = RwSignal::new(Vec::<MinedWordRecord>::new());
     let launch_state = RwSignal::new(Option::<PlayerLaunchState>::None);
     let pending_route = RwSignal::new(Option::<ActiveRoute>::None);
     let modal_saving = RwSignal::new(false);
     let modal_error = RwSignal::new(Option::<String>::None);
 
-    // Load initial settings & server-tracked playback sessions
+    // Load initial settings, playback sessions, favourites, and mined vocabulary
     leptos::task::spawn_local(async move {
         if let Ok(loaded) = api::fetch_settings().await {
             saved_settings.set(loaded.clone());
@@ -38,6 +40,12 @@ fn App() -> impl IntoView {
         }
         if let Ok(history) = api::fetch_watch_sessions().await {
             sessions.set(history);
+        }
+        if let Ok(favs) = api::fetch_favourites().await {
+            favourites.set(favs);
+        }
+        if let Ok(words) = api::fetch_mined_words(None, None, None).await {
+            mined_words.set(words);
         }
     });
 
@@ -69,6 +77,12 @@ fn App() -> impl IntoView {
                 if let Ok(history) = api::fetch_watch_sessions().await {
                     sessions.set(history);
                 }
+                if let Ok(favs) = api::fetch_favourites().await {
+                    favourites.set(favs);
+                }
+                if let Ok(words) = api::fetch_mined_words(None, None, None).await {
+                    mined_words.set(words);
+                }
             });
         }
     };
@@ -83,6 +97,12 @@ fn App() -> impl IntoView {
         leptos::task::spawn_local(async move {
             if let Ok(history) = api::fetch_watch_sessions().await {
                 sessions.set(history);
+            }
+            if let Ok(favs) = api::fetch_favourites().await {
+                favourites.set(favs);
+            }
+            if let Ok(words) = api::fetch_mined_words(None, None, None).await {
+                mined_words.set(words);
             }
         });
     });
@@ -134,29 +154,34 @@ fn App() -> impl IntoView {
             </header>
 
             <main class="main-shell">
-                <Show when=move || route.get() == ActiveRoute::Home>
+                <div style:display=move || if route.get() == ActiveRoute::Home { "block" } else { "none" }>
                     <HomePage
                         settings=settings
                         sessions=sessions
+                        favourites=favourites
+                        mined_words=mined_words
                         on_open_player=on_open_player
                     />
-                </Show>
+                </div>
 
                 <Show when=move || route.get() == ActiveRoute::Player>
                     <PlayerPage
                         launch=launch_state
                         settings=settings
                         sessions=sessions
+                        favourites=favourites
+                        mined_words=mined_words
                         on_back_home=on_back_home
                     />
                 </Show>
 
-                <Show when=move || route.get() == ActiveRoute::Settings>
+                <div style:display=move || if route.get() == ActiveRoute::Settings { "block" } else { "none" }>
                     <SettingsPage
                         settings=settings
                         saved_settings=saved_settings
+                        is_active=Signal::derive(move || route.get() == ActiveRoute::Settings)
                     />
-                </Show>
+                </div>
             </main>
 
             <Show when=move || pending_route.get().is_some()>

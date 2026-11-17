@@ -61,7 +61,7 @@ impl<'a> AnkiConnect<'a> {
             .with_context(|| format!("AnkiConnect returned an unexpected result for {action}"))
     }
 
-    pub async fn latest_note_id(&self, deck: &str) -> Result<u64> {
+    pub async fn latest_note_id_opt(&self, deck: &str) -> Result<Option<u64>> {
         let deck = deck
             .replace('\\', "\\\\")
             .replace('"', "\\\"")
@@ -69,8 +69,12 @@ impl<'a> AnkiConnect<'a> {
             .replace('_', "\\_");
         let query = format!("\"deck:{deck}\" -\"deck:{deck}::*\"");
         let ids: Vec<u64> = self.call("findNotes", json!({ "query": query })).await?;
-        ids.into_iter()
-            .max()
+        Ok(ids.into_iter().max())
+    }
+
+    pub async fn latest_note_id(&self, deck: &str) -> Result<u64> {
+        self.latest_note_id_opt(deck)
+            .await?
             .context("No notes in the configured deck. Add a card with Yomitan first.")
     }
 
