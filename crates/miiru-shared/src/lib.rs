@@ -326,6 +326,113 @@ impl AtsumaruConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiscordActivityType {
+    #[default]
+    Watching,
+    Playing,
+    Listening,
+    Competing,
+}
+
+impl DiscordActivityType {
+    pub fn as_ipc_type(self) -> u8 {
+        match self {
+            Self::Playing => 0,
+            Self::Listening => 2,
+            Self::Watching => 3,
+            Self::Competing => 5,
+        }
+    }
+}
+
+fn default_discord_idle_details() -> String {
+    "Idle in library".to_string()
+}
+
+fn default_discord_details_template() -> String {
+    "{title}{episode}".to_string()
+}
+
+fn default_discord_state_template() -> String {
+    "Words mined: {count} · Latest: {latest}".to_string()
+}
+
+fn default_discord_large_text() -> String {
+    "Miiru".to_string()
+}
+
+fn default_discord_small_text() -> String {
+    "Language Learning".to_string()
+}
+
+/// User-customizable Discord Rich Presence preferences (Settings → Discord).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DiscordRpcConfig {
+    pub enabled: bool,
+    pub client_id: String,
+    pub activity_type: DiscordActivityType,
+    pub show_title: bool,
+    pub show_episode: bool,
+    pub show_words_mined: bool,
+    pub show_latest_word: bool,
+    pub show_elapsed_time: bool,
+    pub show_pause_indicator: bool,
+    pub show_when_idle: bool,
+    #[serde(default = "default_discord_details_template")]
+    pub details_template: String,
+    #[serde(default = "default_discord_state_template")]
+    pub state_template: String,
+    #[serde(default = "default_discord_idle_details")]
+    pub idle_details: String,
+    #[serde(default = "default_discord_state_template")]
+    pub idle_state: String,
+    pub large_image_key: String,
+    #[serde(default = "default_discord_large_text")]
+    pub large_image_text: String,
+    pub small_image_key: String,
+    #[serde(default = "default_discord_small_text")]
+    pub small_image_text: String,
+}
+
+impl Default for DiscordRpcConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            client_id: String::new(),
+            activity_type: DiscordActivityType::Watching,
+            show_title: true,
+            show_episode: true,
+            show_words_mined: true,
+            show_latest_word: true,
+            show_elapsed_time: true,
+            show_pause_indicator: true,
+            show_when_idle: true,
+            details_template: default_discord_details_template(),
+            state_template: default_discord_state_template(),
+            idle_details: default_discord_idle_details(),
+            idle_state: default_discord_state_template(),
+            large_image_key: String::new(),
+            large_image_text: default_discord_large_text(),
+            small_image_key: String::new(),
+            small_image_text: default_discord_small_text(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscordStatusResponse {
+    pub enabled: bool,
+    pub connected: bool,
+    pub socket_path: Option<String>,
+    pub client_id: String,
+    pub last_error: Option<String>,
+    pub current_details: Option<String>,
+    pub current_state: Option<String>,
+}
+
 /// Full persisted application settings (scoped per user when accounts are added).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppSettings {
@@ -340,6 +447,8 @@ pub struct AppSettings {
     pub binds: binds::Bindings,
     #[serde(default)]
     pub atsumaru: AtsumaruConfig,
+    #[serde(default)]
+    pub discord: DiscordRpcConfig,
 }
 
 impl Default for AppSettings {
@@ -353,6 +462,7 @@ impl Default for AppSettings {
             mining: mining::MiningSettings::default(),
             binds: binds::Bindings::new(),
             atsumaru: AtsumaruConfig::default(),
+            discord: DiscordRpcConfig::default(),
         }
     }
 }
@@ -361,7 +471,8 @@ impl AppSettings {
     pub fn anki_highlights(&self) -> mining::AnkiHighlights {
         self.subtitles
             .anki_highlights
-            .unwrap_or(mining::AnkiHighlights {
+            .clone()
+            .unwrap_or_else(|| mining::AnkiHighlights {
                 enabled: self.mining.highlight_mined_words,
                 ..Default::default()
             })
@@ -810,6 +921,14 @@ pub struct SharedMinedWordEvent {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WatchTogetherParticipant {
+    pub client_id: String,
+    pub display_name: String,
+    pub position_sec: f64,
+    pub is_playing: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SyncAtsumaruRoomResponse {
     pub room_id: String,
     pub participant_count: usize,
@@ -820,6 +939,8 @@ pub struct SyncAtsumaruRoomResponse {
     pub peers_paused_over_20s: Vec<PausedPeerInfo>,
     pub latest_event_id: u64,
     pub new_mined_events: Vec<SharedMinedWordEvent>,
+    #[serde(default)]
+    pub participants: Vec<WatchTogetherParticipant>,
 }
 
 /// Formats byte sizes cleanly for UI tables.
@@ -1930,8 +2051,28 @@ pub fn should_fast_forward_silence(
     }
 }
 
+fn ramp_down_rate(target: f64, remaining_ms: Option<u64>, lead_in_ms: u64) -> Option<f64> {
+    let target = target.clamp(1.1, 8.0);
+    let Some(rem) = remaining_ms else {
+        return Some(target);
+    };
+    if rem <= lead_in_ms {
+        return None;
+    }
+    const RAMP_WINDOW_MS: u64 = 1_200;
+    let into_ramp = rem.saturating_sub(lead_in_ms);
+    if into_ramp >= RAMP_WINDOW_MS {
+        return Some(target);
+    }
+    let t = (into_ramp as f64 / RAMP_WINDOW_MS as f64).clamp(0.0, 1.0);
+    let eased = t * t * (3.0 - 2.0 * t);
+    let rate = 1.08 + eased * (target - 1.08);
+    Some((rate * 20.0).round() / 20.0)
+}
+
 /// Computes an automatic override playback rate (e.g. `Some(2.0)` or `Some(3.0)`) for the
 /// current playback timestamp based on OP/ED speed preferences and non-dialogue gap settings.
+/// Smoothly tapers speed down before returning to normal playback before the next cue.
 /// Returns `None` when normal user playback speed should be used.
 pub fn compute_auto_playback_rate(
     track: &subtitles::SubtitleTrack,
@@ -1952,11 +2093,8 @@ pub fn compute_auto_playback_rate(
         match prefs.op_ed_speed_mode {
             OpEdSpeedMode::DoNotFastForward => return None,
             OpEdSpeedMode::CustomSpeed => {
-                let target = prefs.op_ed_speed_rate.clamp(1.1, 8.0);
-                if cur_media_ms + 300 < end_m {
-                    return Some(target);
-                }
-                return None;
+                let remaining = end_m.saturating_sub(cur_media_ms);
+                return ramp_down_rate(prefs.op_ed_speed_rate, Some(remaining), 300);
             }
             OpEdSpeedMode::MatchSilence => {}
         }
@@ -1972,7 +2110,24 @@ pub fn compute_auto_playback_rate(
             300,
         )
     {
-        Some(prefs.fast_forward_silence_rate.clamp(1.1, 8.0))
+        let sub_t = (cur_media_ms as i64).saturating_add(offset_ms);
+        let remaining = if sub_t < 0 {
+            track
+                .cues
+                .first()
+                .map(|c| (c.start_ms as i64 - sub_t).max(0) as u64)
+        } else {
+            let sub_u = sub_t as u64;
+            track
+                .cues
+                .iter()
+                .find(|c| c.start_ms > sub_u)
+                .map(|c| c.start_ms.saturating_sub(sub_u))
+                .or_else(|| {
+                    (duration_ms > 0).then(|| duration_ms.saturating_sub(cur_media_ms))
+                })
+        };
+        ramp_down_rate(prefs.fast_forward_silence_rate, remaining, 300)
     } else {
         None
     }

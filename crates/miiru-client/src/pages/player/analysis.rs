@@ -21,6 +21,23 @@ pub struct Highlight {
     color: (u8, u8, u8),
 }
 
+fn parse_hex_rgb(hex: &str, fallback: (u8, u8, u8)) -> (u8, u8, u8) {
+    let raw = hex.trim().strip_prefix('#').unwrap_or(hex.trim());
+    if raw.len() != 6 {
+        return fallback;
+    }
+    let Ok(r) = u8::from_str_radix(&raw[0..2], 16) else {
+        return fallback;
+    };
+    let Ok(g) = u8::from_str_radix(&raw[2..4], 16) else {
+        return fallback;
+    };
+    let Ok(b) = u8::from_str_radix(&raw[4..6], 16) else {
+        return fallback;
+    };
+    (r, g, b)
+}
+
 pub fn highlight_index(
     cards: &[AnkiWord],
     settings: AnkiHighlights,
@@ -31,34 +48,18 @@ pub fn highlight_index(
         return Arc::new(index);
     }
 
+    let young_rgb = parse_hex_rgb(&settings.young_color, (137, 180, 250));
+    let mature_rgb = parse_hex_rgb(&settings.mature_color, (116, 199, 236));
+    let leech_rgb = parse_hex_rgb(&settings.leech_color, (243, 139, 168));
+    let other_rgb = parse_hex_rgb(&settings.other_color, (249, 226, 175));
+
     let mut styles = BTreeMap::<&str, (u8, u32, &'static str, (u8, u8, u8))>::new();
-    let gradient = settings.young && settings.leech;
     for card in cards {
         let (priority, label, color) = match card.kind {
-            CardKind::Young if settings.young => (
-                3,
-                "Young",
-                if gradient {
-                    let lapses = card.lapses.min(8) as f32 / 8.0;
-                    (
-                        (91.0 + 151.0 * lapses) as u8,
-                        (218.0 - 137.0 * lapses) as u8,
-                        109,
-                    )
-                } else {
-                    (91, 218, 109)
-                },
-            ),
-            CardKind::Mature if settings.mature => (2, "Mature", (52, 157, 89)),
-            CardKind::Leech if settings.leech => (4, "Leech", {
-                let lapses = card.lapses.min(20) as f32 / 20.0;
-                (
-                    (212.0 - 80.0 * lapses) as u8,
-                    (62.0 - 24.0 * lapses) as u8,
-                    (70.0 - 12.0 * lapses) as u8,
-                )
-            }),
-            CardKind::Other if settings.other => (1, "Other", (166, 143, 247)),
+            CardKind::Young if settings.young => (3, "Young", young_rgb),
+            CardKind::Mature if settings.mature => (2, "Mature", mature_rgb),
+            CardKind::Leech if settings.leech => (4, "Leech", leech_rgb),
+            CardKind::Other if settings.other => (1, "Other", other_rgb),
             _ => continue,
         };
         let entry = styles
@@ -74,7 +75,7 @@ pub fn highlight_index(
             if !deck_words.contains(word.as_str()) {
                 styles
                     .entry(word)
-                    .or_insert((0, 0, "Mined locally", (138, 171, 213)));
+                    .or_insert((0, 0, "Mined locally", other_rgb));
             }
         }
     }
@@ -186,9 +187,14 @@ fn normalize_cue(cue: &SubtitleCue) -> &str {
     text
 }
 
+fn is_kana_char(ch: char) -> bool {
+    matches!(ch, '\u{3040}'..='\u{30FF}' | '\u{FF65}'..='\u{FF9F}')
+}
+
 fn function_word(word: &str) -> bool {
     matches!(
         word,
+        // Japanese particles, copulas, auxiliaries & grammar suffixes
         "は" | "が"
             | "を"
             | "に"
@@ -203,19 +209,200 @@ fn function_word(word: &str) -> bool {
             | "ね"
             | "よ"
             | "ぞ"
+            | "ぜ"
+            | "わ"
+            | "さ"
+            | "ば"
+            | "け"
+            | "っ"
+            | "ん"
             | "って"
-            | "から"
-            | "まで"
+            | "て"
+            | "た"
             | "だ"
             | "です"
             | "ます"
-            | "た"
-            | "て"
+            | "ません"
+            | "ました"
+            | "でした"
             | "ない"
-            | "ん"
-            | "さ"
-            | "ば"
+            | "なく"
+            | "なかっ"
+            | "ず"
+            | "ぬ"
+            | "たい"
+            | "たく"
+            | "たかっ"
+            | "れる"
+            | "られる"
+            | "せる"
+            | "させる"
+            | "てる"
+            | "てた"
+            | "てて"
+            | "ている"
+            | "ていた"
+            | "でいる"
+            | "でいた"
+            | "ちゃう"
+            | "ちゃっ"
+            | "じゃ"
+            | "じゃあ"
+            | "じゃな"
+            | "じゃない"
+            | "では"
+            | "には"
+            | "とは"
+            | "でも"
+            | "ても"
+            | "のに"
+            | "ので"
+            | "から"
+            | "まで"
+            | "より"
+            | "ほど"
+            | "だけ"
+            | "しか"
+            | "ばかり"
+            | "こそ"
+            | "さえ"
+            | "すら"
+            | "など"
+            | "とか"
+            | "かも"
+            | "かな"
+            | "かしら"
+            | "よね"
+            | "だな"
+            | "だね"
+            | "だよ"
+            | "だろ"
+            | "だろう"
+            | "でしょ"
+            | "でしょう"
+            | "なら"
+            | "たら"
+            | "けど"
+            | "けれど"
+            | "けれども"
+            | "しかし"
+            | "そして"
+            | "それ"
+            | "これ"
+            | "あれ"
+            | "どれ"
+            | "この"
+            | "その"
+            | "あの"
+            | "どの"
+            | "ここ"
+            | "そこ"
+            | "あそこ"
+            | "どこ"
+            | "こう"
+            | "そう"
+            | "どう"
+            | "よう"
+            | "みたい"
+            | "らしい"
+            | "はず"
+            | "わけ"
+            | "こと"
+            | "もの"
+            | "もん"
+            | "ため"
+            | "とき"
+            | "ところ"
+            | "する"
+            | "した"
+            | "して"
+            | "し"
+            | "いる"
+            | "いた"
+            | "い"
+            | "ある"
+            | "あっ"
+            | "あり"
+            | "なる"
+            | "なっ"
+            | "なり"
+            | "くる"
+            | "きた"
+            | "き"
+            | "いく"
+            | "いっ"
+            | "おく"
+            | "おい"
+            | "みる"
+            | "み"
+            | "しまう"
+            | "しまっ"
+            | "くれる"
+            | "くれ"
+            | "もらう"
+            | "もらっ"
+            | "あげる"
+            | "あげ"
+            | "できる"
+            | "でき"
+            // English common grammar/stop words
+            | "a"
+            | "an"
+            | "the"
+            | "and"
+            | "or"
+            | "but"
+            | "if"
+            | "in"
+            | "on"
+            | "at"
+            | "to"
+            | "of"
+            | "for"
+            | "is"
+            | "are"
+            | "was"
+            | "were"
+            | "be"
+            | "been"
+            | "it"
+            | "this"
+            | "that"
+            | "i"
+            | "you"
+            | "he"
+            | "she"
+            | "we"
+            | "they"
+            | "my"
+            | "your"
+            | "s"
+            | "t"
+            | "m"
+            | "re"
+            | "ve"
+            | "ll"
+            | "d"
     )
+}
+
+pub fn is_content_word(word: &str) -> bool {
+    let trimmed = word.trim();
+    if trimmed.is_empty()
+        || function_word(trimmed)
+        || trimmed.chars().all(char::is_numeric)
+        || trimmed.chars().all(|c| !c.is_alphanumeric())
+    {
+        return false;
+    }
+    let count = trimmed.chars().count();
+    if count == 1 {
+        let ch = trimmed.chars().next().unwrap();
+        if is_kana_char(ch) || ch.is_ascii_alphabetic() {
+            return false;
+        }
+    }
+    true
 }
 
 #[component]
@@ -250,6 +437,9 @@ pub fn EpisodeStatistics(
             let mut total = 0;
             for (_, words) in cues {
                 for word in words {
+                    if !is_content_word(word) {
+                        continue;
+                    }
                     total += 1;
                     *counts.entry(word.clone()).or_default() += 1;
                 }
@@ -333,5 +523,35 @@ pub fn EpisodeStatistics(
                 </Show>
             </Show>
         </details>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filters_grammar_and_particles_from_most_used_words() {
+        for grammar in [
+            "の", "に", "が", "を", "だ", "な", "は", "て", "と", "って", "っ", "ない", "です",
+            "ます", "the", "a",
+        ] {
+            assert!(
+                !is_content_word(grammar),
+                "expected grammar token `{grammar}` to be excluded"
+            );
+        }
+        for content in ["覚悟", "学校", "先生", "ゲーム", "友達", "practice"] {
+            assert!(
+                is_content_word(content),
+                "expected content word `{content}` to be included"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_custom_anki_highlight_hex_colors() {
+        assert_eq!(parse_hex_rgb("#ff5500", (0, 0, 0)), (255, 85, 0));
+        assert_eq!(parse_hex_rgb("invalid", (1, 2, 3)), (1, 2, 3));
     }
 }

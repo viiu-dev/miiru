@@ -311,6 +311,31 @@ pub async fn update_latest(
         }
     };
 
+    let mut excluded_non_def: BTreeSet<&str> = config
+        .fields
+        .values()
+        .filter(|m| !m.field.is_empty())
+        .map(|m| m.field.as_str())
+        .collect();
+    excluded_non_def.remove("");
+    let sentence_audio_field = config
+        .fields
+        .get(&MiningField::Audio)
+        .map(|m| m.field.as_str())
+        .filter(|s| !s.is_empty());
+
+    let definition = extract_definition_from_note(&latest_note_snapshot.fields, &excluded_non_def);
+    let (word_audio_filename, word_audio_base64) = match extract_word_audio_filename_from_note(
+        &latest_note_snapshot.fields,
+        sentence_audio_field,
+    ) {
+        Some(fname) => match anki.retrieve_media(&fname).await {
+            Ok(Some(b64)) => (Some(fname), Some(b64)),
+            _ => (None, None),
+        },
+        None => (None, None),
+    };
+
     let extra_fields: BTreeMap<String, String> = latest_note_snapshot
         .fields
         .iter()
@@ -333,8 +358,11 @@ pub async fn update_latest(
     let shared_card = Some(SharedMinedCard {
         word,
         reading,
+        definition,
         sentence: req.sentence.trim().to_string(),
         sentence_translation: None,
+        word_audio_filename,
+        word_audio_base64,
         audio_filename,
         audio_base64,
         screenshot_filename,
@@ -551,6 +579,8 @@ fn extract_word_and_reading_from_note(
         "furigana",
         "hiragana",
         "kana",
+        "wordreading",
+        "expressionreading",
         "読み",
         "ふりがな",
     ] {
@@ -562,6 +592,23 @@ fn extract_word_and_reading_from_note(
             if !plain.is_empty() && !plain.starts_with("[sound:") {
                 reading = Some(plain);
                 break;
+            }
+        }
+    }
+    if reading.is_none() {
+        for candidate in ["expressionfurigana", "wordfurigana"] {
+            if let Some((_, field)) = note_fields
+                .iter()
+                .find(|(k, _)| k.trim().eq_ignore_ascii_case(candidate))
+            {
+                let (stripped_w, parsed_r) = strip_ruby_field(field.value.trim());
+                if let Some(r) = parsed_r {
+                    reading = Some(r);
+                    break;
+                } else if !stripped_w.is_empty() {
+                    reading = Some(stripped_w);
+                    break;
+                }
             }
         }
     }
@@ -582,6 +629,80 @@ fn extract_word_and_reading_from_note(
     }
 
     (final_word, reading)
+}
+
+fn extract_definition_from_note(
+    note_fields: &BTreeMap<String, anki::Field>,
+    excluded: &BTreeSet<&str>,
+) -> Option<String> {
+    const DEF_CANDIDATES: &[&str] = &[
+        "definition",
+        "definitions",
+        "glossary",
+        "maindefinition",
+        "meaning",
+        "meanings",
+        "selectiontext",
+        "english",
+        "def",
+        "意味",
+        "語釈",
+    ];
+    for candidate in DEF_CANDIDATES {
+        if let Some((name, field)) = note_fields
+            .iter()
+            .find(|(k, _)| k.trim().eq_ignore_ascii_case(candidate))
+        {
+            if excluded.contains(name.as_str()) {
+                continue;
+            }
+            let raw = field.value.trim();
+            if !raw.is_empty() && !raw.starts_with("[sound:") && !raw.starts_with("<img") {
+                return Some(raw.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn extract_sound_filename(value: &str) -> Option<String> {
+    let start = value.find("[sound:")?;
+    let rest = &value[start + "[sound:".len()..];
+    let end = rest.find(']')?;
+    let fname = rest[..end].trim();
+    (!fname.is_empty()).then(|| fname.to_string())
+}
+
+fn extract_word_audio_filename_from_note(
+    note_fields: &BTreeMap<String, anki::Field>,
+    sentence_audio_field: Option<&str>,
+) -> Option<String> {
+    const WORD_AUDIO_CANDIDATES: &[&str] = &[
+        "expressionaudio",
+        "wordaudio",
+        "vocab_audio",
+        "vocabularyaudio",
+        "readingaudio",
+        "expression_audio",
+        "word_audio",
+        "音声",
+        "単語音声",
+        "audio",
+    ];
+    for candidate in WORD_AUDIO_CANDIDATES {
+        if let Some((name, field)) = note_fields
+            .iter()
+            .find(|(k, _)| k.trim().eq_ignore_ascii_case(candidate))
+        {
+            if sentence_audio_field.is_some_and(|sf| sf.eq_ignore_ascii_case(name)) {
+                continue;
+            }
+            if let Some(fname) = extract_sound_filename(&field.value) {
+                return Some(fname);
+            }
+        }
+    }
+    None
 }
 
 fn is_valid_known_word(word: &str) -> bool {
@@ -725,21 +846,70 @@ pub async fn steal_card(
         .collect();
 
     // Carry over compatible non-media extra fields (e.g. definitions / pitch / reading) first,
-    // then overwrite with Miiru's configured mappings.
+    // matching case-insensitively, then overwrite with Miiru's configured mappings.
     for (k, v) in &card.extra_fields {
         if let Some(slot) = fields.get_mut(k) {
             *slot = v.clone();
+        } else if let Some((_, slot)) = fields
+            .iter_mut()
+            .find(|(target_k, _)| target_k.trim().eq_ignore_ascii_case(k.trim()))
+        {
+            if slot.trim().is_empty() {
+                *slot = v.clone();
+            }
         }
     }
 
     if let Some(reading) = card.reading.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
-        for candidate in ["reading", "furigana", "hiragana", "kana", "読み", "ふりがな"] {
+        for candidate in [
+            "reading",
+            "furigana",
+            "hiragana",
+            "kana",
+            "wordreading",
+            "expressionreading",
+            "expressionfurigana",
+            "wordfurigana",
+            "読み",
+            "ふりがな",
+        ] {
             if let Some((_, slot)) = fields
                 .iter_mut()
                 .find(|(k, _)| k.trim().eq_ignore_ascii_case(candidate))
             {
                 if slot.trim().is_empty() {
                     *slot = escape_html(reading);
+                }
+                break;
+            }
+        }
+    }
+
+    if let Some(definition) = card
+        .definition
+        .as_deref()
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+    {
+        for candidate in [
+            "definition",
+            "definitions",
+            "glossary",
+            "maindefinition",
+            "meaning",
+            "meanings",
+            "selectiontext",
+            "english",
+            "def",
+            "意味",
+            "語釈",
+        ] {
+            if let Some((_, slot)) = fields
+                .iter_mut()
+                .find(|(k, _)| k.trim().eq_ignore_ascii_case(candidate))
+            {
+                if slot.trim().is_empty() {
+                    *slot = definition.to_string();
                 }
                 break;
             }
@@ -837,6 +1007,46 @@ pub async fn steal_card(
             let stored = anki.store_media(filename, &bytes).await?;
             if let Some(slot) = fields.get_mut(&audio_map.field) {
                 *slot = format!("[sound:{stored}]");
+            }
+        }
+    }
+
+    if let Some(word_audio_b64) = card.word_audio_base64.as_deref() {
+        if let Ok(bytes) = STANDARD.decode(word_audio_b64) {
+            let ext = card
+                .word_audio_filename
+                .as_deref()
+                .and_then(|n| n.rsplit_once('.').map(|(_, e)| e))
+                .filter(|e| !e.is_empty() && e.len() <= 6)
+                .unwrap_or("mp3");
+            let filename = format!("{prefix}-word.{ext}");
+            let stored = anki.store_media(filename, &bytes).await?;
+            let sentence_audio_field = config
+                .fields
+                .get(&MiningField::Audio)
+                .map(|m| m.field.as_str())
+                .filter(|s| !s.is_empty());
+            for candidate in [
+                "expressionaudio",
+                "wordaudio",
+                "vocab_audio",
+                "vocabularyaudio",
+                "readingaudio",
+                "expression_audio",
+                "word_audio",
+                "音声",
+                "単語音声",
+                "audio",
+            ] {
+                if let Some((_, slot)) = fields.iter_mut().find(|(k, _)| {
+                    k.trim().eq_ignore_ascii_case(candidate)
+                        && !sentence_audio_field.is_some_and(|sf| sf.eq_ignore_ascii_case(k))
+                }) {
+                    if slot.trim().is_empty() {
+                        *slot = format!("[sound:{stored}]");
+                    }
+                    break;
+                }
             }
         }
     }
@@ -947,7 +1157,16 @@ mod tests {
                                     serde_json::from_slice(body_bytes).unwrap();
                                 actions_ref.lock().push(req.clone());
                                 let result = match req["action"].as_str().unwrap_or("") {
-                                    "modelFieldNames" => json!(["Word", "Reading", "Sentence", "Translation", "Audio", "Image"]),
+                                    "modelFieldNames" => json!([
+                                        "Word",
+                                        "Reading",
+                                        "Definition",
+                                        "Sentence",
+                                        "Translation",
+                                        "ExpressionAudio",
+                                        "Audio",
+                                        "Image"
+                                    ]),
                                     "findNotes" => json!([101u64]),
                                     "notesInfo" => json!([{
                                         "noteId": 101u64,
@@ -1036,8 +1255,11 @@ mod tests {
         let card = SharedMinedCard {
             word: "覚悟".into(),
             reading: Some("かくご".into()),
+            definition: Some("<ol><li>resolve; readiness</li></ol>".into()),
             sentence: "覚悟はできている。".into(),
             sentence_translation: None,
+            word_audio_filename: Some("yomitan-word.ogg".into()),
+            word_audio_base64: Some(STANDARD.encode(b"fake-word-ogg")),
             audio_filename: Some("clip.mp3".into()),
             audio_base64: Some(STANDARD.encode(b"fake-mp3-bytes")),
             screenshot_filename: Some("shot.webp".into()),
@@ -1068,8 +1290,11 @@ mod tests {
             .expect("addNote called");
         let fields = &add_note["params"]["note"]["fields"];
         assert_eq!(fields["Word"], "覚悟");
+        assert_eq!(fields["Reading"], "かくご");
+        assert_eq!(fields["Definition"], "<ol><li>resolve; readiness</li></ol>");
         assert_eq!(fields["Sentence"], "覚悟はできている。");
         assert_eq!(fields["Translation"], "");
+        assert!(fields["ExpressionAudio"].as_str().unwrap().starts_with("[sound:"));
         assert!(fields["Audio"].as_str().unwrap().starts_with("[sound:"));
         assert!(fields["Image"].as_str().unwrap().starts_with("<img src="));
         let tags: Vec<String> = serde_json::from_value(add_note["params"]["note"]["tags"].clone()).unwrap();

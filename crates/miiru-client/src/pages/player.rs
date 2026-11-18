@@ -18,7 +18,8 @@ use miiru_shared::{
     CreateBookmarkRequest, EmbeddedSubtitleInfo, FavouriteRecord, JimakuEntry, JimakuFile,
     MinedWordRecord, PlaybackHeartbeat, ShareMinedWordRequest, SubtitleArchiveEntry,
     SyncAtsumaruRoomRequest, UpsertFavouriteRequest, WatchSessionRecord,
-    active_secondary_cues_for_time, binds::Action, clean_anime_title, compute_auto_playback_rate,
+    WatchTogetherParticipant, active_secondary_cues_for_time, binds::Action, clean_anime_title,
+    compute_auto_playback_rate,
     episode::{Chapter, EpisodeSubtitles},
     format_bytes, group_torrent_videos, is_archive_filename,
     mining::{AnkiWord, CardKind, MiningCaptureRequest, MiningField, MiningStealRequest},
@@ -381,6 +382,7 @@ pub fn PlayerPage(
     let wt_busy = RwSignal::new(false);
     let wt_error = RwSignal::new(Option::<String>::None);
     let wt_participant_count = RwSignal::new(1usize);
+    let wt_participants = RwSignal::new(Vec::<WatchTogetherParticipant>::new());
     let wt_catchup_rate = RwSignal::new(Option::<f64>::None);
     let wt_sync_in_flight = RwSignal::new(false);
     let wt_notified_paused_peers = StoredValue::new(BTreeSet::<String>::new());
@@ -1043,22 +1045,58 @@ pub fn PlayerPage(
         };
 
         if let Some(target_rate) = auto_rate {
-            if (v.playback_rate() - target_rate).abs() > 0.02 {
-                v.set_playback_rate(target_rate);
+            let cur_rate = v.playback_rate();
+            let stepped = if (target_rate - cur_rate).abs() <= 0.16 {
+                target_rate
+            } else if target_rate > cur_rate {
+                (cur_rate + 0.35).min(target_rate)
+            } else {
+                (cur_rate - 0.30).max(target_rate)
+            };
+            if (cur_rate - stepped).abs() > 0.02 {
+                v.set_playback_rate(stepped);
             }
             if auto_ff_rate
                 .try_get_untracked()
                 .flatten()
-                .is_none_or(|prev| (prev - target_rate).abs() > 0.02)
+                .is_none_or(|prev| (prev - stepped).abs() > 0.02)
             {
-                auto_ff_rate.try_set(Some(target_rate));
+                auto_ff_rate.try_set(Some(stepped));
             }
         } else {
-            if (v.playback_rate() - base_rate).abs() > 0.02 {
-                v.set_playback_rate(base_rate);
-            }
-            if auto_ff_rate.try_get_untracked().flatten().is_some() {
+            let was_auto_ff = auto_ff_rate.try_get_untracked().flatten().is_some();
+            if was_auto_ff {
+                // Back up slightly if high-speed frame updates crossed into a cue opening.
+                if let Some(track) = subtitle_track.try_get_untracked().flatten() {
+                    let cur_sub_ms = ((cur_sec * 1000.0).round() as i64).saturating_add(offset);
+                    if cur_sub_ms >= 0 {
+                        let sub_u = cur_sub_ms as u64;
+                        if let Some(cue) = track
+                            .cues
+                            .iter()
+                            .find(|c| sub_u >= c.start_ms && sub_u <= c.start_ms.saturating_add(750))
+                        {
+                            let media_cue_start_ms =
+                                (cue.start_ms as i64 - offset).max(0) as u64;
+                            let target_back_sec =
+                                (media_cue_start_ms.saturating_sub(200)) as f64 / 1000.0;
+                            if target_back_sec + 0.08 < cur_sec {
+                                v.set_current_time(target_back_sec);
+                                current_time.try_set(target_back_sec);
+                            }
+                        }
+                    }
+                }
                 auto_ff_rate.try_set(None);
+            }
+            let cur_rate = v.playback_rate();
+            if (cur_rate - base_rate).abs() > 0.02 {
+                let eased_down = if cur_rate > base_rate + 0.35 {
+                    (cur_rate - 0.45).max(base_rate)
+                } else {
+                    base_rate
+                };
+                v.set_playback_rate(eased_down);
             }
         }
     });
@@ -1865,6 +1903,7 @@ pub fn PlayerPage(
                                 wt_sync_in_flight.try_set(false);
                                 if let Ok(sync) = res {
                                     wt_participant_count.try_set(sync.participant_count);
+                                    wt_participants.try_set(sync.participants);
                                     wt_catchup_rate.try_set(sync.recommended_playback_rate);
                                     wt_latest_event_id.try_update(|cur| {
                                         *cur = (*cur).max(sync.latest_event_id);
@@ -3142,6 +3181,7 @@ pub fn PlayerPage(
                                 send_heartbeat_now();
                                 if let Some(rid) = wt_room_id.try_get_untracked().flatten() {
                                     wt_room_id.try_set(None);
+                                    wt_participants.try_set(Vec::new());
                                     let cid = settings.get_untracked().atsumaru.client_id;
                                     leptos::task::spawn_local(async move {
                                         let _ = api::leave_atsumaru_room(&rid, Some(&cid)).await;
@@ -3587,6 +3627,7 @@ pub fn PlayerPage(
                                 {move || {
                                     let total = duration.get() * 1000.0;
                                     if total <= 0.0 { return None; }
+                                    let dur_sec = duration.get();
                                     let (show_chapters, highlight) = settings.with(|s| (s.general.show_chapters, s.general.highlight_op_ed));
                                     let ranges = if highlight {
                                         detected_skip_segments.get().into_iter().map(|seg| {
@@ -3606,7 +3647,44 @@ pub fn PlayerPage(
                                                 on:click=move |_| seek_to(start)></button> }
                                         }).collect_view()
                                     } else { Vec::new() };
-                                    Some(view! { <div class="timeline-markers">{ranges}{ticks}</div> })
+                                    let self_cid = settings.with_untracked(|s| s.atsumaru.client_id.clone());
+                                    let peer_pins = wt_participants.get().into_iter().filter_map(|peer| {
+                                        if peer.client_id == self_cid || dur_sec <= 0.0 {
+                                            return None;
+                                        }
+                                        let peer_pos = peer.position_sec.clamp(0.0, dur_sec);
+                                        let left = (peer_pos / dur_sec * 100.0).clamp(0.0, 100.0);
+                                        let status_word = if peer.is_playing { "Playing" } else { "Paused" };
+                                        let title = format!(
+                                            "Jump to {} ({} · {})",
+                                            peer.display_name,
+                                            format_duration_sec(peer_pos),
+                                            status_word
+                                        );
+                                        let dot_cls = if peer.is_playing {
+                                            "timeline-user-dot"
+                                        } else {
+                                            "timeline-user-dot is-paused"
+                                        };
+                                        let short_name = peer.display_name.clone();
+                                        Some(view! {
+                                            <button
+                                                type="button"
+                                                class="timeline-user-marker"
+                                                style=format!("left:{left:.2}%;")
+                                                title=title.clone()
+                                                aria-label=title
+                                                on:click=move |ev| {
+                                                    ev.stop_propagation();
+                                                    seek_to(peer_pos);
+                                                }
+                                            >
+                                                <span class="timeline-user-tag">{short_name}</span>
+                                                <span class=dot_cls></span>
+                                            </button>
+                                        })
+                                    }).collect_view();
+                                    Some(view! { <div class="timeline-markers">{ranges}{ticks}{peer_pins}</div> })
                                 }}
                             </div>
 
@@ -5223,6 +5301,7 @@ pub fn PlayerPage(
                                                 let cid = settings.get_untracked().atsumaru.client_id;
                                                 wt_room_id.set(None);
                                                 wt_pin_code.set(None);
+                                                wt_participants.set(Vec::new());
                                                 wt_catchup_rate.set(None);
                                                 wt_modal_open.set(false);
                                                 leptos::task::spawn_local(async move {

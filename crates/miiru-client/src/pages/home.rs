@@ -318,23 +318,17 @@ pub fn HomePage(
                     };
                     match api::start_stream(&stream_req).await {
                         Ok(stream) => {
-                            let subs = EpisodeSubtitles {
-                                primary: joined.subtitle_track_data,
-                                primary_offset_ms: joined.subtitle_offset_ms,
-                                secondary: joined.secondary_subtitle_track_data,
-                                secondary_offset_ms: joined.secondary_subtitle_offset_ms,
-                            };
-                            let mut state = api::launch_episode(
+                            let state = PlayerLaunchState {
                                 stream,
-                                joined.magnet_or_url,
-                                Some(joined.position_sec),
-                                subs,
-                            )
-                            .await;
-                            // Respect the Watch Together room's current position rather than older local history.
-                            state.initial_seek_sec = Some(joined.position_sec);
-                            state.watch_together_room_id = Some(joined.room_id);
-                            state.watch_together_latest_event_id = joined.latest_event_id;
+                                magnet_or_url: joined.magnet_or_url,
+                                initial_seek_sec: Some(joined.position_sec),
+                                subtitle_track: joined.subtitle_track_data,
+                                subtitle_offset_ms: joined.subtitle_offset_ms,
+                                secondary_subtitle_track: joined.secondary_subtitle_track_data,
+                                secondary_subtitle_offset_ms: joined.secondary_subtitle_offset_ms,
+                                watch_together_room_id: Some(joined.room_id),
+                                watch_together_latest_event_id: joined.latest_event_id,
+                            };
                             pin_modal_room.try_set(None);
                             pin_busy.try_set(false);
                             launching_id.try_set(None);

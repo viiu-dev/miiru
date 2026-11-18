@@ -136,9 +136,15 @@ pub struct SharedMinedCard {
     pub word: String,
     #[serde(default)]
     pub reading: Option<String>,
+    #[serde(default)]
+    pub definition: Option<String>,
     pub sentence: String,
     #[serde(default)]
     pub sentence_translation: Option<String>,
+    #[serde(default)]
+    pub word_audio_filename: Option<String>,
+    #[serde(default)]
+    pub word_audio_base64: Option<String>,
     #[serde(default)]
     pub audio_filename: Option<String>,
     #[serde(default)]
@@ -196,7 +202,23 @@ pub struct LatestAnkiNoteResponse {
     pub field_texts: Vec<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+fn default_young_color() -> String {
+    "#89b4fa".to_string()
+}
+
+fn default_mature_color() -> String {
+    "#74c7ec".to_string()
+}
+
+fn default_leech_color() -> String {
+    "#f38ba8".to_string()
+}
+
+fn default_other_color() -> String {
+    "#f9e2af".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AnkiHighlights {
     pub enabled: bool,
@@ -204,6 +226,14 @@ pub struct AnkiHighlights {
     pub mature: bool,
     pub leech: bool,
     pub other: bool,
+    #[serde(default = "default_young_color")]
+    pub young_color: String,
+    #[serde(default = "default_mature_color")]
+    pub mature_color: String,
+    #[serde(default = "default_leech_color")]
+    pub leech_color: String,
+    #[serde(default = "default_other_color")]
+    pub other_color: String,
 }
 
 impl Default for AnkiHighlights {
@@ -214,6 +244,21 @@ impl Default for AnkiHighlights {
             mature: true,
             leech: true,
             other: true,
+            young_color: default_young_color(),
+            mature_color: default_mature_color(),
+            leech_color: default_leech_color(),
+            other_color: default_other_color(),
+        }
+    }
+}
+
+impl AnkiHighlights {
+    pub fn color_for(&self, kind: CardKind) -> &str {
+        match kind {
+            CardKind::Young => &self.young_color,
+            CardKind::Mature => &self.mature_color,
+            CardKind::Leech => &self.leech_color,
+            CardKind::Other => &self.other_color,
         }
     }
 }

@@ -6,12 +6,13 @@ use miiru_shared::mining::{
 use miiru_shared::{
     subtitles::SubtitleTrack, ActiveStreamInfo, AppSettings, AtsumaruConfig, AtsumaruRoomSummary,
     AtsumaruTestResponse, BookmarkedCueRecord, CreateAtsumaruRoomRequest,
-    CreateAtsumaruRoomResponse, CreateBookmarkRequest, EmbeddedSubtitlesResponse, FavouriteRecord,
-    FlareSolverrConfig, FlareSolverrManageStatus, FlareSolverrTestResponse, JimakuEntry,
-    JimakuFile, JimakuTestResponse, JoinAtsumaruRoomRequest, JoinAtsumaruRoomResponse,
-    MinedWordRecord, PlaybackHeartbeat, ShareMinedWordRequest, SharedMinedWordEvent,
-    StartStreamRequest, SubtitleArchiveEntry, SyncAtsumaruRoomRequest, SyncAtsumaruRoomResponse,
-    TorrentSearchResponse, UpsertFavouriteRequest, WatchSessionRecord,
+    CreateAtsumaruRoomResponse, CreateBookmarkRequest, DiscordStatusResponse,
+    EmbeddedSubtitlesResponse, FavouriteRecord, FlareSolverrConfig, FlareSolverrManageStatus,
+    FlareSolverrTestResponse, JimakuEntry, JimakuFile, JimakuTestResponse,
+    JoinAtsumaruRoomRequest, JoinAtsumaruRoomResponse, MinedWordRecord, PlaybackHeartbeat,
+    ShareMinedWordRequest, SharedMinedWordEvent, StartStreamRequest, SubtitleArchiveEntry,
+    SyncAtsumaruRoomRequest, SyncAtsumaruRoomResponse, TorrentSearchResponse,
+    UpsertFavouriteRequest, WatchSessionRecord,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
@@ -699,4 +700,20 @@ pub async fn leave_atsumaru_room(room_id: &str, client_id: Option<&str>) -> Resu
         return Err(format!("HTTP {}", resp.status()));
     }
     Ok(())
+}
+
+pub async fn fetch_discord_status() -> Result<DiscordStatusResponse, String> {
+    let resp = Request::get("/api/discord/status")
+        .send()
+        .await
+        .map_err(|e| format!("Network error: {e}"))?;
+    parse_json_response(resp).await
+}
+
+pub async fn test_discord_connection() -> Result<DiscordStatusResponse, String> {
+    let resp = Request::post("/api/discord/test")
+        .send()
+        .await
+        .map_err(|e| format!("Network error: {e}"))?;
+    parse_json_response(resp).await
 }

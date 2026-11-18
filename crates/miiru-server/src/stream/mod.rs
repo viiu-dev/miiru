@@ -49,6 +49,43 @@ impl LocalStream {
     }
 }
 
+#[derive(Clone)]
+struct RemoteStream {
+    info_hash: String,
+    source_url: String,
+    name: String,
+    file_name: String,
+    stream_url: String,
+    mime_type: String,
+    length: u64,
+    http_headers: Vec<(String, String)>,
+    state_label: String,
+}
+
+impl RemoteStream {
+    fn to_stream_info(&self, torrent_id: usize) -> ActiveStreamInfo {
+        ActiveStreamInfo {
+            torrent_id,
+            info_hash: self.info_hash.clone(),
+            name: self.name.clone(),
+            files: vec![StreamFileEntry {
+                file_id: 0,
+                name: self.file_name.clone(),
+                length: self.length,
+                is_video: true,
+                is_subtitle: false,
+            }],
+            selected_file_id: 0,
+            download_speed_bps: 0,
+            uploaded_bytes: 0,
+            downloaded_bytes: 0,
+            connected_peers: 0,
+            stream_ready: true,
+            state_label: self.state_label.clone(),
+        }
+    }
+}
+
 /// Resolves a user-supplied string to a local file path if it uses `file://`, `/...`, or `~/...`.
 pub fn parse_local_file_path(raw: &str) -> Option<PathBuf> {
     let trimmed = raw.trim();
@@ -85,7 +122,7 @@ use anyhow::{bail, Context, Result};
 use axum::{
     body::Body,
     http::{header, HeaderMap, HeaderValue, StatusCode},
-    response::Response,
+    response::{IntoResponse, Response},
 };
 use librqbit::{
     api::TorrentIdOrHash,
@@ -109,6 +146,7 @@ pub struct StreamManager {
     server_port: AtomicU16,
     pub downloads: offline::Downloads,
     local_streams: parking_lot::Mutex<BTreeMap<usize, LocalStream>>,
+    remote_streams: parking_lot::Mutex<BTreeMap<usize, RemoteStream>>,
     next_local_id: AtomicUsize,
     media: parking_lot::Mutex<BTreeMap<(String, usize), Arc<tokio::sync::OnceCell<MediaProbe>>>>,
     pending_stop: tokio::sync::Mutex<BTreeSet<usize>>,
@@ -148,6 +186,7 @@ impl StreamManager {
             server_port: AtomicU16::new(3000),
             downloads: offline::Downloads::new(offline_index),
             local_streams: parking_lot::Mutex::new(BTreeMap::new()),
+            remote_streams: parking_lot::Mutex::new(BTreeMap::new()),
             next_local_id: AtomicUsize::new(LOCAL_ID_START),
             media: Default::default(),
             pending_stop: Default::default(),
@@ -198,6 +237,47 @@ impl StreamManager {
         let info = entry.to_stream_info(id);
         map.insert(id, entry);
         Ok(info)
+    }
+
+    pub fn register_remote_stream(
+        &self,
+        info_hash: String,
+        source_url: String,
+        name: String,
+        file_name: String,
+        resolved: youtube::ResolvedYoutubeStream,
+        state_label: &str,
+    ) -> ActiveStreamInfo {
+        let mut map = self.remote_streams.lock();
+        if let Some((&existing_id, existing)) =
+            map.iter_mut().find(|(_, s)| s.info_hash == info_hash)
+        {
+            existing.source_url = source_url;
+            existing.name = name;
+            existing.file_name = file_name;
+            existing.stream_url = resolved.stream_url;
+            existing.mime_type = resolved.mime_type;
+            existing.length = resolved.content_length.unwrap_or(0);
+            existing.http_headers = resolved.http_headers;
+            existing.state_label = state_label.to_string();
+            return existing.to_stream_info(existing_id);
+        }
+
+        let id = self.next_local_id.fetch_add(1, Ordering::Relaxed);
+        let entry = RemoteStream {
+            info_hash,
+            source_url,
+            name,
+            file_name,
+            stream_url: resolved.stream_url,
+            mime_type: resolved.mime_type,
+            length: resolved.content_length.unwrap_or(0),
+            http_headers: resolved.http_headers,
+            state_label: state_label.to_string(),
+        };
+        let info = entry.to_stream_info(id);
+        map.insert(id, entry);
+        info
     }
 
     pub fn set_server_port(&self, port: u16) {
@@ -253,6 +333,9 @@ impl StreamManager {
         if let Some(local) = self.local_streams.lock().get(&torrent_id) {
             return Ok(local.to_stream_info(torrent_id));
         }
+        if let Some(remote) = self.remote_streams.lock().get(&torrent_id) {
+            return Ok(remote.to_stream_info(torrent_id));
+        }
         if let Some(hash) = self.downloads.hash_for_id(torrent_id) {
             return self
                 .downloads
@@ -272,6 +355,9 @@ impl StreamManager {
         if let Some(local) = self.local_streams.lock().get(&torrent_id) {
             return Ok(local.info_hash.clone());
         }
+        if let Some(remote) = self.remote_streams.lock().get(&torrent_id) {
+            return Ok(remote.info_hash.clone());
+        }
         if let Some(hash) = self.downloads.hash_for_id(torrent_id) {
             return Ok(hash);
         }
@@ -280,6 +366,9 @@ impl StreamManager {
 
     pub async fn stop_stream(&self, torrent_id: usize) -> Result<()> {
         if self.local_streams.lock().remove(&torrent_id).is_some() {
+            return Ok(());
+        }
+        if self.remote_streams.lock().remove(&torrent_id).is_some() {
             return Ok(());
         }
         if self.downloads.hash_for_id(torrent_id).is_some() {
@@ -315,6 +404,8 @@ impl StreamManager {
         torrent_id: usize,
         file_id: usize,
         req_headers: &HeaderMap,
+        http: &reqwest::Client,
+        data_dir: &Path,
     ) -> Result<Response> {
         let local_path = self
             .local_streams
@@ -325,6 +416,12 @@ impl StreamManager {
             let file = tokio::fs::File::open(&path).await?;
             let length = file.metadata().await?.len();
             return Self::serve_file(file, length, video_mime(&path), req_headers).await;
+        }
+        let remote = self.remote_streams.lock().get(&torrent_id).cloned();
+        if let Some(remote) = remote {
+            return self
+                .serve_remote_range(torrent_id, remote, req_headers, http, data_dir)
+                .await;
         }
         let hash = self.torrent_hash(torrent_id)?;
         if let Some(path) = self.downloads.file(&hash, file_id) {
@@ -349,6 +446,99 @@ impl StreamManager {
             .context("opening torrent file stream")?;
         let length = stream.len();
         Self::serve_file(stream, length, mime, req_headers).await
+    }
+
+    async fn serve_remote_range(
+        &self,
+        torrent_id: usize,
+        mut remote: RemoteStream,
+        req_headers: &HeaderMap,
+        http: &reqwest::Client,
+        data_dir: &Path,
+    ) -> Result<Response> {
+        let range_hdr = req_headers
+            .get(header::RANGE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+
+        let mut upstream = None;
+        for attempt in 0..2 {
+            let mut req = http.get(&remote.stream_url);
+            for (k, v) in &remote.http_headers {
+                req = req.header(k.as_str(), v.as_str());
+            }
+            if let Some(ref r) = range_hdr {
+                req = req.header(reqwest::header::RANGE, r.as_str());
+            }
+            let resp = req.send().await.context("fetching remote stream chunk")?;
+            let status = resp.status();
+            if status.is_success() || status == reqwest::StatusCode::PARTIAL_CONTENT {
+                upstream = Some(resp);
+                break;
+            }
+            if attempt == 0
+                && matches!(
+                    status,
+                    reqwest::StatusCode::FORBIDDEN
+                        | reqwest::StatusCode::GONE
+                        | reqwest::StatusCode::NOT_FOUND
+                )
+            {
+                if let Ok(fresh) =
+                    youtube::resolve_youtube_stream(http, data_dir, &remote.source_url).await
+                {
+                    remote.stream_url = fresh.stream_url.clone();
+                    remote.http_headers = fresh.http_headers.clone();
+                    remote.mime_type = fresh.mime_type.clone();
+                    if let Some(len) = fresh.content_length {
+                        remote.length = len;
+                    }
+                    if let Some(slot) = self.remote_streams.lock().get_mut(&torrent_id) {
+                        slot.stream_url = remote.stream_url.clone();
+                        slot.http_headers = remote.http_headers.clone();
+                        slot.mime_type = remote.mime_type.clone();
+                        slot.length = remote.length;
+                    }
+                    continue;
+                }
+            }
+            anyhow::bail!("Remote video upstream returned HTTP {status}");
+        }
+
+        let resp = upstream.context("remote video upstream unavailable")?;
+        let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::OK);
+        let mut out_headers = HeaderMap::new();
+        out_headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        out_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or(&remote.mime_type);
+        if let Ok(val) = HeaderValue::from_str(content_type) {
+            out_headers.insert(header::CONTENT_TYPE, val);
+        }
+        if let Some(cl) = resp.headers().get(reqwest::header::CONTENT_LENGTH) {
+            if let Ok(val) = HeaderValue::from_bytes(cl.as_bytes()) {
+                out_headers.insert(header::CONTENT_LENGTH, val);
+            }
+        }
+        if let Some(cr) = resp.headers().get(reqwest::header::CONTENT_RANGE) {
+            if let Ok(val) = HeaderValue::from_bytes(cr.as_bytes()) {
+                out_headers.insert(header::CONTENT_RANGE, val);
+            }
+        }
+
+        let stream = futures::stream::unfold(resp, |mut r| async move {
+            match r.chunk().await {
+                Ok(Some(chunk)) => Some((Ok::<bytes::Bytes, std::io::Error>(chunk), r)),
+                Ok(None) => None,
+                Err(e) => Some((Err(std::io::Error::other(e)), r)),
+            }
+        });
+
+        Ok((status, out_headers, Body::from_stream(stream)).into_response())
     }
 
     async fn serve_file<T: AsyncRead + tokio::io::AsyncSeek + Send + Unpin + 'static>(
