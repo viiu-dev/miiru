@@ -226,7 +226,10 @@ async fn main() -> anyhow::Result<()> {
                 .route("/api/mining/catalog", post(mining_catalog))
                 .route("/api/mining/latest", get(mining_latest_note))
                 .route("/api/mining/capture", post(mining_capture))
-                .route("/api/mining/steal", post(mining_steal))
+                .route(
+                    "/api/mining/steal",
+                    post(mining_steal).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
+                )
                 .route("/api/mining/words", get(get_mined_words))
                 .route("/api/mining/words/{id}", delete(delete_mined_word))
                 .route("/api/mining/known-words", get(get_known_anki_words))
@@ -243,7 +246,7 @@ async fn main() -> anyhow::Result<()> {
                 .route("/api/discord/test", post(test_discord_connection))
                 .route(
                     "/api/atsumaru/rooms/{room_id}/mined",
-                    post(atsumaru_share_mined),
+                    post(atsumaru_share_mined).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
                 )
                 .route("/api/atsumaru/rooms/{room_id}", delete(atsumaru_leave_room))
                 .route_layer(middleware::from_fn(local_origin)),
