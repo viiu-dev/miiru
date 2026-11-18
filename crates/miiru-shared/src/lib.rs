@@ -294,6 +294,38 @@ impl Default for GeneralPreferences {
     }
 }
 
+fn default_atsumaru_display_name() -> String {
+    "Learner".to_string()
+}
+
+/// Configuration for connecting to a centralized Atsumaru Watch Together server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AtsumaruConfig {
+    pub url: String,
+    pub api_key: String,
+    pub client_id: String,
+    #[serde(default = "default_atsumaru_display_name")]
+    pub display_name: String,
+}
+
+impl Default for AtsumaruConfig {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            api_key: String::new(),
+            client_id: String::new(),
+            display_name: default_atsumaru_display_name(),
+        }
+    }
+}
+
+impl AtsumaruConfig {
+    pub fn is_configured(&self) -> bool {
+        !self.url.trim().is_empty() && !self.api_key.trim().is_empty()
+    }
+}
+
 /// Full persisted application settings (scoped per user when accounts are added).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppSettings {
@@ -306,6 +338,8 @@ pub struct AppSettings {
     pub mining: mining::MiningSettings,
     #[serde(default)]
     pub binds: binds::Bindings,
+    #[serde(default)]
+    pub atsumaru: AtsumaruConfig,
 }
 
 impl Default for AppSettings {
@@ -318,6 +352,7 @@ impl Default for AppSettings {
             general: GeneralPreferences::default(),
             mining: mining::MiningSettings::default(),
             binds: binds::Bindings::new(),
+            atsumaru: AtsumaruConfig::default(),
         }
     }
 }
@@ -610,6 +645,181 @@ pub struct EmbeddedSubtitleInfo {
 pub struct EmbeddedSubtitlesResponse {
     pub available_tracks: Vec<EmbeddedSubtitleInfo>,
     pub loaded_track: Option<SubtitleTrack>,
+}
+
+fn default_playback_rate_one() -> f64 {
+    1.0
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AtsumaruTestResponse {
+    pub ok: bool,
+    pub message: String,
+    #[serde(default)]
+    pub active_rooms: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AtsumaruRoomSummary {
+    pub room_id: String,
+    pub host_client_id: String,
+    pub host_name: String,
+    pub torrent_title: String,
+    #[serde(default)]
+    pub anime_title: Option<String>,
+    #[serde(default)]
+    pub cover_url: Option<String>,
+    pub info_hash: String,
+    pub file_id: usize,
+    pub file_name: String,
+    pub position_sec: f64,
+    pub duration_sec: f64,
+    pub is_playing: bool,
+    pub has_pin: bool,
+    pub participant_count: usize,
+    pub updated_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CreateAtsumaruRoomRequest {
+    #[serde(default)]
+    pub room_id: Option<String>,
+    pub host_client_id: String,
+    #[serde(default)]
+    pub host_name: String,
+    pub torrent_title: String,
+    #[serde(default)]
+    pub anime_title: Option<String>,
+    #[serde(default)]
+    pub cover_url: Option<String>,
+    pub magnet_or_url: String,
+    pub info_hash: String,
+    pub file_id: usize,
+    pub file_name: String,
+    #[serde(default)]
+    pub position_sec: f64,
+    #[serde(default)]
+    pub duration_sec: f64,
+    #[serde(default)]
+    pub is_playing: bool,
+    #[serde(default = "default_playback_rate_one")]
+    pub playback_rate: f64,
+    #[serde(default)]
+    pub subtitle_track: Option<String>,
+    #[serde(default)]
+    pub subtitle_track_data: Option<SubtitleTrack>,
+    #[serde(default)]
+    pub subtitle_offset_ms: i64,
+    #[serde(default)]
+    pub secondary_subtitle_track: Option<String>,
+    #[serde(default)]
+    pub secondary_subtitle_track_data: Option<SubtitleTrack>,
+    #[serde(default)]
+    pub secondary_subtitle_offset_ms: i64,
+    #[serde(default)]
+    pub use_pin: bool,
+    #[serde(default)]
+    pub regenerate_pin: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CreateAtsumaruRoomResponse {
+    pub room_id: String,
+    pub has_pin: bool,
+    pub pin_code: Option<String>,
+    pub room: AtsumaruRoomSummary,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoinAtsumaruRoomRequest {
+    pub client_id: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub pin_code: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JoinAtsumaruRoomResponse {
+    pub room_id: String,
+    pub host_name: String,
+    pub torrent_title: String,
+    #[serde(default)]
+    pub anime_title: Option<String>,
+    pub magnet_or_url: String,
+    pub info_hash: String,
+    pub file_id: usize,
+    pub file_name: String,
+    pub position_sec: f64,
+    pub duration_sec: f64,
+    pub is_playing: bool,
+    pub playback_rate: f64,
+    #[serde(default)]
+    pub subtitle_track: Option<String>,
+    #[serde(default)]
+    pub subtitle_track_data: Option<SubtitleTrack>,
+    #[serde(default)]
+    pub subtitle_offset_ms: i64,
+    #[serde(default)]
+    pub secondary_subtitle_track: Option<String>,
+    #[serde(default)]
+    pub secondary_subtitle_track_data: Option<SubtitleTrack>,
+    #[serde(default)]
+    pub secondary_subtitle_offset_ms: i64,
+    pub latest_event_id: u64,
+    pub participant_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SyncAtsumaruRoomRequest {
+    pub client_id: String,
+    #[serde(default)]
+    pub display_name: String,
+    pub position_sec: f64,
+    #[serde(default)]
+    pub duration_sec: f64,
+    pub is_playing: bool,
+    #[serde(default = "default_playback_rate_one")]
+    pub playback_rate: f64,
+    #[serde(default)]
+    pub last_event_id: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PausedPeerInfo {
+    pub client_id: String,
+    pub display_name: String,
+    pub paused_seconds: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShareMinedWordRequest {
+    pub client_id: String,
+    #[serde(default)]
+    pub miner_name: String,
+    pub card: mining::SharedMinedCard,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedMinedWordEvent {
+    pub event_id: u64,
+    pub miner_client_id: String,
+    pub miner_name: String,
+    pub card: mining::SharedMinedCard,
+    pub created_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SyncAtsumaruRoomResponse {
+    pub room_id: String,
+    pub participant_count: usize,
+    pub leader_position_sec: f64,
+    pub leader_is_playing: bool,
+    pub lag_sec: f64,
+    pub recommended_playback_rate: Option<f64>,
+    pub peers_paused_over_20s: Vec<PausedPeerInfo>,
+    pub latest_event_id: u64,
+    pub new_mined_events: Vec<SharedMinedWordEvent>,
 }
 
 /// Formats byte sizes cleanly for UI tables.

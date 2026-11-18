@@ -36,15 +36,17 @@ pub enum MiningField {
     Screenshot,
     Audio,
     Sentence,
+    SentenceTranslation,
     Word,
     Source,
 }
 
 impl MiningField {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Screenshot,
         Self::Audio,
         Self::Sentence,
+        Self::SentenceTranslation,
         Self::Word,
         Self::Source,
     ];
@@ -54,8 +56,20 @@ impl MiningField {
             Self::Screenshot => "Screenshot",
             Self::Audio => "Sentence audio",
             Self::Sentence => "Sentence",
+            Self::SentenceTranslation => "Sentence translation",
             Self::Word => "Word",
             Self::Source => "Source",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Screenshot => "Frame captured from the video.",
+            Self::Audio => "Audio clip covering the active subtitle cue.",
+            Self::Sentence => "Primary subtitle line.",
+            Self::SentenceTranslation => "Translated sentence text (placeholder, left blank).",
+            Self::Word => "Target vocabulary headword.",
+            Self::Source => "Timestamped Miiru link.",
         }
     }
 }
@@ -112,6 +126,66 @@ pub struct MiningCaptureResponse {
     pub updated_fields: usize,
     #[serde(default)]
     pub mined_word: Option<crate::MinedWordRecord>,
+    #[serde(default)]
+    pub shared_card: Option<SharedMinedCard>,
+}
+
+/// Portable representation of a mined Anki card shared across Atsumaru Watch Together peers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedMinedCard {
+    pub word: String,
+    #[serde(default)]
+    pub reading: Option<String>,
+    pub sentence: String,
+    #[serde(default)]
+    pub sentence_translation: Option<String>,
+    #[serde(default)]
+    pub audio_filename: Option<String>,
+    #[serde(default)]
+    pub audio_base64: Option<String>,
+    #[serde(default)]
+    pub screenshot_filename: Option<String>,
+    #[serde(default)]
+    pub screenshot_base64: Option<String>,
+    #[serde(default)]
+    pub screenshot_format: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub speaker: Option<String>,
+    #[serde(default)]
+    pub anime_title: String,
+    #[serde(default)]
+    pub torrent_title: String,
+    #[serde(default)]
+    pub info_hash: String,
+    #[serde(default)]
+    pub file_id: usize,
+    #[serde(default)]
+    pub file_name: String,
+    #[serde(default)]
+    pub episode_number: Option<u32>,
+    #[serde(default)]
+    pub timestamp_ms: u64,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub extra_fields: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MiningStealRequest {
+    pub card: SharedMinedCard,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MiningStealResponse {
+    pub note_id: u64,
+    pub word: String,
+    pub deck: String,
+    pub already_in_deck: bool,
+    #[serde(default)]
+    pub mined_word: Option<crate::MinedWordRecord>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -160,4 +234,17 @@ pub struct AnkiWord {
     pub kind: CardKind,
     pub lapses: u32,
     pub can_refresh: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sentence_translation_field_serializes_and_is_listed() {
+        assert!(MiningField::ALL.contains(&MiningField::SentenceTranslation));
+        assert_eq!(MiningField::SentenceTranslation.label(), "Sentence translation");
+        let serialized = serde_json::to_string(&MiningField::SentenceTranslation).unwrap();
+        assert_eq!(serialized, "\"sentence_translation\"");
+    }
 }

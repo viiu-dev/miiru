@@ -333,7 +333,7 @@ body {
 
 .direct-play-bar {
     display: grid;
-    grid-template-columns: 1fr auto;
+    grid-template-columns: minmax(0, 1fr) auto auto;
     gap: 0.65rem;
     margin-top: 0.65rem;
 }
@@ -1985,6 +1985,10 @@ body {
 }
 
 @media (max-width: 620px) {
+    .direct-play-bar {
+        grid-template-columns: 1fr;
+    }
+
     .bind-row {
         grid-template-columns: repeat(2, minmax(0, 1fr));
     }
@@ -1992,5 +1996,57 @@ body {
     .bind-row > span {
         grid-column: 1 / -1;
     }
+}
 
+.watch-together-card {
+    cursor: pointer;
+    border-color: color-mix(in srgb, var(--accent) 45%, var(--surface-0));
+}
+
+.watch-together-card:hover {
+    border-color: var(--accent);
+}
+
+.wt-status-row {
+    display: flex;
+    align-items: center;
+    gap: 0.65rem;
+    flex-wrap: wrap;
+}
+
+.wt-pin-display {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    padding: 0.75rem 0.9rem;
+    background: var(--bg-base);
+}
+
+.wt-pin-meta {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45rem;
+    color: var(--text-sub);
+    font-size: 0.9rem;
+}
+
+.wt-pin-code {
+    font-size: 1.25rem;
+    font-weight: 700;
+    letter-spacing: 0.22em;
+    color: var(--accent);
+}
+
+.pin-modal-form {
+    display: grid;
+    gap: 0.85rem;
+}
+
+.pin-code-input {
+    text-align: center;
+    font-size: 1.25rem;
+    font-weight: 700;
+    letter-spacing: 0.25em;
+    text-transform: uppercase;
 }

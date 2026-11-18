@@ -4,11 +4,13 @@ mod media;
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, ensure};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use miiru_shared::{
     clean_anime_title, normalize_anime_group_key, parse_episode_number,
     mining::{
         AnkiWord, CardKind, FieldMapping, LatestAnkiNoteResponse, MiningCaptureRequest,
         MiningCaptureResponse, MiningCatalog, MiningCatalogRequest, MiningField, MiningSettings,
+        MiningStealResponse, SharedMinedCard,
     },
     AppSettings,
 };
@@ -133,6 +135,7 @@ pub async fn update_latest(
         );
     }
 
+    let mut captured_source: Option<String> = None;
     let mut values = Vec::new();
     for &(&kind, mapping) in &mappings {
         if !req.refresh_leech_media && !can_write(&note, mapping) {
@@ -156,6 +159,13 @@ pub async fn update_latest(
             MiningField::Sentence if !req.sentence.trim().is_empty() => {
                 FieldValue::Text(escape_html(&req.sentence).replace('\n', "<br>"))
             }
+            MiningField::SentenceTranslation => {
+                // Placeholder field: leave blank for now until translation backend is added.
+                if note.fields[&mapping.field].value.trim().is_empty() {
+                    continue;
+                }
+                FieldValue::Text(String::new())
+            }
             MiningField::Word => {
                 let Some(word) = req.word.as_deref().map(str::trim).filter(|w| !w.is_empty())
                 else {
@@ -165,6 +175,7 @@ pub async fn update_latest(
             }
             MiningField::Source => {
                 let link = streams.source_link(&stream.info_hash, req.file_id, req.screenshot_ms);
+                captured_source = Some(link.clone());
                 FieldValue::Text(format!(
                     "<a href=\"{}\">{}</a>",
                     escape_html(&link),
@@ -176,11 +187,13 @@ pub async fn update_latest(
         values.push((mapping, value));
     }
 
+    let mut captured_audio: Option<(String, String)> = None;
+    let mut captured_screenshot: Option<(String, String, String)> = None;
     let mut fields = BTreeMap::new();
-    if !values.is_empty() {
+    let latest_note_snapshot = if !values.is_empty() {
         // Anki or Yomitan may have edited the same note while capture was running.
-        let note = anki.note(note_id).await?;
-        validate_note(&note, &config.model, &mappings)?;
+        let fresh_note = anki.note(note_id).await?;
+        validate_note(&fresh_note, &config.model, &mappings)?;
         let mut prefix = format!("miiru-{note_id}-{}-{}", stream.info_hash, req.file_id);
         if req.refresh_leech_media {
             let now = std::time::SystemTime::now()
@@ -189,13 +202,15 @@ pub async fn update_latest(
             prefix.push_str(&format!("-refresh-{now}"));
         }
         for (mapping, value) in values {
-            if !req.refresh_leech_media && !can_write(&note, mapping) {
+            if !req.refresh_leech_media && !can_write(&fresh_note, mapping) {
                 continue;
             }
             let html = match value {
                 FieldValue::Image(bytes, format) => {
                     let filename = format!("{prefix}-{}.{}", req.screenshot_ms, format);
                     let stored = anki.store_media(filename, &bytes).await?;
+                    captured_screenshot =
+                        Some((stored.clone(), STANDARD.encode(&bytes), format.to_string()));
                     format!("<img src=\"{}\">", escape_html(&stored))
                 }
                 FieldValue::Audio(bytes) => {
@@ -206,13 +221,17 @@ pub async fn update_latest(
                     let filename =
                         format!("{prefix}-{}-{}-{padding}.mp3", req.start_ms, req.end_ms);
                     let stored = anki.store_media(filename, &bytes).await?;
+                    captured_audio = Some((stored.clone(), STANDARD.encode(&bytes)));
                     format!("[sound:{stored}]")
                 }
                 FieldValue::Text(text) => text,
             };
             fields.insert(mapping.field.clone(), html);
         }
-    }
+        fresh_note
+    } else {
+        note
+    };
 
     let updated_fields = fields.len();
     if updated_fields > 0 {
@@ -221,7 +240,7 @@ pub async fn update_latest(
 
     let (word, reading) = extract_word_and_reading_from_note(
         req.word.as_deref(),
-        &note.fields,
+        &latest_note_snapshot.fields,
         config,
         &req.sentence,
         note_id,
@@ -292,10 +311,53 @@ pub async fn update_latest(
         }
     };
 
+    let extra_fields: BTreeMap<String, String> = latest_note_snapshot
+        .fields
+        .iter()
+        .filter(|(_, f)| {
+            let trimmed = f.value.trim();
+            !trimmed.is_empty() && !trimmed.starts_with("[sound:") && !trimmed.starts_with("<img")
+        })
+        .map(|(k, f)| (k.clone(), f.value.clone()))
+        .collect();
+
+    let (audio_filename, audio_base64) = match captured_audio {
+        Some((name, b64)) => (Some(name), Some(b64)),
+        None => (None, None),
+    };
+    let (screenshot_filename, screenshot_base64, screenshot_format) = match captured_screenshot {
+        Some((name, b64, fmt)) => (Some(name), Some(b64), Some(fmt)),
+        None => (None, None, None),
+    };
+
+    let shared_card = Some(SharedMinedCard {
+        word,
+        reading,
+        sentence: req.sentence.trim().to_string(),
+        sentence_translation: None,
+        audio_filename,
+        audio_base64,
+        screenshot_filename,
+        screenshot_base64,
+        screenshot_format,
+        source: captured_source,
+        speaker,
+        anime_title,
+        torrent_title: stream.name,
+        info_hash: stream.info_hash,
+        file_id: req.file_id,
+        file_name: file.name.clone(),
+        episode_number,
+        timestamp_ms: req.screenshot_ms,
+        tags,
+        extra_fields,
+    });
+
     Ok(MiningCaptureResponse {
         note_id,
         updated_fields,
         mined_word,
+        shared_card,
     })
 }
 
@@ -455,6 +517,7 @@ fn extract_word_and_reading_from_note(
     if word.is_none() {
         let excluded: BTreeSet<&str> = [
             MiningField::Sentence,
+            MiningField::SentenceTranslation,
             MiningField::Audio,
             MiningField::Screenshot,
             MiningField::Source,
@@ -617,4 +680,400 @@ pub async fn deck_words(http: &reqwest::Client, settings: &AppSettings) -> Resul
         }
     }
     Ok(words)
+}
+
+/// Copy a shared Watch Together card directly into the user's configured Anki deck & note type.
+pub async fn steal_card(
+    db: &Database,
+    http: &reqwest::Client,
+    settings: &AppSettings,
+    card: SharedMinedCard,
+) -> Result<MiningStealResponse> {
+    let config = &settings.mining;
+    ensure!(
+        !config.deck.is_empty() && !config.model.is_empty(),
+        "Choose a deck and note type in Settings → Mining."
+    );
+    let target_word = card.word.trim().to_string();
+    ensure!(!target_word.is_empty(), "Cannot steal a card with an empty word.");
+
+    let anki = AnkiConnect::new(http, &settings.general.ankiconnect_url)?;
+    let model_fields = anki.model_field_names(&config.model).await?;
+    ensure!(
+        !model_fields.is_empty(),
+        "Anki note type \"{}\" has no fields.",
+        config.model
+    );
+
+    // Check whether the configured deck already contains this word.
+    let already_in_deck = match deck_words(http, settings).await {
+        Ok(existing) => existing
+            .into_iter()
+            .any(|w| w.word.eq_ignore_ascii_case(&target_word)),
+        Err(_) => false,
+    };
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let prefix = format!("miiru-steal-{now_ms}");
+
+    let mut fields: BTreeMap<String, String> = model_fields
+        .iter()
+        .map(|name| (name.clone(), String::new()))
+        .collect();
+
+    // Carry over compatible non-media extra fields (e.g. definitions / pitch / reading) first,
+    // then overwrite with Miiru's configured mappings.
+    for (k, v) in &card.extra_fields {
+        if let Some(slot) = fields.get_mut(k) {
+            *slot = v.clone();
+        }
+    }
+
+    if let Some(reading) = card.reading.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
+        for candidate in ["reading", "furigana", "hiragana", "kana", "読み", "ふりがな"] {
+            if let Some((_, slot)) = fields
+                .iter_mut()
+                .find(|(k, _)| k.trim().eq_ignore_ascii_case(candidate))
+            {
+                if slot.trim().is_empty() {
+                    *slot = escape_html(reading);
+                }
+                break;
+            }
+        }
+    }
+
+    if let Some(word_map) = config.fields.get(&MiningField::Word).filter(|m| !m.field.is_empty()) {
+        if let Some(slot) = fields.get_mut(&word_map.field) {
+            *slot = escape_html(&target_word);
+        }
+    } else if let Some((_, slot)) = fields
+        .iter_mut()
+        .find(|(k, _)| {
+            matches!(
+                k.trim().to_ascii_lowercase().as_str(),
+                "expression" | "word" | "vocab" | "vocabulary" | "term" | "target" | "front" | "kanji" | "単語" | "表現" | "見出し"
+            )
+        })
+    {
+        if slot.trim().is_empty() {
+            *slot = escape_html(&target_word);
+        }
+    }
+
+    if let Some(sent_map) = config
+        .fields
+        .get(&MiningField::Sentence)
+        .filter(|m| !m.field.is_empty())
+        && !card.sentence.trim().is_empty()
+    {
+        if let Some(slot) = fields.get_mut(&sent_map.field) {
+            *slot = escape_html(&card.sentence).replace('\n', "<br>");
+        }
+    }
+
+    if let Some(trans_map) = config
+        .fields
+        .get(&MiningField::SentenceTranslation)
+        .filter(|m| !m.field.is_empty())
+    {
+        if let Some(slot) = fields.get_mut(&trans_map.field) {
+            *slot = card
+                .sentence_translation
+                .as_deref()
+                .map(|t| escape_html(t).replace('\n', "<br>"))
+                .unwrap_or_default();
+        }
+    }
+
+    if let Some(src_map) = config
+        .fields
+        .get(&MiningField::Source)
+        .filter(|m| !m.field.is_empty())
+    {
+        if let Some(link) = card.source.as_deref().filter(|s| !s.trim().is_empty()) {
+            if let Some(slot) = fields.get_mut(&src_map.field) {
+                *slot = format!(
+                    "<a href=\"{}\">{}</a>",
+                    escape_html(link),
+                    escape_html(link)
+                );
+            }
+        }
+    }
+
+    if let (Some(img_map), Some(img_b64)) = (
+        config
+            .fields
+            .get(&MiningField::Screenshot)
+            .filter(|m| !m.field.is_empty()),
+        card.screenshot_base64.as_deref(),
+    ) {
+        if let Ok(bytes) = STANDARD.decode(img_b64) {
+            let ext = card
+                .screenshot_format
+                .as_deref()
+                .unwrap_or("webp");
+            let filename = format!("{prefix}-shot.{ext}");
+            let stored = anki.store_media(filename, &bytes).await?;
+            if let Some(slot) = fields.get_mut(&img_map.field) {
+                *slot = format!("<img src=\"{}\">", escape_html(&stored));
+            }
+        }
+    }
+
+    if let (Some(audio_map), Some(audio_b64)) = (
+        config
+            .fields
+            .get(&MiningField::Audio)
+            .filter(|m| !m.field.is_empty()),
+        card.audio_base64.as_deref(),
+    ) {
+        if let Ok(bytes) = STANDARD.decode(audio_b64) {
+            let filename = format!("{prefix}-audio.mp3");
+            let stored = anki.store_media(filename, &bytes).await?;
+            if let Some(slot) = fields.get_mut(&audio_map.field) {
+                *slot = format!("[sound:{stored}]");
+            }
+        }
+    }
+
+    // Ensure the first field on the note type is populated so AnkiConnect addNote accepts it.
+    if let Some(first_field) = model_fields.first() {
+        if fields
+            .get(first_field)
+            .is_some_and(|v| v.trim().is_empty())
+        {
+            fields.insert(first_field.clone(), escape_html(&target_word));
+        }
+    }
+
+    let mut tags = card.tags.clone();
+    tags.push("miiru::stolen".to_string());
+    if already_in_deck {
+        tags.push("miiru::already_in_deck".to_string());
+    }
+
+    let note_id = anki
+        .add_note(&config.deck, &config.model, fields, tags)
+        .await?;
+
+    let raw_title = if card.torrent_title.trim().is_empty() {
+        card.anime_title.clone()
+    } else {
+        card.torrent_title.clone()
+    };
+    let anime_key = normalize_anime_group_key(&raw_title);
+    let anime_title = if card.anime_title.trim().is_empty() {
+        clean_anime_title(&raw_title)
+    } else {
+        card.anime_title.clone()
+    };
+    let mined_word = match db.record_mined_word(
+        None,
+        &anime_key,
+        &anime_title,
+        &card.info_hash,
+        card.file_id,
+        &card.file_name,
+        card.episode_number,
+        note_id,
+        &target_word,
+        card.reading.as_deref(),
+        card.sentence.trim(),
+        card.timestamp_ms,
+    ) {
+        Ok(rec) => Some(rec),
+        Err(err) => {
+            tracing::warn!(note_id, error = %err, "Failed persisting stolen word history");
+            None
+        }
+    };
+
+    Ok(MiningStealResponse {
+        note_id,
+        word: target_word,
+        deck: config.deck.clone(),
+        already_in_deck,
+        mined_word,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn steal_card_checks_deck_duplicates_leaves_translation_blank_and_stores_media() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured_actions = Arc::new(parking_lot::Mutex::new(Vec::<serde_json::Value>::new()));
+        let actions_srv = captured_actions.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let actions_ref = actions_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    loop {
+                        let n = stream.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let hdr = String::from_utf8_lossy(&buf[..hdr_end]);
+                            let content_len: usize = hdr
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            if buf.len() >= hdr_end + 4 + content_len {
+                                let body_bytes = &buf[hdr_end + 4..hdr_end + 4 + content_len];
+                                let req: serde_json::Value =
+                                    serde_json::from_slice(body_bytes).unwrap();
+                                actions_ref.lock().push(req.clone());
+                                let result = match req["action"].as_str().unwrap_or("") {
+                                    "modelFieldNames" => json!(["Word", "Reading", "Sentence", "Translation", "Audio", "Image"]),
+                                    "findNotes" => json!([101u64]),
+                                    "notesInfo" => json!([{
+                                        "noteId": 101u64,
+                                        "modelName": "Lapis",
+                                        "cards": [201u64],
+                                        "tags": [],
+                                        "fields": {
+                                            "Word": { "value": "覚悟" },
+                                            "Reading": { "value": "かくご" },
+                                            "Sentence": { "value": "" },
+                                            "Translation": { "value": "" },
+                                            "Audio": { "value": "" },
+                                            "Image": { "value": "" }
+                                        }
+                                    }]),
+                                    "cardsInfo" => json!([{
+                                        "note": 101u64,
+                                        "deckName": "Japanese",
+                                        "type": 2,
+                                        "interval": 30,
+                                        "lapses": 0
+                                    }]),
+                                    "storeMediaFile" => json!(req["params"]["filename"]),
+                                    "addNote" => json!(555u64),
+                                    _ => json!(null),
+                                };
+                                let resp_body =
+                                    serde_json::to_vec(&json!({ "result": result, "error": null }))
+                                        .unwrap();
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    resp_body.len()
+                                );
+                                let _ = stream.write_all(resp.as_bytes()).await;
+                                let _ = stream.write_all(&resp_body).await;
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let db = Database::open_in_memory().unwrap();
+        let mut settings = AppSettings::default();
+        settings.general.ankiconnect_url = format!("http://{addr}");
+        settings.mining.deck = "Japanese".into();
+        settings.mining.model = "Lapis".into();
+        settings.mining.fields.insert(
+            MiningField::Word,
+            FieldMapping {
+                field: "Word".into(),
+                overwrite: true,
+            },
+        );
+        settings.mining.fields.insert(
+            MiningField::Sentence,
+            FieldMapping {
+                field: "Sentence".into(),
+                overwrite: true,
+            },
+        );
+        settings.mining.fields.insert(
+            MiningField::SentenceTranslation,
+            FieldMapping {
+                field: "Translation".into(),
+                overwrite: true,
+            },
+        );
+        settings.mining.fields.insert(
+            MiningField::Audio,
+            FieldMapping {
+                field: "Audio".into(),
+                overwrite: true,
+            },
+        );
+        settings.mining.fields.insert(
+            MiningField::Screenshot,
+            FieldMapping {
+                field: "Image".into(),
+                overwrite: true,
+            },
+        );
+
+        let http = reqwest::Client::new();
+        let card = SharedMinedCard {
+            word: "覚悟".into(),
+            reading: Some("かくご".into()),
+            sentence: "覚悟はできている。".into(),
+            sentence_translation: None,
+            audio_filename: Some("clip.mp3".into()),
+            audio_base64: Some(STANDARD.encode(b"fake-mp3-bytes")),
+            screenshot_filename: Some("shot.webp".into()),
+            screenshot_base64: Some(STANDARD.encode(b"fake-webp-bytes")),
+            screenshot_format: Some("webp".into()),
+            source: Some("http://127.0.0.1:3000/?t=1000".into()),
+            speaker: None,
+            anime_title: "Sample Series".into(),
+            torrent_title: "[Sample] Sample Series - 01".into(),
+            info_hash: "0123456789abcdef0123456789abcdef01234567".into(),
+            file_id: 0,
+            file_name: "Episode 01.mkv".into(),
+            episode_number: Some(1),
+            timestamp_ms: 1000,
+            tags: vec!["Title::Sample_Series".into()],
+            extra_fields: BTreeMap::new(),
+        };
+
+        let res = steal_card(&db, &http, &settings, card).await.unwrap();
+        assert_eq!(res.note_id, 555);
+        assert!(res.already_in_deck);
+        assert_eq!(res.word, "覚悟");
+
+        let actions = captured_actions.lock().clone();
+        let add_note = actions
+            .iter()
+            .find(|a| a["action"] == "addNote")
+            .expect("addNote called");
+        let fields = &add_note["params"]["note"]["fields"];
+        assert_eq!(fields["Word"], "覚悟");
+        assert_eq!(fields["Sentence"], "覚悟はできている。");
+        assert_eq!(fields["Translation"], "");
+        assert!(fields["Audio"].as_str().unwrap().starts_with("[sound:"));
+        assert!(fields["Image"].as_str().unwrap().starts_with("<img src="));
+        let tags: Vec<String> = serde_json::from_value(add_note["params"]["note"]["tags"].clone()).unwrap();
+        assert!(tags.contains(&"miiru::already_in_deck".to_string()));
+        assert!(tags.contains(&"miiru::stolen".to_string()));
+    }
 }
