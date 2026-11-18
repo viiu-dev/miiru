@@ -1,7 +1,10 @@
+pub mod offline;
 pub mod storage;
 
 use std::{
+    collections::{BTreeMap, BTreeSet},
     io::SeekFrom,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU16, Ordering},
         Arc,
@@ -22,8 +25,8 @@ use librqbit::{
     Session, SessionOptions,
 };
 use miiru_shared::{
-    subtitles::parse_subtitle_content, ActiveStreamInfo, EmbeddedSubtitleInfo,
-    EmbeddedSubtitlesResponse, StreamFileEntry,
+    ActiveStreamInfo, EmbeddedSubtitleInfo, EmbeddedSubtitlesResponse, StreamFileEntry,
+    episode::Chapter, subtitles::parse_subtitle_content,
 };
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt};
@@ -35,10 +38,13 @@ pub struct StreamManager {
     session: Arc<Session>,
     storage_factory: EphemeralStreamStorageFactory,
     server_port: AtomicU16,
+    pub downloads: offline::Downloads,
+    media: parking_lot::Mutex<BTreeMap<(String, usize), Arc<tokio::sync::OnceCell<MediaProbe>>>>,
+    pending_stop: tokio::sync::Mutex<BTreeSet<usize>>,
 }
 
 impl StreamManager {
-    pub async fn new(cache_mb: u64) -> Result<Self> {
+    pub async fn new(cache_mb: u64, offline_index: PathBuf) -> Result<Self> {
         let spill_dir = std::env::temp_dir().join("miiru-stream-cache");
         // Clean up any stale spill files from previous crashed runs
         if spill_dir.exists() {
@@ -69,6 +75,9 @@ impl StreamManager {
             session,
             storage_factory,
             server_port: AtomicU16::new(3000),
+            downloads: offline::Downloads::new(offline_index),
+            media: Default::default(),
+            pending_stop: Default::default(),
         })
     }
 
@@ -112,23 +121,65 @@ impl StreamManager {
         };
 
         handle.wait_until_initialized().await?;
+        let mut pending = self.pending_stop.lock().await;
+        anyhow::ensure!(
+            self.session.get(TorrentIdOrHash::Id(handle.id())).is_some(),
+            "The stream stopped while opening. Try opening the torrent again."
+        );
+        pending.remove(&handle.id());
         build_stream_info(&handle, preferred_file_id)
     }
 
     pub fn get_status(&self, torrent_id: usize) -> Result<ActiveStreamInfo> {
-        let handle = self
-            .session
+        if let Some(hash) = self.downloads.hash_for_id(torrent_id) {
+            return self
+                .downloads
+                .stream(&hash, None)
+                .context("Offline episode unavailable");
+        }
+        build_stream_info(&self.torrent_handle(torrent_id)?, None)
+    }
+
+    fn torrent_handle(&self, torrent_id: usize) -> Result<Arc<ManagedTorrent>> {
+        self.session
             .get(TorrentIdOrHash::Id(torrent_id))
-            .context("torrent stream not found")?;
-        build_stream_info(&handle, None)
+            .context("torrent stream not found")
+    }
+
+    pub fn torrent_hash(&self, torrent_id: usize) -> Result<String> {
+        if let Some(hash) = self.downloads.hash_for_id(torrent_id) {
+            return Ok(hash);
+        }
+        Ok(self.torrent_handle(torrent_id)?.info_hash().as_string())
     }
 
     pub async fn stop_stream(&self, torrent_id: usize) -> Result<()> {
+        if self.downloads.hash_for_id(torrent_id).is_some() {
+            return Ok(());
+        }
+        let mut pending = self.pending_stop.lock().await;
+        if self.downloads.busy(torrent_id) {
+            pending.insert(torrent_id);
+            return Ok(());
+        }
+        pending.remove(&torrent_id);
+        self.delete_torrent(torrent_id).await
+    }
+
+    async fn finish_download(&self, torrent_id: usize) {
+        let mut pending = self.pending_stop.lock().await;
+        if !self.downloads.busy(torrent_id) && pending.remove(&torrent_id) {
+            if let Err(err) = self.delete_torrent(torrent_id).await {
+                tracing::warn!(error = %err, "Could not stop stream after download");
+            }
+        }
+    }
+
+    async fn delete_torrent(&self, torrent_id: usize) -> Result<()> {
         self.session
             .delete(TorrentIdOrHash::Id(torrent_id), false)
             .await
-            .context("stopping torrent stream")?;
-        Ok(())
+            .context("stopping torrent stream")
     }
 
     pub async fn serve_http_range(
@@ -137,22 +188,37 @@ impl StreamManager {
         file_id: usize,
         req_headers: &HeaderMap,
     ) -> Result<Response> {
-        let handle = self
-            .session
-            .get(TorrentIdOrHash::Id(torrent_id))
-            .context("torrent not found")?;
-
-        if handle.is_paused() {
-            let _ = self.session.unpause(&handle).await;
+        let hash = self.torrent_hash(torrent_id)?;
+        if let Some(path) = self.downloads.file(&hash, file_id) {
+            let file = tokio::fs::File::open(&path).await?;
+            let length = file.metadata().await?.len();
+            return Self::serve_file(file, length, video_mime(&path), req_headers).await;
         }
-
-        let mut file_stream = handle
-            .clone()
+        let handle = self.torrent_handle(torrent_id)?;
+        if handle.is_paused() {
+            self.session.unpause(&handle).await?;
+        }
+        let mime = handle
+            .with_metadata(|m| {
+                m.file_infos
+                    .get(file_id)
+                    .map(|fi| video_mime(&fi.relative_filename))
+            })?
+            .unwrap_or("application/octet-stream");
+        let stream = handle
             .stream(file_id)
             .await
             .context("opening torrent file stream")?;
-        let total_len = file_stream.len();
+        let length = stream.len();
+        Self::serve_file(stream, length, mime, req_headers).await
+    }
 
+    async fn serve_file<T: AsyncRead + tokio::io::AsyncSeek + Send + Unpin + 'static>(
+        mut file_stream: T,
+        total_len: u64,
+        mime: &'static str,
+        req_headers: &HeaderMap,
+    ) -> Result<Response> {
         let mut out_headers = HeaderMap::new();
         out_headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
         out_headers.insert(
@@ -160,7 +226,6 @@ impl StreamManager {
             HeaderValue::from_static("no-store"),
         );
 
-        let mime = guess_file_mime(&handle, file_id);
         if let Ok(val) = HeaderValue::from_str(mime) {
             out_headers.insert(header::CONTENT_TYPE, val);
         }
@@ -171,11 +236,11 @@ impl StreamManager {
             .and_then(|v| v.strip_prefix("bytes="))
             .and_then(|v| v.split_once('-'))
             .and_then(|(start, end)| {
-                let start = if start.is_empty() {
-                    return None;
-                } else {
-                    start.parse::<u64>().ok()?
-                };
+                if start.is_empty() {
+                    let suffix = end.parse::<u64>().ok()?;
+                    return Some((total_len.saturating_sub(suffix), total_len));
+                }
+                let start = start.parse::<u64>().ok()?;
                 let end_exclusive = if end.is_empty() {
                     total_len
                 } else {
@@ -228,6 +293,61 @@ impl StreamManager {
         format!("http://127.0.0.1:{port}/api/stream/{torrent_id}/{file_id}")
     }
 
+    pub fn source_link(&self, info_hash: &str, file_id: usize, timestamp_ms: u64) -> String {
+        let port = self.server_port.load(Ordering::Relaxed);
+        format!("http://127.0.0.1:{port}/?torrent={info_hash}&file={file_id}&t={timestamp_ms}")
+    }
+
+    pub async fn chapters(&self, torrent_id: usize, file_id: usize) -> Result<Vec<Chapter>> {
+        Ok(self.probe_media(torrent_id, file_id).await?.chapters)
+    }
+
+    pub async fn embedded_tracks(
+        &self,
+        torrent_id: usize,
+        file_id: usize,
+    ) -> Result<Vec<EmbeddedSubtitleInfo>> {
+        Ok(self.probe_media(torrent_id, file_id).await?.subtitles)
+    }
+
+    async fn probe_media(&self, torrent_id: usize, file_id: usize) -> Result<MediaProbe> {
+        let key = (self.torrent_hash(torrent_id)?, file_id);
+        let slot = {
+            let mut cache = self.media.lock();
+            if cache.len() >= 256 && !cache.contains_key(&key) {
+                cache.clear();
+            }
+            cache.entry(key).or_default().clone()
+        };
+        let media = slot
+            .get_or_try_init(|| async {
+                let url = self.file_url(torrent_id, file_id);
+                let output = tokio::time::timeout(
+                    Duration::from_secs(18),
+                    tokio::process::Command::new("ffprobe")
+                        .kill_on_drop(true)
+                        .args([
+                            "-v",
+                            "error",
+                            "-of",
+                            "json",
+                            "-show_chapters",
+                            "-show_streams",
+                            "-select_streams",
+                            "s",
+                            &url,
+                        ])
+                        .output(),
+                )
+                .await
+                .context("Media metadata scan timed out")??;
+                anyhow::ensure!(output.status.success(), "Could not read media metadata");
+                MediaProbe::parse(&output.stdout)
+            })
+            .await?;
+        Ok(media.clone())
+    }
+
     pub async fn extract_embedded_subtitles(
         &self,
         torrent_id: usize,
@@ -236,64 +356,7 @@ impl StreamManager {
         strip_ass_tags: bool,
     ) -> Result<EmbeddedSubtitlesResponse> {
         let stream_url = self.file_url(torrent_id, file_id);
-
-        let probe_out = tokio::time::timeout(
-            Duration::from_secs(15),
-            tokio::process::Command::new("ffprobe")
-                .args([
-                    "-v",
-                    "quiet",
-                    "-print_format",
-                    "json",
-                    "-show_streams",
-                    "-select_streams",
-                    "s",
-                    &stream_url,
-                ])
-                .output(),
-        )
-        .await
-        .context("ffprobe timed out probing torrent stream")?
-        .context("failed running ffprobe")?;
-
-        if !probe_out.status.success() {
-            return Ok(EmbeddedSubtitlesResponse {
-                available_tracks: Vec::new(),
-                loaded_track: None,
-            });
-        }
-
-        #[derive(Deserialize)]
-        struct ProbeTags {
-            language: Option<String>,
-            title: Option<String>,
-        }
-        #[derive(Deserialize)]
-        struct ProbeStream {
-            index: usize,
-            codec_name: Option<String>,
-            tags: Option<ProbeTags>,
-        }
-        #[derive(Deserialize)]
-        struct ProbeRoot {
-            #[serde(default)]
-            streams: Vec<ProbeStream>,
-        }
-
-        let parsed: ProbeRoot = serde_json::from_slice(&probe_out.stdout).unwrap_or(ProbeRoot {
-            streams: Vec::new(),
-        });
-
-        let available_tracks: Vec<EmbeddedSubtitleInfo> = parsed
-            .streams
-            .into_iter()
-            .map(|s| EmbeddedSubtitleInfo {
-                stream_index: s.index,
-                language: s.tags.as_ref().and_then(|t| t.language.clone()),
-                title: s.tags.as_ref().and_then(|t| t.title.clone()),
-                codec: s.codec_name.unwrap_or_else(|| "unknown".into()),
-            })
-            .collect();
+        let available_tracks = self.embedded_tracks(torrent_id, file_id).await?;
 
         let target_track = if let Some(idx) = requested_stream_idx {
             available_tracks.iter().find(|t| t.stream_index == idx)
@@ -312,9 +375,15 @@ impl StreamManager {
 
         let loaded_track = if let Some(track_info) = target_track {
             let map_arg = format!("0:{}", track_info.stream_index);
+            let subtitle_format = if matches!(track_info.codec.as_str(), "ass" | "ssa") {
+                "ass"
+            } else {
+                "srt"
+            };
             let extract_out = tokio::time::timeout(
                 Duration::from_secs(25),
                 tokio::process::Command::new("ffmpeg")
+                    .kill_on_drop(true)
                     .args([
                         "-v",
                         "quiet",
@@ -323,7 +392,7 @@ impl StreamManager {
                         "-map",
                         &map_arg,
                         "-f",
-                        "srt",
+                        subtitle_format,
                         "pipe:1",
                     ])
                     .output(),
@@ -343,7 +412,7 @@ impl StreamManager {
                     format!("embedded-{}", track_info.stream_index),
                     label,
                     track_info.language.clone(),
-                    "embedded.srt",
+                    &format!("embedded.{subtitle_format}"),
                     &text,
                     strip_ass_tags,
                 ))
@@ -359,6 +428,82 @@ impl StreamManager {
             loaded_track,
         })
     }
+}
+
+#[derive(Clone)]
+struct MediaProbe {
+    chapters: Vec<Chapter>,
+    subtitles: Vec<EmbeddedSubtitleInfo>,
+}
+
+impl MediaProbe {
+    fn parse(json: &[u8]) -> Result<Self> {
+        #[derive(Deserialize)]
+        struct ProbeChapter {
+            start_time: String,
+            end_time: String,
+            #[serde(default)]
+            tags: BTreeMap<String, String>,
+        }
+        #[derive(Deserialize)]
+        struct ProbeStream {
+            index: usize,
+            codec_name: Option<String>,
+            #[serde(default)]
+            tags: BTreeMap<String, String>,
+        }
+        #[derive(Deserialize)]
+        struct Probe {
+            #[serde(default)]
+            chapters: Vec<ProbeChapter>,
+            #[serde(default)]
+            streams: Vec<ProbeStream>,
+        }
+        let parsed: Probe = serde_json::from_slice(json)?;
+        let parse_ms = |raw: &str| {
+            raw.parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .map(|v| (v * 1000.0).round() as u64)
+        };
+        let chapters = parsed
+            .chapters
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, entry)| {
+                let start_ms = parse_ms(&entry.start_time)?;
+                let end_ms = parse_ms(&entry.end_time)?;
+                let title = metadata_tag(&entry.tags, "title")
+                    .unwrap_or_else(|| format!("Chapter {}", i + 1));
+                (start_ms < end_ms).then_some(Chapter {
+                    start_ms,
+                    end_ms,
+                    title,
+                })
+            })
+            .collect();
+        let subtitles = parsed
+            .streams
+            .into_iter()
+            .map(|entry| EmbeddedSubtitleInfo {
+                stream_index: entry.index,
+                language: metadata_tag(&entry.tags, "language"),
+                title: metadata_tag(&entry.tags, "title")
+                    .or_else(|| metadata_tag(&entry.tags, "name")),
+                codec: entry.codec_name.unwrap_or_else(|| "unknown".into()),
+            })
+            .collect();
+        Ok(Self {
+            chapters,
+            subtitles,
+        })
+    }
+}
+
+fn metadata_tag(tags: &BTreeMap<String, String>, name: &str) -> Option<String> {
+    tags.iter()
+        .find(|(key, value)| key.eq_ignore_ascii_case(name) && !value.is_empty())
+        .map(|(_, value)| value.clone())
 }
 
 fn is_text_sub_codec(codec: &str) -> bool {
@@ -434,18 +579,11 @@ fn build_stream_info(
     })
 }
 
-fn guess_file_mime(handle: &Arc<ManagedTorrent>, file_id: usize) -> &'static str {
-    let ext = handle
-        .with_metadata(|m| {
-            m.file_infos
-                .get(file_id)
-                .and_then(|fi| fi.relative_filename.extension())
-                .and_then(|e| e.to_str())
-                .map(|e| e.to_ascii_lowercase())
-        })
-        .ok()
-        .flatten();
-
+fn video_mime(path: &Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase);
     match ext.as_deref() {
         Some("mp4") | Some("m4v") => "video/mp4",
         Some("webm") => "video/webm",

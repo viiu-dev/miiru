@@ -1,3 +1,8 @@
+mod analysis;
+mod downloads;
+mod notice;
+mod pip;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
@@ -9,21 +14,22 @@ use std::{
 use gloo_timers::future::TimeoutFuture;
 use leptos::{html, prelude::*};
 use miiru_shared::{
-    active_secondary_cues_for_time, clean_anime_title, compute_auto_playback_rate, format_bytes,
+    AppSettings, AutoPauseCueState, BookmarkedCueRecord, CreateBookmarkRequest, EmbeddedSubtitleInfo,
+    FavouriteRecord, JimakuEntry, JimakuFile, MinedWordRecord, PlaybackHeartbeat, SubtitleArchiveEntry,
+    UpsertFavouriteRequest, WatchSessionRecord, active_secondary_cues_for_time, binds::Action,
+    clean_anime_title, compute_auto_playback_rate, episode::{Chapter, EpisodeSubtitles}, format_bytes,
     group_torrent_videos, is_archive_filename,
-    mining::MiningCaptureRequest,
+    mining::{AnkiWord, CardKind, MiningCaptureRequest, MiningField},
     normalize_anime_group_key, parse_episode_number, parse_season_number, rank_jimaku_entries,
     rank_jimaku_files_with_season, step_auto_pause_at_cue_end,
-    subtitles::{
-        detect_op_ed_segments_for_duration, parse_subtitle_content, SkipKind, SubtitleCue,
-        SubtitleTrack,
-    },
-    suggest_anime_search_queries, AppSettings, AutoPauseCueState, BookmarkedCueRecord,
-    CreateBookmarkRequest, EmbeddedSubtitleInfo, FavouriteRecord, JimakuEntry, JimakuFile,
-    MinedWordRecord, PlaybackHeartbeat, SubtitleArchiveEntry, UpsertFavouriteRequest,
-    WatchSessionRecord,
+    subtitles::{SkipKind, SkipSegment, SubtitleCue, SubtitleTrack, detect_op_ed_segments_for_duration, parse_subtitle_content},
+    suggest_anime_search_queries,
 };
-use wasm_bindgen::{closure::Closure, JsCast};
+use analysis::{EpisodeStatistics, WordSegmenter, highlight_index, render_highlighted_text};
+use downloads::EpisodeDownload;
+use notice::{Notice, NoticeAction, Notices, PlayerNotice};
+use pip::SubtitlePip;
+use wasm_bindgen::{JsCast, closure::Closure};
 use web_sys::{FileReader, HtmlElement, HtmlInputElement};
 
 use crate::{
@@ -57,83 +63,6 @@ fn format_speed_pill(rate: f64) -> String {
     let formatted = format!("{rate:.2}");
     let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
     format!("{trimmed}x")
-}
-
-fn build_known_word_index(words: Vec<String>) -> Arc<BTreeMap<char, Vec<String>>> {
-    let mut grouped: BTreeMap<char, BTreeSet<String>> = BTreeMap::new();
-    for w in words {
-        let trimmed = w.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Some(first) = trimmed.chars().next() {
-            grouped.entry(first).or_default().insert(trimmed.to_string());
-        }
-    }
-    let mut index = BTreeMap::new();
-    for (ch, set) in grouped {
-        let mut bucket: Vec<String> = set.into_iter().collect();
-        bucket.sort_unstable_by(|a, b| b.chars().count().cmp(&a.chars().count()).then_with(|| a.cmp(b)));
-        index.insert(ch, bucket);
-    }
-    Arc::new(index)
-}
-
-fn split_known_segments(text: &str, index: &BTreeMap<char, Vec<String>>) -> Vec<(String, bool)> {
-    if index.is_empty() || text.is_empty() {
-        return vec![(text.to_string(), false)];
-    }
-    let mut segments = Vec::new();
-    let mut plain = String::new();
-    let mut byte_idx = 0usize;
-
-    while byte_idx < text.len() {
-        let rest = &text[byte_idx..];
-        let Some(ch) = rest.chars().next() else {
-            break;
-        };
-        let mut matched: Option<&str> = None;
-        if let Some(candidates) = index.get(&ch) {
-            for cand in candidates {
-                if rest.starts_with(cand.as_str()) {
-                    matched = Some(cand.as_str());
-                    break;
-                }
-            }
-        }
-        if let Some(hit) = matched {
-            if !plain.is_empty() {
-                segments.push((std::mem::take(&mut plain), false));
-            }
-            segments.push((hit.to_string(), true));
-            byte_idx += hit.len();
-        } else {
-            plain.push(ch);
-            byte_idx += ch.len_utf8();
-        }
-    }
-    if !plain.is_empty() {
-        segments.push((plain, false));
-    }
-    segments
-}
-
-fn render_highlighted_text(text: &str, index: Option<&BTreeMap<char, Vec<String>>>) -> AnyView {
-    let Some(idx) = index.filter(|m| !m.is_empty()) else {
-        return text.to_string().into_any();
-    };
-    let segments = split_known_segments(text, idx);
-    segments
-        .into_iter()
-        .map(|(seg, known)| {
-            if known {
-                view! { <span class="sub-known-word">{seg}</span> }.into_any()
-            } else {
-                view! { <span>{seg}</span> }.into_any()
-            }
-        })
-        .collect_view()
-        .into_any()
 }
 
 fn short_episode_label(name: &str, len_bytes: u64) -> String {
@@ -467,34 +396,101 @@ pub fn PlayerPage(
     let switching_episode = Arc::new(AtomicBool::new(false));
     let dismissed_op_skip = RwSignal::new(false);
     let dismissed_ed_skip = RwSignal::new(false);
-    let known_anki_raw_words = RwSignal::new(Vec::<String>::new());
-    let anki_words_loaded = Arc::new(AtomicBool::new(false));
-    {
-        let anki_words_loaded = anki_words_loaded.clone();
-        Effect::new(move |_| {
-            let enabled = settings.get().mining.highlight_mined_words;
-            if enabled && !anki_words_loaded.swap(true, Ordering::Relaxed) {
-                leptos::task::spawn_local(async move {
-                    if let Ok(words) = api::fetch_known_anki_words().await {
-                        known_anki_raw_words.try_set(words);
-                    }
-                });
+    let download_open = RwSignal::new(false);
+    let notices = Notices::new();
+    let episode = Memo::new(move |_| {
+        stream_info.with(|info| {
+            info.as_ref()
+                .map(|info| (info.torrent_id, selected_file_id.get()))
+        })
+    });
+    let chapters = RwSignal::new(Vec::<Chapter>::new());
+    let needs_chapters = Memo::new(move |_| {
+        settings.with(|s| {
+            s.general.show_chapters
+                || s.general.highlight_op_ed
+                || s.general.auto_skip_opening
+                || s.general.auto_skip_ending
+        })
+    });
+    Effect::new(move |_| {
+        let target = episode.get();
+        chapters.set(Vec::new());
+        if !needs_chapters.get() {
+            return;
+        }
+        let Some((torrent, file)) = target else {
+            return;
+        };
+        leptos::task::spawn_local(async move {
+            if let Ok(value) = api::episode_get(torrent, file, "chapters").await {
+                if episode.try_get_untracked().flatten() == target {
+                    chapters.try_set(value);
+                }
             }
         });
-    }
-    let known_word_index = Memo::new(move |_| -> Arc<BTreeMap<char, Vec<String>>> {
-        if !settings.get().mining.highlight_mined_words {
-            return Arc::new(BTreeMap::new());
-        }
-        let mut all = known_anki_raw_words.get();
-        for w in mined_words.get() {
-            let trimmed = w.word.trim();
-            if !trimmed.is_empty() && trimmed.chars().count() <= 28 {
-                all.push(trimmed.to_string());
-            }
-        }
-        build_known_word_index(all)
     });
+
+    let anki_words = RwSignal::new(Ok::<_, String>(None::<Vec<AnkiWord>>));
+    let deck_refetch = RwSignal::new(0_u64);
+    let deck_query = Memo::new(move |_| {
+        settings.with(|s| {
+            (
+                s.mining.deck.clone(),
+                s.general.ankiconnect_url.clone(),
+                s.mining.fields.get(&MiningField::Word).cloned(),
+            )
+        })
+    });
+    let deck_in_flight = RwSignal::new(false);
+    let fetch_deck = move || {
+        if deck_in_flight.try_get_untracked().unwrap_or(true) {
+            return;
+        }
+        deck_in_flight.try_set(true);
+        let query = deck_query.get_untracked();
+        leptos::task::spawn_local(async move {
+            let result = api::fetch_known_anki_words().await.map(Some);
+            deck_in_flight.try_set(false);
+            if deck_query.try_get_untracked().as_ref() == Some(&query) {
+                anki_words.try_set(result);
+            }
+        });
+    };
+    Effect::new(move |_| {
+        deck_query.track();
+        anki_words.set(Ok(None));
+        fetch_deck();
+        if let Ok(timer) = set_interval_with_handle(fetch_deck, std::time::Duration::from_secs(60))
+        {
+            on_cleanup(move || timer.clear());
+        }
+    });
+    Effect::new(move |_| {
+        if deck_refetch.get() > 0 {
+            fetch_deck();
+        }
+    });
+    let known_word_index = Memo::new(move |_| {
+        let cfg = settings.with(AppSettings::anki_highlights);
+        let local = if cfg.enabled {
+            mined_words.with(|words| words.iter().map(|w| w.word.clone()).collect())
+        } else {
+            Vec::new()
+        };
+        anki_words.with(|state| {
+            highlight_index(
+                state
+                    .as_ref()
+                    .ok()
+                    .and_then(|cards| cards.as_deref())
+                    .unwrap_or_default(),
+                cfg,
+                local,
+            )
+        })
+    });
+    let key_hint = move |action: Action| settings.with(|s| action.tooltip(&s.binds));
 
     // Jimaku search state
     let default_search = initial
@@ -813,12 +809,47 @@ pub fn PlayerPage(
         container_el.set_scroll_top(desired_scroll);
     });
 
-    let detected_skip_segments = Memo::new(move |_| {
+    // Chapter times already use the video clock. Subtitle-derived ranges need the subtitle offset.
+    let subtitle_segments = Memo::new(move |_| {
         let Some(track) = subtitle_track.get() else {
             return Vec::new();
         };
         let dur_ms = (duration.get() * 1000.0).round().max(0.0) as u64;
         detect_op_ed_segments_for_duration(&track, dur_ms)
+    });
+    let detected_skip_segments = Memo::new(move |_| {
+        let mut segments: Vec<_> = chapters.with(|chapters| {
+            chapters
+                .iter()
+                .filter_map(|chapter| {
+                    Some(SkipSegment {
+                        kind: chapter.skip_kind()?,
+                        start_ms: chapter.start_ms,
+                        end_ms: chapter.end_ms,
+                    })
+                })
+                .collect()
+        });
+        let offset = subtitle_offset_ms.get();
+        let has_opening = segments
+            .iter()
+            .any(|segment| segment.kind == SkipKind::Opening);
+        let has_ending = segments
+            .iter()
+            .any(|segment| segment.kind == SkipKind::Ending);
+        for seg in subtitle_segments.get() {
+            if (seg.kind == SkipKind::Opening && has_opening)
+                || (seg.kind == SkipKind::Ending && has_ending)
+            {
+                continue;
+            }
+            segments.push(SkipSegment {
+                kind: seg.kind,
+                start_ms: cue_media_time(seg.start_ms, offset),
+                end_ms: cue_media_time(seg.end_ms, offset),
+            });
+        }
+        segments
     });
 
     // Returns (kind, target_seek_ms, is_fallback_estimate) when an OP/ED skip modal should show on the left
@@ -827,7 +858,6 @@ pub fn PlayerPage(
             return None;
         }
         let now_ms = (current_time.get() * 1000.0).round().max(0.0) as u64;
-        let offset = subtitle_offset_ms.get();
         let dur_ms = (duration.get() * 1000.0).round().max(0.0) as u64;
         let segments = detected_skip_segments.get();
 
@@ -838,8 +868,8 @@ pub fn PlayerPage(
                 SkipKind::Opening => has_op = true,
                 SkipKind::Ending => has_ed = true,
             }
-            let start_m = cue_media_time(seg.start_ms, offset);
-            let end_m = cue_media_time(seg.end_ms, offset);
+            let start_m = seg.start_ms;
+            let end_m = seg.end_ms;
             let dismissed = match seg.kind {
                 SkipKind::Opening => dismissed_op_skip.get(),
                 SkipKind::Ending => dismissed_ed_skip.get(),
@@ -901,6 +931,29 @@ pub fn PlayerPage(
             .flatten()
             .is_some();
 
+        if !v.paused() && !is_looping && (gen_cfg.auto_skip_opening || gen_cfg.auto_skip_ending) {
+            let now_ms = (cur_sec * 1000.0).round() as u64;
+            let limit = (v.duration() * 1000.0).round() as u64;
+            if let Some(end) = detected_skip_segments.with_untracked(|segments| {
+                segments
+                    .iter()
+                    .filter_map(|seg| {
+                        let enabled = match seg.kind {
+                            SkipKind::Opening => gen_cfg.auto_skip_opening,
+                            SkipKind::Ending => gen_cfg.auto_skip_ending,
+                        };
+                        let end = seg.end_ms.min(limit);
+                        (enabled && now_ms >= seg.start_ms && now_ms.saturating_add(250) < end)
+                            .then_some(end)
+                    })
+                    .max()
+            }) {
+                v.set_current_time(end as f64 / 1000.0);
+                current_time.try_set(end as f64 / 1000.0);
+                return;
+            }
+        }
+
         // Enforce auto-pause at the end of each subtitle cue
         if !v.paused() && !is_looping && gen_cfg.auto_pause_at_cue_end {
             if let Some(track) = subtitle_track.try_get_untracked().flatten() {
@@ -940,7 +993,7 @@ pub fn PlayerPage(
                     } else {
                         0
                     };
-                    let segs = detect_op_ed_segments_for_duration(&track, dur_ms);
+                    let segs = subtitle_segments.get_untracked();
                     compute_auto_playback_rate(
                         &track,
                         &segs,
@@ -1099,8 +1152,9 @@ pub fn PlayerPage(
             let search_queries = suggest_anime_search_queries(&info.name, Some(&fname));
             let context_name = format!("{} {}", info.name, fname);
             let video_dur_sec = duration.try_get_untracked().unwrap_or(0.0);
-            let try_jimaku =
-                cfg.subtitles.jimaku_enabled && !cfg.subtitles.jimaku_api_key.trim().is_empty();
+            let try_jimaku = info.state_label != "Offline"
+                && cfg.subtitles.jimaku_enabled
+                && !cfg.subtitles.jimaku_api_key.trim().is_empty();
             let try_embedded = cfg.subtitles.auto_load_japanese;
 
             leptos::task::spawn_local(async move {
@@ -1164,7 +1218,10 @@ pub fn PlayerPage(
             let Some(fid) = selected_file_id.try_get_untracked() else {
                 return;
             };
-            if !track.id.starts_with("jimaku-") || !track_exceeds_video_duration(&track, dur) {
+            if info.state_label == "Offline"
+                || !track.id.starts_with("jimaku-")
+                || !track_exceeds_video_duration(&track, dur)
+            {
                 return;
             }
             let check_key = (fid, track.id.clone());
@@ -1240,7 +1297,13 @@ pub fn PlayerPage(
         })
     };
     let mine_cue_cb = Callback::new(
-        move |(cue, at_ms, target_note_id, is_auto): (SubtitleCue, Option<u64>, Option<u64>, bool)| {
+        move |(cue, at_ms, target_note_id, is_auto, refresh_leech_media): (
+            SubtitleCue,
+            Option<u64>,
+            Option<u64>,
+            bool,
+            bool,
+        )| {
             if !is_auto {
                 bump_controls();
             }
@@ -1266,7 +1329,10 @@ pub fn PlayerPage(
             let screenshot_ms = at_ms
                 .unwrap_or_else(|| start_ms + (end_ms - start_ms) / 2)
                 .clamp(start_ms, end_ms - 1);
-            let word = selected_subtitle_text().filter(|text| cue.text.contains(text.as_str()));
+            let word = (!refresh_leech_media)
+                .then(selected_subtitle_text)
+                .flatten()
+                .filter(|text| cue.text.contains(text.as_str()));
             let req = MiningCaptureRequest {
                 torrent_id: info.torrent_id,
                 file_id: selected_file_id.try_get_untracked().unwrap_or(0),
@@ -1276,6 +1342,8 @@ pub fn PlayerPage(
                 sentence: cue.text,
                 word,
                 note_id: target_note_id,
+                speaker: cue.speaker,
+                refresh_leech_media,
             };
 
             mining_busy.try_set(true);
@@ -1283,6 +1351,7 @@ pub fn PlayerPage(
             leptos::task::spawn_local(async move {
                 let status = match api::request_mining_capture(&req).await {
                     Ok(result) => {
+                        deck_refetch.try_update(|n| *n += 1);
                         let word_label = result
                             .mined_word
                             .as_ref()
@@ -1313,9 +1382,90 @@ pub fn PlayerPage(
         },
     );
 
-    let mine_cue = move |cue: SubtitleCue, at_ms: Option<u64>, target_note_id: Option<u64>, is_auto: bool| {
-        let _ = mine_cue_cb.try_run((cue, at_ms, target_note_id, is_auto));
-    };
+    let mine_cue =
+        move |cue: SubtitleCue, at_ms: Option<u64>, target_note_id: Option<u64>, is_auto: bool| {
+            let _ = mine_cue_cb.try_run((cue, at_ms, target_note_id, is_auto, false));
+        };
+
+    let leech_words = Memo::new(move |_| {
+        anki_words.with(|state| {
+            let mut words = BTreeMap::<String, AnkiWord>::new();
+            if let Ok(Some(cards)) = state {
+                for card in cards
+                    .iter()
+                    .filter(|card| card.kind == CardKind::Leech && card.can_refresh)
+                {
+                    let key = card.word.to_lowercase();
+                    if words.get(&key).is_none_or(|current| {
+                        (card.lapses, card.note_id) > (current.lapses, current.note_id)
+                    }) {
+                        words.insert(key, card.clone());
+                    }
+                }
+            }
+            words
+        })
+    });
+    let shown_leeches = StoredValue::new(BTreeSet::<(usize, u64, u64)>::new());
+    Effect::new(move |_| {
+        let fid = selected_file_id.get();
+        if !is_playing.get()
+            || !settings.with(|s| {
+                [MiningField::Screenshot, MiningField::Audio]
+                    .iter()
+                    .all(|key| {
+                        s.mining
+                            .fields
+                            .get(key)
+                            .is_some_and(|mapping| !mapping.field.is_empty())
+                    })
+            })
+        {
+            return;
+        }
+        let cues = active_cues.get();
+        let segmenter = WordSegmenter::new();
+        let candidate = leech_words.with(|leeches| {
+            if leeches.is_empty() {
+                return None;
+            }
+            cues.into_iter().find_map(|cue| {
+                let tokens = segmenter.words(&cue.text);
+                let card = tokens
+                    .iter()
+                    .filter_map(|token| leeches.get(token))
+                    .max_by_key(|card| card.lapses)?;
+                let key = (fid, cue.start_ms, card.note_id);
+                if shown_leeches.with_value(|shown| shown.contains(&key)) {
+                    return None;
+                }
+                Some((key, cue, card.clone()))
+            })
+        });
+        if let Some((key, cue, card)) = candidate {
+            shown_leeches.update_value(|shown| {
+                shown.insert(key);
+            });
+            let now_ms = (current_time.get_untracked() * 1000.0).round() as u64;
+            notices.show(Notice {
+                message: format!("Leech in this line: {}", card.word),
+                action: Some(NoticeAction {
+                    label: "Replace screenshot & audio".into(),
+                    callback: Callback::new(move |()| {
+                        if selected_file_id.try_get_untracked() == Some(fid) {
+                            let _ = mine_cue_cb.try_run((
+                                cue.clone(),
+                                Some(now_ms),
+                                Some(card.note_id),
+                                false,
+                                true,
+                            ));
+                        }
+                    }),
+                }),
+            });
+        }
+    });
 
     let bookmark_cue_cb = Callback::new(move |(cue, at_ms): (SubtitleCue, Option<u64>)| {
         let Some(Some(info)) = stream_info.try_get_untracked() else {
@@ -1602,8 +1752,13 @@ pub fn PlayerPage(
                                                 &recent,
                                                 cur_ms,
                                             ) {
-                                                let _ = mine_cue_cb
-                                                    .try_run((cue, matched_ms, Some(nid), true));
+                                                let _ = mine_cue_cb.try_run((
+                                                    cue,
+                                                    matched_ms,
+                                                    Some(nid),
+                                                    true,
+                                                    false,
+                                                ));
                                             }
                                         }
                                     }
@@ -1926,6 +2081,7 @@ pub fn PlayerPage(
             }
 
             episode_ended.try_set(false);
+            notices.clear();
             should_autoplay.try_set(true);
             show_mined_modal.try_set(false);
             show_bookmarks_modal.try_set(false);
@@ -1992,6 +2148,39 @@ pub fn PlayerPage(
                         }
                     }
                 }
+                if let Some((torrent, file)) = episode.try_get_untracked().flatten() {
+                    if file == fid
+                        && (subtitle_track.try_get_untracked().flatten().is_none()
+                            || secondary_subtitle_track
+                                .try_get_untracked()
+                                .flatten()
+                                .is_none())
+                        && let Ok(Some(offline)) = api::episode_get::<Option<EpisodeSubtitles>>(
+                            torrent,
+                            file,
+                            "offline-subs",
+                        )
+                        .await
+                        && selected_file_id.try_get_untracked() == Some(fid)
+                    {
+                        if subtitle_track.try_get_untracked().flatten().is_none()
+                            && offline.primary.is_some()
+                        {
+                            subtitle_track.try_set(offline.primary);
+                            subtitle_offset_ms.try_set(offline.primary_offset_ms);
+                            subtitles_enabled.try_set(true);
+                        }
+                        if secondary_subtitle_track
+                            .try_get_untracked()
+                            .flatten()
+                            .is_none()
+                            && offline.secondary.is_some()
+                        {
+                            secondary_subtitle_track.try_set(offline.secondary);
+                            secondary_subtitle_offset_ms.try_set(offline.secondary_offset_ms);
+                        }
+                    }
+                }
                 switching_done.store(false, Ordering::Relaxed);
                 if selected_file_id.try_get_untracked() == Some(fid)
                     && should_autoplay.try_get_untracked() == Some(true)
@@ -2013,10 +2202,36 @@ pub fn PlayerPage(
         let _ = switch_ep_cb.try_run((fid, None));
     };
 
+    let next_timer = Memo::new(move |_| {
+        if episode_ended.get() && settings.with(|s| s.general.autoplay_next) {
+            next_episode_fid.get()
+        } else {
+            None
+        }
+    });
+    Effect::new(move |_| {
+        if let Some(next) = next_timer.get() {
+            if let Ok(timer) = set_timeout_with_handle(
+                move || {
+                    if next_timer.try_get_untracked().flatten() == Some(next) {
+                        switch_episode_at(next, Some(0.0));
+                    }
+                },
+                std::time::Duration::from_secs(5),
+            ) {
+                on_cleanup(move || timer.clear());
+            }
+        }
+    });
+
+    let peek_code = RwSignal::new(None::<String>);
     // Global window keydown listener (capture phase) & document fullscreenchange listener
     if let Some(win) = web_sys::window() {
         let key_cb = Closure::wrap(Box::new(move |ev: web_sys::KeyboardEvent| {
-            if ev.ctrl_key() || ev.meta_key() || ev.alt_key() || ev.is_composing() {
+            if ev.is_composing() || download_open.get_untracked() {
+                if ev.key() == "Escape" && download_open.get_untracked() {
+                    download_open.set(false);
+                }
                 return;
             }
             let mut active_control_to_blur: Option<HtmlElement> = None;
@@ -2046,122 +2261,96 @@ pub fn PlayerPage(
                 }
             }
 
-            let step = settings.get_untracked().general.step_seconds;
-            let handled = match ev.key().as_str() {
-                " " | "k" | "K" => {
-                    if ev.key() == " " {
-                        loop_cue.try_set(None);
-                    }
+            let Some(key) = crate::binds::key_label(&ev) else {
+                return;
+            };
+            let Some(action) = settings.with_untracked(|s| {
+                Action::ALL
+                    .iter()
+                    .copied()
+                    .find(|action| action.keys(&s.binds).contains(&key))
+            }) else {
+                return;
+            };
+            ev.prevent_default();
+            ev.stop_propagation();
+            let repeatable = matches!(
+                action,
+                Action::Rewind
+                    | Action::Forward
+                    | Action::RewindTen
+                    | Action::ForwardTen
+                    | Action::VolumeUp
+                    | Action::VolumeDown
+                    | Action::PrevCue
+                    | Action::NextCue
+            );
+            if ev.repeat() && !repeatable {
+                return;
+            }
+
+            let step = settings.with_untracked(|s| s.general.step_seconds);
+            match action {
+                Action::Play => {
+                    loop_cue.try_set(None);
                     toggle_play();
-                    true
                 }
-                "ArrowLeft" => {
-                    seek_by(-step);
-                    true
-                }
-                "ArrowRight" => {
-                    seek_by(step);
-                    true
-                }
-                "j" | "J" => {
-                    seek_by(-10.0);
-                    true
-                }
-                "l" | "L" if !ev.repeat() => {
-                    toggle_loop_cue();
-                    true
-                }
-                "r" | "R" if !ev.repeat() => {
-                    replay_previous_cue();
-                    true
-                }
-                "ArrowUp" => {
-                    adjust_volume(0.05);
-                    true
-                }
-                "ArrowDown" => {
-                    adjust_volume(-0.05);
-                    true
-                }
-                "a" | "A" => {
-                    jump_cue(-1);
-                    true
-                }
-                "d" | "D" => {
-                    jump_cue(1);
-                    true
-                }
-                "c" | "C" => {
+                Action::Rewind => seek_by(-step),
+                Action::Forward => seek_by(step),
+                Action::RewindTen => seek_by(-10.0),
+                Action::ForwardTen => seek_by(10.0),
+                Action::Loop => toggle_loop_cue(),
+                Action::Replay => replay_previous_cue(),
+                Action::VolumeUp => adjust_volume(0.05),
+                Action::VolumeDown => adjust_volume(-0.05),
+                Action::PrevCue => jump_cue(-1),
+                Action::NextCue => jump_cue(1),
+                Action::Subtitles => {
                     bump_controls();
                     subtitles_enabled.update(|v| *v = !*v);
-                    true
                 }
-                "f" | "F" => {
-                    toggle_fullscreen();
-                    true
-                }
-                "m" | "M" => {
-                    toggle_mute();
-                    true
-                }
-                "p" | "P" if !ev.repeat() => {
+                Action::Fullscreen => toggle_fullscreen(),
+                Action::Mute => toggle_mute(),
+                Action::PrevEpisode => {
                     if let Some(fid) = prev_episode_fid.get_untracked() {
                         switch_episode(fid);
                     }
-                    true
                 }
-                "n" | "N" if !ev.repeat() => {
+                Action::NextEpisode => {
                     if let Some(fid) = next_episode_fid.get_untracked() {
                         switch_episode(fid);
                     }
-                    true
                 }
-                "u" | "U" if !ev.repeat() => {
-                    mine_current();
-                    true
-                }
-                "b" | "B" if ev.shift_key() && !ev.repeat() => {
-                    toggle_blur_subtitles();
-                    true
-                }
-                "b" | "B" if !ev.shift_key() && !ev.repeat() => {
-                    bookmark_current_cue();
-                    true
-                }
-                "q" | "Q" if !ev.repeat() => {
-                    toggle_auto_pause_at_cue_end();
-                    true
-                }
-                "t" | "T" if ev.shift_key() && !ev.repeat() => {
+                Action::Mine => mine_current(),
+                Action::Blur => toggle_blur_subtitles(),
+                Action::Bookmark => bookmark_current_cue(),
+                Action::AutoPause => toggle_auto_pause_at_cue_end(),
+                Action::Pin => {
                     bump_controls();
                     secondary_pinned.update(|v| *v = !*v);
-                    true
                 }
-                "t" | "T" if !ev.shift_key() => {
-                    if !ev.repeat() {
-                        secondary_key_held.try_set(true);
-                    }
-                    true
+                Action::Peek => {
+                    peek_code.try_set(Some(ev.code()));
+                    secondary_key_held.try_set(true);
                 }
-                _ => false,
-            };
-
-            if handled {
-                ev.prevent_default();
-                ev.stop_propagation();
-                if let Some(h) = active_control_to_blur {
-                    let _ = h.blur();
-                }
+            }
+            if let Some(control) = active_control_to_blur {
+                let _ = control.blur();
             }
         }) as Box<dyn FnMut(web_sys::KeyboardEvent)>);
 
         let keyup_cb = Closure::wrap(Box::new(move |ev: web_sys::KeyboardEvent| {
-            if ev.key().eq_ignore_ascii_case("t") {
+            if peek_code.try_get_untracked().flatten().is_some_and(|code| {
+                ev.code() == code
+                    || matches!(ev.key().as_str(), "Control" | "Alt" | "Shift" | "Meta")
+            }) {
+                peek_code.try_set(None);
                 secondary_key_held.try_set(false);
             }
         }) as Box<dyn FnMut(web_sys::KeyboardEvent)>);
 
         let blur_cb = Closure::wrap(Box::new(move |_ev: web_sys::Event| {
+            peek_code.try_set(None);
             secondary_key_held.try_set(false);
             secondary_btn_held.try_set(false);
         }) as Box<dyn FnMut(web_sys::Event)>);
@@ -2309,7 +2498,7 @@ pub fn PlayerPage(
                     if let Some(track) = resp.loaded_track {
                         if as_secondary {
                             embedded_status.try_set(Some(format!(
-                                "Loaded secondary embedded track: {} ({} cues) — hold T to view",
+                                "Loaded secondary embedded track: {} ({} cues)",
                                 track.label,
                                 track.cues.len()
                             )));
@@ -2365,7 +2554,7 @@ pub fn PlayerPage(
                             Ok(sec_resp) => {
                                 if let Some(track) = sec_resp.loaded_track {
                                     embedded_status.try_set(Some(format!(
-                                        "Loaded secondary embedded track: {} ({} cues) — hold T to view",
+                                        "Loaded secondary embedded track: {} ({} cues)",
                                         track.label,
                                         track.cues.len()
                                     )));
@@ -2442,8 +2631,8 @@ pub fn PlayerPage(
                     );
                     if as_secondary {
                         secondary_subtitle_track.set(Some(track));
-                        let _ = show_mining_toast
-                            .try_run((true, "Secondary subtitle loaded (hold T)".into()));
+                        let _ =
+                            show_mining_toast.try_run((true, "Translation subtitle loaded".into()));
                     } else {
                         subtitle_track.set(Some(track));
                     }
@@ -2499,9 +2688,15 @@ pub fn PlayerPage(
                                 let dl = format_bytes(s.downloaded_bytes);
                                 view! {
                                     <div class="swarm-stats">
-                                        <span class="badge badge-surface">{format!("{} peers", s.connected_peers)}</span>
-                                        <span class="badge badge-surface">{format!("{speed}/s")}</span>
-                                        <span class="badge badge-surface">{format!("{dl} buffered")}</span>
+                                        {if s.state_label == "Offline" {
+                                            view! { <span class="badge badge-surface">"Offline playback"</span> }.into_any()
+                                        } else {
+                                            view! {
+                                                <span class="badge badge-surface">{format!("{} peers", s.connected_peers)}</span>
+                                                <span class="badge badge-surface">{format!("{speed}/s")}</span>
+                                                <span class="badge badge-surface">{format!("{dl} buffered")}</span>
+                                            }.into_any()
+                                        }}
                                     </div>
                                 }
                             })
@@ -2653,6 +2848,13 @@ pub fn PlayerPage(
                             <IconSquare size=14 />
                             <span>"Stop"</span>
                         </button>
+                        <EpisodeDownload
+                            episode=episode open=download_open
+                            subtitles=Signal::derive(move || EpisodeSubtitles {
+                                primary: subtitle_track.get(), primary_offset_ms: subtitle_offset_ms.get(),
+                                secondary: secondary_subtitle_track.get(), secondary_offset_ms: secondary_subtitle_offset_ms.get(),
+                            })
+                        />
                     </div>
                 </div>
 
@@ -2769,7 +2971,7 @@ pub fn PlayerPage(
                             <button
                                 type="button"
                                 class="loop-badge"
-                                title="Looping current cue (press L or Space to stop)"
+                                title=move || format!("{} · {}", key_hint(Action::Loop), key_hint(Action::Play))
                                 on:click=move |ev| {
                                     ev.stop_propagation();
                                     loop_cue.set(None);
@@ -2780,6 +2982,7 @@ pub fn PlayerPage(
                             </button>
                         </Show>
 
+                        <PlayerNotice notices=notices />
                         {move || {
                             auto_ff_rate.get().map(|rate| view! {
                                 <div class="silence-ff-badge" title="Automatic fast-forward speed">
@@ -2911,7 +3114,7 @@ pub fn PlayerPage(
                                             >
                                                 {move || {
                                                     let idx = known_word_index.get();
-                                                    render_highlighted_text(&cue_text, Some(&idx))
+                                                    render_highlighted_text(&cue_text, &idx)
                                                 }}
                                             </div>
                                         }
@@ -2940,6 +3143,9 @@ pub fn PlayerPage(
                                         </button>
                                     </div>
 
+                                    <Show when=move || next_timer.get().is_some()>
+                                        <p class="text-sub" role="status">"Autoplaying the next episode · Close to cancel"</p>
+                                    </Show>
                                     <div class="episode-end-actions">
                                         {move || {
                                             next_episode_fid.get().map(|next_fid| {
@@ -3043,6 +3249,7 @@ pub fn PlayerPage(
                                 <input
                                     class="miiru-scrubber"
                                     type="range"
+                                    aria-label="Playback position"
                                     min="0"
                                     max=move || {
                                         let d = duration.get();
@@ -3065,6 +3272,30 @@ pub fn PlayerPage(
                                         }
                                     }
                                 />
+                                {move || {
+                                    let total = duration.get() * 1000.0;
+                                    if total <= 0.0 { return None; }
+                                    let (show_chapters, highlight) = settings.with(|s| (s.general.show_chapters, s.general.highlight_op_ed));
+                                    let ranges = if highlight {
+                                        detected_skip_segments.get().into_iter().map(|seg| {
+                                            let left = (seg.start_ms as f64 / total * 100.0).clamp(0.0, 100.0);
+                                            let width = (seg.end_ms as f64 / total * 100.0 - left).clamp(0.0, 100.0 - left);
+                                            let label = match seg.kind { SkipKind::Opening => "Opening", SkipKind::Ending => "Ending" };
+                                            view! { <span class="timeline-range" title=label style=format!("left:{left}%;width:{width}%;")></span> }
+                                        }).collect_view()
+                                    } else { Vec::new() };
+                                    let ticks = if show_chapters {
+                                        chapters.get().into_iter().map(|chapter| {
+                                            let start = chapter.start_ms as f64 / 1000.0;
+                                            let position = (chapter.start_ms as f64 / total * 100.0).clamp(0.0, 100.0);
+                                            let title = format!("{} · {}", chapter.title, format_duration_sec(start));
+                                            view! { <button type="button" class="timeline-chapter"
+                                                style=format!("left:{position}%;") title=title.clone() aria-label=title
+                                                on:click=move |_| seek_to(start)></button> }
+                                        }).collect_view()
+                                    } else { Vec::new() };
+                                    Some(view! { <div class="timeline-markers">{ranges}{ticks}</div> })
+                                }}
                             </div>
 
                             <div class="controls-row">
@@ -3072,7 +3303,7 @@ pub fn PlayerPage(
                                     <button
                                         class="ctrl-btn ctrl-icon"
                                         type="button"
-                                        title="Play / Pause (Space / K)"
+                                        title=move || key_hint(Action::Play)
                                         on:click=move |_| toggle_play()
                                     >
                                         <Show
@@ -3086,7 +3317,7 @@ pub fn PlayerPage(
                                     <button
                                         class="ctrl-btn ctrl-icon"
                                         type="button"
-                                        title="Previous Episode (P)"
+                                        title=move || key_hint(Action::PrevEpisode)
                                         disabled=move || prev_episode_fid.get().is_none()
                                         on:click=move |_| {
                                             bump_controls();
@@ -3100,7 +3331,7 @@ pub fn PlayerPage(
                                     <button
                                         class="ctrl-btn ctrl-icon"
                                         type="button"
-                                        title="Next Episode (N)"
+                                        title=move || key_hint(Action::NextEpisode)
                                         disabled=move || next_episode_fid.get().is_none()
                                         on:click=move |_| {
                                             bump_controls();
@@ -3115,7 +3346,7 @@ pub fn PlayerPage(
                                     <button
                                         class="ctrl-btn ctrl-icon"
                                         type="button"
-                                        title="Replay Previous / Just-Ended Cue (R)"
+                                        title=move || key_hint(Action::Replay)
                                         disabled=move || subtitle_track.get().is_none()
                                         on:click=move |_| replay_previous_cue()
                                     >
@@ -3125,7 +3356,7 @@ pub fn PlayerPage(
                                     <button
                                         class=move || if loop_cue.get().is_some() { "ctrl-btn ctrl-icon ctrl-active" } else { "ctrl-btn ctrl-icon" }
                                         type="button"
-                                        title="Loop Current Cue (L to toggle, Space to stop)"
+                                        title=move || format!("{} · {}", key_hint(Action::Loop), key_hint(Action::Play))
                                         disabled=move || subtitle_track.get().is_none()
                                         on:click=move |_| toggle_loop_cue()
                                     >
@@ -3138,7 +3369,7 @@ pub fn PlayerPage(
                                             <button
                                                 class=move || if settings.get().general.auto_pause_at_cue_end { "ctrl-btn ctrl-icon ctrl-active" } else { "ctrl-btn ctrl-icon" }
                                                 type="button"
-                                                title="Auto-Pause at End of Each Subtitle Cue (Q)"
+                                                title=move || key_hint(Action::AutoPause)
                                                 disabled=move || subtitle_track.get().is_none()
                                                 on:click=move |_| toggle_autopause_click()
                                             >
@@ -3151,7 +3382,7 @@ pub fn PlayerPage(
                                         <button
                                             class="ctrl-btn ctrl-icon"
                                             type="button"
-                                            title="Rewind 10s (J)"
+                                            title=move || key_hint(Action::RewindTen)
                                             on:click=move |_| seek_by(-10.0)
                                         >
                                             <IconRotateCcw size=15 />
@@ -3159,7 +3390,7 @@ pub fn PlayerPage(
                                         <button
                                             class="ctrl-btn ctrl-icon"
                                             type="button"
-                                            title="Rewind Step (Left Arrow)"
+                                            title=move || key_hint(Action::Rewind)
                                             on:click=move |_| {
                                                 let s = settings.get_untracked().general.step_seconds;
                                                 seek_by(-s);
@@ -3170,7 +3401,7 @@ pub fn PlayerPage(
                                         <button
                                             class="ctrl-btn ctrl-icon"
                                             type="button"
-                                            title="Forward Step (Right Arrow)"
+                                            title=move || key_hint(Action::Forward)
                                             on:click=move |_| {
                                                 let s = settings.get_untracked().general.step_seconds;
                                                 seek_by(s);
@@ -3181,7 +3412,7 @@ pub fn PlayerPage(
                                         <button
                                             class="ctrl-btn ctrl-icon"
                                             type="button"
-                                            title="Forward 10s (L)"
+                                            title=move || key_hint(Action::ForwardTen)
                                             on:click=move |_| seek_by(10.0)
                                         >
                                             <IconRotateCw size=15 />
@@ -3191,7 +3422,7 @@ pub fn PlayerPage(
                                     <button
                                         class="ctrl-btn ctrl-icon"
                                         type="button"
-                                        title="Previous Subtitle Cue (A)"
+                                        title=move || key_hint(Action::PrevCue)
                                         on:click=move |_| jump_cue(-1)
                                     >
                                         <IconChevronLeft size=16 />
@@ -3199,7 +3430,7 @@ pub fn PlayerPage(
                                     <button
                                         class="ctrl-btn ctrl-icon"
                                         type="button"
-                                        title="Next Subtitle Cue (D)"
+                                        title=move || key_hint(Action::NextCue)
                                         on:click=move |_| jump_cue(1)
                                     >
                                         <IconChevronRight size=16 />
@@ -3208,7 +3439,7 @@ pub fn PlayerPage(
                                     <button
                                         class="ctrl-btn ctrl-icon"
                                         type="button"
-                                        title="Mute / Unmute (M)"
+                                        title=move || key_hint(Action::Mute)
                                         on:click=move |_| toggle_mute()
                                     >
                                         <Show
@@ -3221,7 +3452,7 @@ pub fn PlayerPage(
                                     <input
                                         class="volume-slider"
                                         type="range"
-                                        title="Volume (Up / Down Arrow)"
+                                        title=move || format!("{} · {}", key_hint(Action::VolumeUp), key_hint(Action::VolumeDown))
                                         min="0"
                                         max="1"
                                         step="0.05"
@@ -3291,7 +3522,7 @@ pub fn PlayerPage(
                                             <button
                                                 class=move || if show_secondary_sub.get() { "ctrl-btn ctrl-icon ctrl-active" } else { "ctrl-btn ctrl-icon" }
                                                 type="button"
-                                                title="Hold T or Hold Button to Peek Secondary Translation Subtitle (Click / Shift+T to Pin)"
+                                                title=move || format!("{} · {}", key_hint(Action::Peek), key_hint(Action::Pin))
                                                 disabled=move || secondary_subtitle_track.get().is_none()
                                                 on:mousedown=move |ev| {
                                                     ev.prevent_default();
@@ -3319,7 +3550,7 @@ pub fn PlayerPage(
                                     <button
                                         class=move || if settings.get().subtitles.blur_subtitles { "ctrl-btn ctrl-icon ctrl-active" } else { "ctrl-btn ctrl-icon" }
                                         type="button"
-                                        title="Blur Subtitles While Playing for Audio Training (Shift+B)"
+                                        title=move || key_hint(Action::Blur)
                                         on:click=move |_| toggle_blur_subtitles()
                                     >
                                         <Show
@@ -3333,7 +3564,7 @@ pub fn PlayerPage(
                                     <button
                                         class=move || if subtitles_enabled.get() { "ctrl-btn ctrl-icon ctrl-active" } else { "ctrl-btn ctrl-icon" }
                                         type="button"
-                                        title="Toggle Subtitles On / Off (C)"
+                                        title=move || key_hint(Action::Subtitles)
                                         on:click=move |_| {
                                             bump_controls();
                                             subtitles_enabled.update(|v| *v = !*v);
@@ -3360,8 +3591,8 @@ pub fn PlayerPage(
                                             <button
                                                 class=move || if is_current_cue_bookmarked.get() { "ctrl-btn ctrl-icon ctrl-active" } else { "ctrl-btn ctrl-icon" }
                                                 type="button"
-                                                title="Bookmark Current Cue without Pausing (B)"
-                                                aria-keyshortcuts="B"
+                                                title=move || key_hint(Action::Bookmark)
+                                                aria-keyshortcuts=move || settings.with(|s| Action::Bookmark.keys(&s.binds).join(" "))
                                                 disabled=move || subtitle_track.get().is_none()
                                                 on:mousedown=move |ev| {
                                                     if selected_subtitle_text().is_some() {
@@ -3378,8 +3609,8 @@ pub fn PlayerPage(
                                     <button
                                         class="ctrl-btn ctrl-icon"
                                         type="button"
-                                        title="Update the latest Anki card (U)"
-                                        aria-keyshortcuts="U"
+                                        title=move || key_hint(Action::Mine)
+                                        aria-keyshortcuts=move || settings.with(|s| Action::Mine.keys(&s.binds).join(" "))
                                         disabled=move || mining_busy.get()
                                         on:mousedown=move |ev| {
                                             if selected_subtitle_text().is_some() {
@@ -3391,10 +3622,18 @@ pub fn PlayerPage(
                                         <IconSparkles size=16 />
                                     </button>
 
+                                    <SubtitlePip
+                                        video=video_ref
+                                        captions=Signal::derive(move || active_secondary_cues.get().into_iter()
+                                            .chain(active_cues.get()).map(|cue| cue.text).collect::<Vec<_>>().join("\n"))
+                                        caption_css=Signal::derive(move || settings.with(|s| s.subtitles.line_css()))
+                                        pause_on_hover=Signal::derive(move || settings.with(|s| s.general.pause_on_subtitle_hover))
+                                        on_error=Callback::new(move |err| { let _ = show_mining_toast.try_run((false, err)); })
+                                    />
                                     <button
                                         class="ctrl-btn ctrl-icon"
                                         type="button"
-                                        title="Toggle Fullscreen (F)"
+                                        title=move || key_hint(Action::Fullscreen)
                                         on:click=move |_| toggle_fullscreen()
                                     >
                                         <Show
@@ -3449,7 +3688,7 @@ pub fn PlayerPage(
                                                         <span class="cue-text">
                                                             {move || {
                                                                 let idx = known_word_index.get();
-                                                                render_highlighted_text(&cue_text, Some(&idx))
+                                                                render_highlighted_text(&cue_text, &idx)
                                                             }}
                                                         </span>
                                                     </button>
@@ -3499,6 +3738,11 @@ pub fn PlayerPage(
                     </div>
                 </Show>
 
+                <EpisodeStatistics
+                    track=subtitle_track offset_ms=subtitle_offset_ms deck_words=anki_words
+                    seek=Callback::new(move |sec| { episode_ended.try_set(false); seek_to(sec); })
+                />
+
                 <section class="card subtitle-drawer">
                     <div class="section-header">
                         <div>
@@ -3514,7 +3758,7 @@ pub fn PlayerPage(
                             {move || {
                                 secondary_subtitle_track.get().map(|t| view! {
                                     <p class="page-subtitle secondary-sub-summary">
-                                        {format!("Secondary (hidden — hold T / button to view): {} ({} cues)", t.label, t.cues.len())}
+                                        {format!("Secondary: {} ({} cues) · {}", t.label, t.cues.len(), key_hint(Action::Peek))}
                                     </p>
                                 })
                             }}
@@ -3808,7 +4052,7 @@ pub fn PlayerPage(
                                                     <button
                                                         class="btn btn-secondary btn-sm"
                                                         type="button"
-                                                        title="Load as hidden secondary subtitle (hold T to peek)"
+                                                        title=move || format!("Load as hidden translation · {}", key_hint(Action::Peek))
                                                         on:click=move |_| {
                                                             let u = furl_sec.clone();
                                                             let n = fname_sec.clone();
@@ -3829,7 +4073,7 @@ pub fn PlayerPage(
                                                                 {
                                                                     Ok(track) => {
                                                                         jimaku_status.try_set(Some(format!(
-                                                                            "Loaded secondary {} ({} cues) — hold T to view",
+                                                                            "Loaded secondary {} ({} cues)",
                                                                             track.label,
                                                                             track.cues.len()
                                                                         )));
@@ -3965,7 +4209,7 @@ pub fn PlayerPage(
                                                                 <button
                                                                     type="button"
                                                                     class="btn btn-secondary btn-sm"
-                                                                    title="Load as hidden secondary subtitle (hold T to peek)"
+                                                                    title=move || format!("Load as hidden translation · {}", key_hint(Action::Peek))
                                                                     disabled=move || jimaku_busy.get()
                                                                     on:click=move |_| {
                                                                         let u2 = u_sec.clone();
@@ -3985,7 +4229,7 @@ pub fn PlayerPage(
                                                                             {
                                                                                 Ok(track) => {
                                                                                     jimaku_status.try_set(Some(format!(
-                                                                                        "Loaded secondary {} ({} cues) — hold T to view",
+                                                                                        "Loaded secondary {} ({} cues)",
                                                                                         track.label,
                                                                                         track.cues.len()
                                                                                     )));
@@ -4069,7 +4313,7 @@ pub fn PlayerPage(
                                                 <button
                                                     class="btn btn-secondary btn-sm"
                                                     type="button"
-                                                    title="Load as hidden secondary subtitle (hold T to peek)"
+                                                    title=move || format!("Load as hidden translation · {}", key_hint(Action::Peek))
                                                     disabled=move || embedded_busy.get()
                                                     on:click=move |_| load_embedded_subs(Some(sidx), true)
                                                 >
@@ -4100,7 +4344,7 @@ pub fn PlayerPage(
                             <div class="local-sub-panel">
                                 <strong>"Secondary Translation File (Hidden until T)"</strong>
                                 <p class="text-sub">
-                                    "Load a translated .srt, .ass, .ssa, or .vtt file — stays hidden until you hold T or the secondary subtitle button."
+                                    "Load a translated .srt, .ass, .ssa, or .vtt file. Use the translation button to reveal it."
                                 </p>
                                 <input
                                     class="input"
@@ -4220,7 +4464,7 @@ pub fn PlayerPage(
                                             <p class="text-sub">
                                                 {move || {
                                                     if base_words.get().is_empty() {
-                                                        "No words mined here yet. Add a card with Yomitan or press U on any subtitle."
+                                                        "No words mined here yet. Add a card with Yomitan or use Update Anki on a subtitle."
                                                     } else {
                                                         "No mined words match your filter."
                                                     }
@@ -4415,7 +4659,7 @@ pub fn PlayerPage(
                                             <p class="text-sub">
                                                 {move || {
                                                     if base_bms.get().is_empty() {
-                                                        "No cues bookmarked yet. Press B while watching to save a subtitle cue on the fly without pausing."
+                                                        "No cues bookmarked yet. Use Bookmark Cue while watching to save a line without pausing."
                                                     } else {
                                                         "No bookmarked cues match your filter."
                                                     }
@@ -4449,6 +4693,8 @@ pub fn PlayerPage(
                                                         sentence: item.sentence.clone(),
                                                         word: None,
                                                         note_id: None,
+                                                        speaker: miiru_shared::subtitles::subtitle_speaker(&item.sentence),
+                                                        refresh_leech_media: false,
                                                     };
                                                     view! {
                                                         <div class="mined-word-item">

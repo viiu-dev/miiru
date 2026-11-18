@@ -10,11 +10,35 @@ pub(super) struct AnkiConnect<'a> {
     url: reqwest::Url,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 pub(super) struct Note {
     #[serde(rename = "modelName")]
     pub model: String,
     pub fields: BTreeMap<String, Field>,
+    #[serde(rename = "noteId")]
+    pub id: u64,
+    pub cards: Vec<u64>,
+    pub tags: Vec<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(super) struct Card {
+    pub note: u64,
+    pub deck_name: String,
+    #[serde(rename = "type")]
+    pub card_type: u8,
+    pub interval: u32,
+    pub lapses: u32,
+}
+
+impl Note {
+    pub fn is_leech(&self) -> bool {
+        self.tags
+            .iter()
+            .any(|tag| tag.eq_ignore_ascii_case("leech"))
+    }
 }
 
 #[derive(Deserialize)]
@@ -86,7 +110,7 @@ impl<'a> AnkiConnect<'a> {
         let notes: Vec<Note> = self.call("notesInfo", json!({ "notes": [id] })).await?;
         notes
             .into_iter()
-            .next()
+            .find(|note| note.id == id)
             .context("The Anki note no longer exists.")
     }
 

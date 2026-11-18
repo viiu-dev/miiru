@@ -1,16 +1,19 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use leptos::prelude::*;
+use wasm_bindgen::JsCast;
 use miiru_shared::{
-    clean_anime_title, normalize_anime_group_key, parse_episode_number, subtitles::SubtitleTrack,
     ActiveStreamInfo, AppSettings, BookmarkedCueRecord, FavouriteRecord, MinedWordRecord,
     StartStreamRequest, TorrentSearchResult, UpsertFavouriteRequest, WatchSessionRecord,
+    clean_anime_title, episode::{EpisodeRelease, EpisodeSubtitles, OfflineEpisode}, format_bytes,
+    normalize_anime_group_key, parse_episode_number, subtitles::SubtitleTrack,
 };
 
 use crate::{
     api,
     icons::{
-        IconBookOpen, IconBookmark, IconHeart, IconPlay, IconRefreshCw, IconSearch, IconTrash2,
+        IconBookOpen, IconBookmark, IconFilter, IconHeart, IconPlay, IconRefreshCw, IconSearch,
+        IconTrash2,
     },
 };
 
@@ -48,6 +51,7 @@ pub fn HomePage(
     mined_words: RwSignal<Vec<MinedWordRecord>>,
     bookmarks: RwSignal<Vec<BookmarkedCueRecord>>,
     on_open_player: Callback<PlayerLaunchState>,
+    is_active: Signal<bool>,
 ) -> impl IntoView {
     let query = RwSignal::new(String::new());
     let selected_tracker = RwSignal::new("all".to_string());
@@ -59,6 +63,70 @@ pub fn HomePage(
     let error_msg = RwSignal::new(Option::<String>::None);
     let has_searched = RwSignal::new(false);
     let active_vocab_modal = RwSignal::new(Option::<(String, String, bool)>::None);
+
+    let releases = RwSignal::new(BTreeMap::<String, EpisodeRelease>::new());
+    let downloads = RwSignal::new(Vec::<OfflineEpisode>::new());
+    Effect::new(move |_| {
+        if !is_active.get() {
+            return;
+        }
+        let refresh = move || {
+            leptos::task::spawn_local(async move {
+                if let Ok(list) = api::get_json("/api/downloads").await {
+                    downloads.try_set(list);
+                }
+                if let Ok(list) = api::get_json("/api/releases").await {
+                    releases.try_set(list);
+                }
+            })
+        };
+        refresh();
+        if let Ok(timer) = set_interval_with_handle(refresh, std::time::Duration::from_secs(20)) {
+            on_cleanup(move || timer.clear());
+        }
+    });
+
+    let filter_resolution = RwSignal::new(String::new());
+    let filter_tags = RwSignal::new(String::new());
+    let filter_size = RwSignal::new(100_u64);
+    let filter_seeds = RwSignal::new(0_u32);
+    let largest_result = Memo::new(move |_| {
+        results.with(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.size_bytes)
+                .max()
+                .unwrap_or_default()
+        })
+    });
+    let max_size = Memo::new(move |_| largest_result.get().saturating_mul(filter_size.get()) / 100);
+    let filtered_results = Memo::new(move |_| {
+        let resolution = filter_resolution.get();
+        let tags = filter_tags.get().to_lowercase();
+        let terms: Vec<_> = tags
+            .split(',')
+            .map(str::trim)
+            .filter(|tag| !tag.is_empty())
+            .collect();
+        let seeds = filter_seeds.get();
+        let size_cap = (filter_size.get() < 100).then(|| max_size.get());
+        results.with(|items| {
+            items
+                .iter()
+                .filter(|item| {
+                    let name = item.title.to_lowercase();
+                    (resolution.is_empty()
+                        || name.contains(&resolution)
+                        || (resolution == "2160p" && name.contains("4k")))
+                        && terms.iter().all(|tag| name.contains(tag))
+                        && item.seeders.unwrap_or(0) >= seeds
+                        && size_cap
+                            .is_none_or(|max| item.size_bytes.is_some_and(|size| size <= max))
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+    });
 
     // Deduplicate recent sessions by anime (info_hash + normalized anime title),
     // keeping only the most recently watched episode per anime.
@@ -116,41 +184,20 @@ pub fn HomePage(
         leptos::task::spawn_local(async move {
             match api::start_stream(&req).await {
                 Ok(stream) => {
-                    // Check if we already have saved progress & subtitles for this anime episode
-                    let mut final_seek = seek_sec;
-                    let mut final_sub = sub_track;
-                    let mut final_offset = sub_offset_ms;
-                    let mut final_sec_sub = sec_sub_track;
-                    let mut final_sec_offset = sec_sub_offset_ms;
-                    if final_sub.is_none() || final_sec_sub.is_none() {
-                        if let Ok(Some(saved)) =
-                            api::fetch_episode_session(&stream.info_hash, stream.selected_file_id)
-                                .await
-                        {
-                            if final_seek.is_none() && saved.position_sec > 0.0 {
-                                final_seek = Some(saved.position_sec);
-                            }
-                            if final_sub.is_none() {
-                                final_sub = saved.subtitle_track_data;
-                                final_offset = saved.subtitle_offset_ms;
-                            }
-                            if final_sec_sub.is_none() {
-                                final_sec_sub = saved.secondary_subtitle_track_data;
-                                final_sec_offset = saved.secondary_subtitle_offset_ms;
-                            }
-                        }
-                    }
-
-                    launching_id.try_set(None);
-                    on_open_player.run(PlayerLaunchState {
+                    let state = api::launch_episode(
                         stream,
-                        magnet_or_url: magnet_fallback,
-                        initial_seek_sec: final_seek,
-                        subtitle_track: final_sub,
-                        subtitle_offset_ms: final_offset,
-                        secondary_subtitle_track: final_sec_sub,
-                        secondary_subtitle_offset_ms: final_sec_offset,
-                    });
+                        magnet_fallback,
+                        seek_sec,
+                        EpisodeSubtitles {
+                            primary: sub_track,
+                            primary_offset_ms: sub_offset_ms,
+                            secondary: sec_sub_track,
+                            secondary_offset_ms: sec_sub_offset_ms,
+                        },
+                    )
+                    .await;
+                    launching_id.try_set(None);
+                    on_open_player.run(state);
                 }
                 Err(e) => {
                     launching_id.try_set(None);
@@ -280,6 +327,73 @@ pub fn HomePage(
                         <IconSearch size=15 />
                         <span>{move || if searching.get() { "Searching..." } else { "Search" }}</span>
                     </button>
+                    <details class="torrent-filters"
+                        on:focusout=move |ev: web_sys::FocusEvent| {
+                            let Some(menu) = ev.target()
+                                .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
+                                .and_then(|target| target.closest(".torrent-filters").ok().flatten())
+                            else { return; };
+                            let next = ev.related_target().and_then(|target| target.dyn_into::<web_sys::Node>().ok());
+                            if !next.is_some_and(|next| menu.contains(Some(&next))) {
+                                let _ = menu.remove_attribute("open");
+                            }
+                        }
+                        on:keydown=move |ev: web_sys::KeyboardEvent| {
+                            if ev.key() != "Escape" { return; }
+                            if let Some(menu) = ev.target()
+                                .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
+                                .and_then(|target| target.closest(".torrent-filters").ok().flatten())
+                            {
+                                let _ = menu.remove_attribute("open");
+                                if let Ok(Some(summary)) = menu.query_selector("summary") {
+                                    let _ = summary.unchecked_into::<web_sys::HtmlElement>().focus();
+                                }
+                            }
+                        }
+                    >
+                        <summary class="btn btn-secondary" aria-label="Torrent filters" title="Torrent filters">
+                            <IconFilter size=16 />
+                        </summary>
+                        <div class="card torrent-filter-menu">
+                            <label class="field">
+                                <span class="field-label">"Resolution"</span>
+                                <select class="select" prop:value=move || filter_resolution.get()
+                                    on:change=move |ev| filter_resolution.set(event_target_value(&ev))>
+                                    <option value="">"Any"</option>
+                                    <option value="2160p">"2160p / 4K"</option>
+                                    <option value="1080p">"1080p"</option>
+                                    <option value="720p">"720p"</option>
+                                    <option value="480p">"480p"</option>
+                                </select>
+                            </label>
+                            <label class="field">
+                                <span class="field-label">"Tags or release groups"</span>
+                                <input class="input" type="text" placeholder="HEVC, Dual Audio"
+                                    prop:value=move || filter_tags.get()
+                                    on:input=move |ev| filter_tags.set(event_target_value(&ev)) />
+                            </label>
+                            <label class="field">
+                                <span class="field-label">{move || if filter_size.get() == 100 {
+                                    "Maximum size · Any".to_owned()
+                                } else { format!("Maximum size · {}", format_bytes(max_size.get())) }}</span>
+                                <input type="range" min="0" max="100"
+                                    disabled=move || largest_result.get() == 0
+                                    prop:value=move || filter_size.get()
+                                    on:input=move |ev| filter_size.set(event_target_value(&ev).parse().unwrap_or(100)) />
+                            </label>
+                            <label class="field">
+                                <span class="field-label">"Minimum seeds"</span>
+                                <input class="input" type="number" min="0" prop:value=move || filter_seeds.get()
+                                    on:input=move |ev| filter_seeds.set(event_target_value(&ev).parse().unwrap_or(0)) />
+                            </label>
+                            <button type="button" class="btn btn-ghost btn-sm" on:click=move |_| {
+                                filter_resolution.set(String::new());
+                                filter_tags.set(String::new());
+                                filter_size.set(100);
+                                filter_seeds.set(0);
+                            }>"Reset filters"</button>
+                        </div>
+                    </details>
                 </form>
 
                 <form class="direct-play-bar" on:submit=on_direct_play>
@@ -323,6 +437,39 @@ pub fn HomePage(
                 />
             </section>
 
+            <Show when=move || !downloads.get().is_empty()>
+                <section class="card">
+                    <div class="section-header"><h2>"Downloaded episodes"</h2></div>
+                    <div class="offline-list">
+                        <For each=move || downloads.get()
+                            key=|item| (item.info_hash.clone(), item.file.file_id)
+                            children=move |item| {
+                                let magnet_or_url = format!("magnet:?xt=urn:btih:{}", item.info_hash);
+                                let key = format!("offline-{}-{}", item.info_hash, item.file.file_id);
+                                let busy_key = key.clone();
+                                let req = StartStreamRequest {
+                                    magnet_or_url, title: Some(item.torrent_title.clone()),
+                                    tracker_id: None, page_url: None,
+                                    preferred_file_id: Some(item.file.file_id),
+                                };
+                                view! {
+                                    <div class="offline-row">
+                                        <div>
+                                            <strong>{clean_anime_title(&item.torrent_title)}</strong>
+                                            <div class="text-sub">{item.file.name}</div>
+                                        </div>
+                                        <button type="button" class="btn btn-secondary btn-sm"
+                                            disabled=move || launching_id.get().as_ref() == Some(&busy_key)
+                                            on:click=move |_| launch_stream(req.clone(), key.clone(), None, None, 0, None, 0)>
+                                            <IconPlay size=14 />"Play offline"
+                                        </button>
+                                    </div>
+                                }
+                            } />
+                    </div>
+                </section>
+            </Show>
+
             <Show when=move || !grouped_sessions.get().is_empty()>
                 <section class="card">
                     <div class="section-header">
@@ -337,6 +484,7 @@ pub fn HomePage(
                             each=move || grouped_sessions.get()
                             key=|s| format!("{}-{}-{}", s.id, s.updated_at, s.position_sec as u64)
                             children=move |s| {
+                                let release_key = normalize_anime_group_key(&s.torrent_title);
                                 let pct = if s.duration_sec > 0.0 {
                                     ((s.position_sec / s.duration_sec) * 100.0).clamp(0.0, 100.0)
                                 } else {
@@ -345,6 +493,7 @@ pub fn HomePage(
                                 let session_key = format!("resume-{}", s.id);
                                 let session_key_btn = session_key.clone();
                                 let magnet = s.magnet_or_url.clone();
+                                let resume_hash = s.info_hash.clone();
                                 let title = s.torrent_title.clone();
                                 let file_id = s.file_id;
                                 let pos = s.position_sec;
@@ -414,6 +563,14 @@ pub fn HomePage(
                                                     {if s.is_playing { "Playing" } else { "Paused" }}
                                                 </span>
                                             </div>
+                                            {move || {
+                                                releases.with(|items| items.get(&release_key).copied())
+                                                    .map(|release| view! {
+                                                        <div class="session-release badge badge-accent" role="status">
+                                                            {format!("Episode {} aired", release.episode)}
+                                                        </div>
+                                                    })
+                                            }}
                                             <div class="session-title" title=s.torrent_title.clone()>
                                                 {display_title}
                                             </div>
@@ -442,7 +599,10 @@ pub fn HomePage(
                                                         on:click=move |_| {
                                                             launch_stream(
                                                                 StartStreamRequest {
-                                                                    magnet_or_url: magnet.clone(),
+                                                                    magnet_or_url: if downloads.with_untracked(|list| list.iter().any(|episode| {
+                                                                        episode.info_hash == resume_hash && episode.file.file_id == file_id
+                                                                    })) { format!("magnet:?xt=urn:btih:{resume_hash}") }
+                                                                    else { magnet.clone() },
                                                                     title: Some(title.clone()),
                                                                     tracker_id: None,
                                                                     page_url: None,
@@ -724,16 +884,18 @@ pub fn HomePage(
                 <section class="card">
                     <div class="section-header">
                         <h2>
-                            {move || format!("Search Results ({})", results.get().len())}
+                            {move || format!("Search Results ({} of {})", filtered_results.with(Vec::len), results.with(Vec::len))}
                         </h2>
                     </div>
 
                     <Show
-                        when=move || !results.get().is_empty()
+                        when=move || !filtered_results.get().is_empty()
                         fallback=move || view! {
                             <div class="empty-state">
                                 {move || if searching.get() {
                                     "Searching trackers..."
+                                } else if !results.get().is_empty() {
+                                    "No results match your filters."
                                 } else {
                                     "No results found. Try enabling more trackers or FlareSolverr in Settings."
                                 }}
@@ -755,7 +917,7 @@ pub fn HomePage(
                                 </thead>
                                 <tbody>
                                     <For
-                                        each=move || results.get()
+                                        each=move || filtered_results.get()
                                         key=|r| r.id.clone()
                                         children=move |item| {
                                             let rid = item.id.clone();
@@ -1091,7 +1253,7 @@ pub fn HomePage(
                                                 <p class="text-sub">
                                                     {move || {
                                                         if all_bookmarks_for_anime.get().is_empty() {
-                                                            "No cues bookmarked for this anime yet. Press B while watching to bookmark any cue."
+                                                            "No cues bookmarked for this anime yet. Use Bookmark Cue while watching to save a line."
                                                         } else {
                                                             "No bookmarked cues match your current filter."
                                                         }
@@ -1205,7 +1367,7 @@ pub fn HomePage(
                                             <p class="text-sub">
                                                 {move || {
                                                     if all_words_for_anime.get().is_empty() {
-                                                        "No words mined for this anime yet. Hover over subtitles while watching and add cards in Yomitan (or press U)."
+                                                        "No words mined for this anime yet. Hover over subtitles while watching and add cards with Yomitan or use Update Anki."
                                                     } else {
                                                         "No mined words match your current filter."
                                                     }
