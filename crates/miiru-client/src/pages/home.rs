@@ -301,8 +301,9 @@ pub fn HomePage(
             launching_id.try_set(Some(format!("wt-{room_id}")));
             error_msg.try_set(None);
         }
+        let effective_cid = api::effective_atsumaru_client_id(&cfg.client_id);
         let req = JoinAtsumaruRoomRequest {
-            client_id: cfg.client_id,
+            client_id: effective_cid,
             display_name: cfg.display_name,
             pin_code,
         };

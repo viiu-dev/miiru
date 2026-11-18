@@ -16,13 +16,15 @@ use leptos::{html, prelude::*};
 use miiru_shared::{
     AppSettings, AutoPauseCueState, BookmarkedCueRecord, CreateAtsumaruRoomRequest,
     CreateBookmarkRequest, EmbeddedSubtitleInfo, FavouriteRecord, JimakuEntry, JimakuFile,
-    MinedWordRecord, PlaybackHeartbeat, ShareMinedWordRequest, SubtitleArchiveEntry,
-    SyncAtsumaruRoomRequest, UpsertFavouriteRequest, WatchSessionRecord,
+    JoinAtsumaruRoomRequest, MinedWordRecord, PlaybackHeartbeat, ShareMinedWordRequest,
+    SubtitleArchiveEntry, SyncAtsumaruRoomRequest, UpsertFavouriteRequest, WatchSessionRecord,
     WatchTogetherParticipant, active_secondary_cues_for_time, binds::Action, clean_anime_title,
     compute_auto_playback_rate,
     episode::{Chapter, EpisodeSubtitles},
     format_bytes, group_torrent_videos, is_archive_filename,
-    mining::{AnkiWord, CardKind, MiningCaptureRequest, MiningField, MiningStealRequest},
+    mining::{
+        AnkiWord, CardKind, MiningCaptureRequest, MiningField, MiningStealRequest, SharedMinedCard,
+    },
     normalize_anime_group_key, parse_episode_number, parse_season_number, rank_jimaku_entries,
     rank_jimaku_files_with_season, step_auto_pause_at_cue_end,
     subtitles::{
@@ -43,9 +45,9 @@ use crate::{
     icons::{
         IconArrowLeft, IconBookOpen, IconBookmark, IconCaptions, IconChevronLeft,
         IconChevronRight, IconEye, IconEyeOff, IconHeart, IconLanguages, IconList, IconLock,
-        IconMaximize, IconMinimize, IconPause, IconPlay, IconRepeat, IconRotateCcw, IconRotateCw,
-        IconSkipBack, IconSkipForward, IconSparkles, IconSquare, IconStepForward, IconTrash2,
-        IconUsers, IconVolume2, IconVolumeX,
+        IconMaximize, IconMinimize, IconPause, IconPlay, IconRefreshCw, IconRepeat, IconRotateCcw,
+        IconRotateCw, IconSkipBack, IconSkipForward, IconSparkles, IconSquare, IconStepForward,
+        IconTrash2, IconUsers, IconVolume2, IconVolumeX,
     },
     pages::home::{format_duration_sec, PlayerLaunchState},
 };
@@ -384,7 +386,17 @@ pub fn PlayerPage(
     let wt_participant_count = RwSignal::new(1usize);
     let wt_participants = RwSignal::new(Vec::<WatchTogetherParticipant>::new());
     let wt_catchup_rate = RwSignal::new(Option::<f64>::None);
-    let wt_sync_in_flight = RwSignal::new(false);
+    let wt_is_host = RwSignal::new(
+        initial
+            .as_ref()
+            .and_then(|l| l.watch_together_room_id.as_ref())
+            .is_none(),
+    );
+    let last_wt_sync_ms = RwSignal::new(0u64);
+    let wt_sync_started_ms = RwSignal::new(0u64);
+    let last_wt_beacon_ms = RwSignal::new(0u64);
+    let last_wt_beacon_pos = StoredValue::new(Option::<(f64, bool)>::None);
+    let wt_peer_beacons = StoredValue::new(BTreeMap::<String, WatchTogetherParticipant>::new());
     let wt_notified_paused_peers = StoredValue::new(BTreeSet::<String>::new());
     let wt_seen_event_ids = StoredValue::new(BTreeSet::<u64>::new());
 
@@ -1445,7 +1457,7 @@ pub fn PlayerPage(
                                     let _ = api::share_atsumaru_mined_word(
                                         &rid,
                                         &ShareMinedWordRequest {
-                                            client_id: cfg_wt.client_id,
+                                            client_id: api::effective_atsumaru_client_id(&cfg_wt.client_id),
                                             miner_name: cfg_wt.display_name,
                                             card,
                                         },
@@ -1735,6 +1747,81 @@ pub fn PlayerPage(
         }
     };
 
+    let push_wt_room_cb = Callback::new(move |(use_pin, regenerate_pin): (bool, bool)| {
+        let Some(Some(info)) = stream_info.try_get_untracked() else {
+            return;
+        };
+        let fid = selected_file_id.try_get_untracked().unwrap_or(0);
+        let fname = info
+            .files
+            .iter()
+            .find(|f| f.file_id == fid)
+            .map(|f| f.name.clone())
+            .unwrap_or_else(|| info.name.clone());
+        let cfg = settings.get_untracked().atsumaru;
+        if !cfg.is_configured() {
+            wt_error.try_set(Some(
+                "Configure Atsumaru Server URL and API key in Settings → Atsumaru.".to_string(),
+            ));
+            return;
+        }
+        let mag = magnet_or_url.try_get_untracked().unwrap_or_default();
+        let fallback_mag = if mag.is_empty() {
+            format!("magnet:?xt=urn:btih:{}", info.info_hash)
+        } else {
+            mag
+        };
+        let sub_data = subtitle_track.try_get_untracked().flatten();
+        let sec_sub_data = secondary_subtitle_track.try_get_untracked().flatten();
+        let cfg_wt = settings.get_untracked().atsumaru;
+        let effective_cid = api::effective_atsumaru_client_id(&cfg_wt.client_id);
+        let req = CreateAtsumaruRoomRequest {
+            room_id: wt_room_id.try_get_untracked().flatten(),
+            host_client_id: effective_cid,
+            host_name: cfg_wt.display_name,
+            torrent_title: info.name,
+            anime_title: None,
+            cover_url: None,
+            magnet_or_url: fallback_mag,
+            info_hash: info.info_hash,
+            file_id: fid,
+            file_name: fname,
+            position_sec: current_time.try_get_untracked().unwrap_or(0.0),
+            duration_sec: duration.try_get_untracked().unwrap_or(0.0),
+            is_playing: is_playing.try_get_untracked().unwrap_or(false),
+            playback_rate: playback_rate.try_get_untracked().unwrap_or(1.0),
+            subtitle_track: sub_data.as_ref().map(|t| t.label.clone()),
+            subtitle_track_data: sub_data,
+            subtitle_offset_ms: subtitle_offset_ms.try_get_untracked().unwrap_or(0),
+            secondary_subtitle_track: sec_sub_data.as_ref().map(|t| t.label.clone()),
+            secondary_subtitle_track_data: sec_sub_data,
+            secondary_subtitle_offset_ms: secondary_subtitle_offset_ms
+                .try_get_untracked()
+                .unwrap_or(0),
+            use_pin,
+            regenerate_pin,
+        };
+        wt_busy.try_set(true);
+        wt_error.try_set(None);
+        leptos::task::spawn_local(async move {
+            match api::create_atsumaru_room(&req).await {
+                Ok(resp) => {
+                    wt_is_host.try_set(true);
+                    wt_room_id.try_set(Some(resp.room_id));
+                    wt_use_pin.try_set(resp.has_pin);
+                    wt_pin_code.try_set(resp.pin_code);
+                    wt_participant_count.try_set(resp.room.participant_count);
+                    last_wt_sync_ms.try_set(0);
+                    sync_launch_snapshot();
+                }
+                Err(e) => {
+                    wt_error.try_set(Some(e));
+                }
+            }
+            wt_busy.try_set(false);
+        });
+    });
+
     // Background polling loop (60ms tick):
     // - Every 60ms: enforce cue loop, auto-pause at cue end, & non-dialogue fast-forward timing precision
     // - Every ~480ms (ticks % 8): check controls auto-hide timeout
@@ -1860,148 +1947,309 @@ pub fn PlayerPage(
                     }
                 }
 
-                if ticks % 17 == 0 {
-                    if let (Some(rid), Some(Some(info))) = (
-                        wt_room_id.try_get_untracked().flatten(),
-                        stream_info.try_get_untracked(),
-                    ) {
-                        let cfg_wt = settings.get_untracked().atsumaru;
-                        if cfg_wt.is_configured() && wt_sync_in_flight.try_get_untracked() == Some(false) {
-                            wt_sync_in_flight.try_set(true);
-                            let (pos_sec, dur_sec, playing_now, rate_now) =
-                                if let Some(Some(v)) = video_ref.try_get_untracked() {
-                                    (
-                                        v.current_time(),
-                                        if v.duration().is_finite() { v.duration() } else { 0.0 },
-                                        !v.paused(),
-                                        v.playback_rate(),
-                                    )
-                                } else {
-                                    (
-                                        current_time.try_get_untracked().unwrap_or(0.0),
-                                        duration.try_get_untracked().unwrap_or(0.0),
-                                        is_playing.try_get_untracked().unwrap_or(false),
-                                        playback_rate.try_get_untracked().unwrap_or(1.0),
-                                    )
+                {
+                    let now_wt_ms = js_sys::Date::now() as u64;
+                    let last_sync = last_wt_sync_ms.try_get_untracked().unwrap_or(0);
+                    let started_at = wt_sync_started_ms.try_get_untracked().unwrap_or(0);
+                    let sync_idle_or_timed_out =
+                        started_at == 0 || now_wt_ms.saturating_sub(started_at) > 6_000;
+                    if now_wt_ms.saturating_sub(last_sync) >= 1_000 && sync_idle_or_timed_out {
+                        if let (Some(rid), Some(Some(info))) = (
+                            wt_room_id.try_get_untracked().flatten(),
+                            stream_info.try_get_untracked(),
+                        ) {
+                            let cfg_wt = settings.get_untracked().atsumaru;
+                            if cfg_wt.is_configured() {
+                                last_wt_sync_ms.try_set(now_wt_ms);
+                                wt_sync_started_ms.try_set(now_wt_ms);
+                                let effective_cid = api::effective_atsumaru_client_id(&cfg_wt.client_id);
+                                let display_name_wt = cfg_wt.display_name.clone();
+                                let (pos_sec, dur_sec, playing_now, rate_now) =
+                                    if let Some(Some(v)) = video_ref.try_get_untracked() {
+                                        (
+                                            v.current_time(),
+                                            if v.duration().is_finite() { v.duration() } else { 0.0 },
+                                            !v.paused(),
+                                            v.playback_rate(),
+                                        )
+                                    } else {
+                                        (
+                                            current_time.try_get_untracked().unwrap_or(0.0),
+                                            duration.try_get_untracked().unwrap_or(0.0),
+                                            is_playing.try_get_untracked().unwrap_or(false),
+                                            playback_rate.try_get_untracked().unwrap_or(1.0),
+                                        )
+                                    };
+                                let last_ev = wt_latest_event_id.try_get_untracked().unwrap_or(0);
+                                let sync_req = SyncAtsumaruRoomRequest {
+                                    client_id: effective_cid.clone(),
+                                    display_name: display_name_wt.clone(),
+                                    position_sec: pos_sec,
+                                    duration_sec: dur_sec,
+                                    is_playing: playing_now,
+                                    playback_rate: rate_now,
+                                    last_event_id: last_ev,
                                 };
-                            let last_ev = wt_latest_event_id.try_get_untracked().unwrap_or(0);
-                            let sync_req = SyncAtsumaruRoomRequest {
-                                client_id: cfg_wt.client_id,
-                                display_name: cfg_wt.display_name,
-                                position_sec: pos_sec,
-                                duration_sec: dur_sec,
-                                is_playing: playing_now,
-                                playback_rate: rate_now,
-                                last_event_id: last_ev,
-                            };
-                            let _ = info;
-                            leptos::task::spawn_local(async move {
-                                let res = api::sync_atsumaru_room(&rid, &sync_req).await;
-                                if wt_sync_in_flight.is_disposed() {
-                                    return;
-                                }
-                                wt_sync_in_flight.try_set(false);
-                                if let Ok(sync) = res {
-                                    wt_participant_count.try_set(sync.participant_count);
-                                    wt_participants.try_set(sync.participants);
-                                    wt_catchup_rate.try_set(sync.recommended_playback_rate);
-                                    wt_latest_event_id.try_update(|cur| {
-                                        *cur = (*cur).max(sync.latest_event_id);
-                                    });
+                                let info_hash_snap = info.info_hash.clone();
+                                let info_name_snap = info.name.clone();
+                                leptos::task::spawn_local(async move {
+                                    let res = api::sync_atsumaru_room(&rid, &sync_req).await;
+                                    if wt_sync_started_ms.is_disposed() {
+                                        return;
+                                    }
+                                    wt_sync_started_ms.try_set(0);
+                                    match res {
+                                        Ok(sync) => {
+                                            wt_participant_count.try_set(sync.participant_count);
+                                            wt_catchup_rate.try_set(sync.recommended_playback_rate);
+                                            wt_latest_event_id.try_update(|cur| {
+                                                *cur = (*cur).max(sync.latest_event_id);
+                                            });
 
-                                    // Notify once per >20s pause episode per peer
-                                    let active_paused_ids: BTreeSet<String> = sync
-                                        .peers_paused_over_20s
-                                        .iter()
-                                        .map(|p| p.client_id.clone())
-                                        .collect();
-                                    wt_notified_paused_peers.update_value(|notified| {
-                                        notified.retain(|id| active_paused_ids.contains(id));
-                                        for peer in &sync.peers_paused_over_20s {
-                                            if notified.insert(peer.client_id.clone()) {
+                                            // Notify once per >20s pause episode per peer
+                                            let active_paused_ids: BTreeSet<String> = sync
+                                                .peers_paused_over_20s
+                                                .iter()
+                                                .map(|p| p.client_id.clone())
+                                                .collect();
+                                            wt_notified_paused_peers.update_value(|notified| {
+                                                notified.retain(|id| active_paused_ids.contains(id));
+                                                for peer in &sync.peers_paused_over_20s {
+                                                    if notified.insert(peer.client_id.clone()) {
+                                                        notices.show(Notice {
+                                                            message: format!(
+                                                                "{} paused for {}s — playback is too far apart",
+                                                                peer.display_name, peer.paused_seconds
+                                                            ),
+                                                            action: None,
+                                                        });
+                                                    }
+                                                }
+                                            });
+
+                                            // Consume silent position beacons and normal mined cards
+                                            let mut regular_events = Vec::new();
+                                            for ev in sync.new_mined_events {
+                                                let is_new = wt_seen_event_ids
+                                                    .try_update_value(|seen| seen.insert(ev.event_id))
+                                                    .unwrap_or(false);
+                                                if !is_new {
+                                                    continue;
+                                                }
+                                                if ev.card.word == "__wt_pos__" {
+                                                    wt_peer_beacons.try_update_value(|map| {
+                                                        map.insert(
+                                                            ev.miner_client_id.clone(),
+                                                            WatchTogetherParticipant {
+                                                                client_id: ev.miner_client_id.clone(),
+                                                                display_name: ev.miner_name.clone(),
+                                                                position_sec: ev.card.timestamp_ms as f64 / 1000.0,
+                                                                is_playing: ev.card.reading.as_deref() != Some("0"),
+                                                            },
+                                                        );
+                                                    });
+                                                    continue;
+                                                }
+                                                regular_events.push(ev);
+                                            }
+
+                                            if !sync.participants.is_empty() {
+                                                wt_participants.try_set(sync.participants);
+                                            } else if sync.participant_count <= 1 {
+                                                wt_peer_beacons.try_update_value(|map| map.clear());
+                                                wt_participants.try_set(Vec::new());
+                                            } else {
+                                                let paused_map: BTreeSet<String> = sync
+                                                    .peers_paused_over_20s
+                                                    .iter()
+                                                    .map(|p| p.client_id.clone())
+                                                    .collect();
+                                                let mut merged: Vec<WatchTogetherParticipant> = wt_peer_beacons
+                                                    .try_with_value(|map| {
+                                                        map.values()
+                                                            .filter(|p| p.client_id != effective_cid)
+                                                            .cloned()
+                                                            .map(|mut p| {
+                                                                if paused_map.contains(&p.client_id) {
+                                                                    p.is_playing = false;
+                                                                }
+                                                                p
+                                                            })
+                                                            .collect()
+                                                    })
+                                                    .unwrap_or_default();
+                                                if merged.is_empty() {
+                                                    merged.push(WatchTogetherParticipant {
+                                                        client_id: "peer-leader".to_string(),
+                                                        display_name: "Partner".to_string(),
+                                                        position_sec: sync.leader_position_sec,
+                                                        is_playing: sync.leader_is_playing,
+                                                    });
+                                                }
+                                                wt_participants.try_set(merged);
+
+                                                // Broadcast silent position beacon for older Atsumaru servers
+                                                let last_b_ms = last_wt_beacon_ms.try_get_untracked().unwrap_or(0);
+                                                let jumped_or_toggled = last_wt_beacon_pos
+                                                    .try_with_value(|prev| {
+                                                        prev.is_none_or(|(p, pl)| {
+                                                            (p - pos_sec).abs() > 1.5 || pl != playing_now
+                                                        })
+                                                    })
+                                                    .unwrap_or(true);
+                                                if jumped_or_toggled || now_wt_ms.saturating_sub(last_b_ms) >= 2_200 {
+                                                    last_wt_beacon_ms.try_set(now_wt_ms);
+                                                    last_wt_beacon_pos.set_value(Some((pos_sec, playing_now)));
+                                                    let beacon_rid = rid.clone();
+                                                    let beacon_cid = effective_cid.clone();
+                                                    let beacon_name = display_name_wt.clone();
+                                                    let beacon_card = SharedMinedCard {
+                                                        word: "__wt_pos__".to_string(),
+                                                        reading: Some(if playing_now { "1" } else { "0" }.to_string()),
+                                                        definition: None,
+                                                        sentence: String::new(),
+                                                        sentence_translation: None,
+                                                        word_audio_filename: None,
+                                                        word_audio_base64: None,
+                                                        audio_filename: None,
+                                                        audio_base64: None,
+                                                        screenshot_filename: None,
+                                                        screenshot_base64: None,
+                                                        screenshot_format: None,
+                                                        source: None,
+                                                        speaker: None,
+                                                        anime_title: String::new(),
+                                                        torrent_title: String::new(),
+                                                        info_hash: String::new(),
+                                                        file_id: 0,
+                                                        file_name: String::new(),
+                                                        episode_number: None,
+                                                        timestamp_ms: (pos_sec * 1000.0).round().max(0.0) as u64,
+                                                        tags: Vec::new(),
+                                                        extra_fields: BTreeMap::new(),
+                                                    };
+                                                    leptos::task::spawn_local(async move {
+                                                        let _ = api::share_atsumaru_mined_word(
+                                                            &beacon_rid,
+                                                            &ShareMinedWordRequest {
+                                                                client_id: beacon_cid,
+                                                                miner_name: beacon_name,
+                                                                card: beacon_card,
+                                                            },
+                                                        )
+                                                        .await;
+                                                    });
+                                                }
+                                            }
+
+                                            // Show Steal notification for newly mined cards from peers
+                                            for ev in regular_events {
+                                                let word_cmp = ev.card.word.trim().to_string();
+                                                let already_in_deck = anki_words.with_untracked(|state| {
+                                                    state
+                                                        .as_ref()
+                                                        .ok()
+                                                        .and_then(|opt| opt.as_deref())
+                                                        .is_some_and(|list| {
+                                                            list.iter().any(|w| {
+                                                                w.word.eq_ignore_ascii_case(&word_cmp)
+                                                            })
+                                                        })
+                                                });
+                                                let msg = if already_in_deck {
+                                                    format!(
+                                                        "{} mined \"{}\" (already in your deck)",
+                                                        ev.miner_name, ev.card.word
+                                                    )
+                                                } else {
+                                                    format!(
+                                                        "{} mined a word: {}",
+                                                        ev.miner_name, ev.card.word
+                                                    )
+                                                };
+                                                let card_to_steal = ev.card.clone();
                                                 notices.show(Notice {
-                                                    message: format!(
-                                                        "{} paused for {}s — playback is too far apart",
-                                                        peer.display_name, peer.paused_seconds
-                                                    ),
-                                                    action: None,
+                                                    message: msg,
+                                                    action: Some(NoticeAction {
+                                                        label: "Steal".into(),
+                                                        callback: Callback::new(move |()| {
+                                                            let card = card_to_steal.clone();
+                                                            leptos::task::spawn_local(async move {
+                                                                match api::steal_mined_card(&MiningStealRequest { card }).await {
+                                                                    Ok(stolen) => {
+                                                                        deck_refetch.try_update(|n| *n += 1);
+                                                                        if let Some(mw) = stolen.mined_word {
+                                                                            mined_words.try_update(|list| {
+                                                                                list.retain(|item| item.id != mw.id && item.note_id != mw.note_id);
+                                                                                list.insert(0, mw);
+                                                                            });
+                                                                        }
+                                                                        let toast = if stolen.already_in_deck {
+                                                                            format!(
+                                                                                "Copied '{}' to {} (already in deck)",
+                                                                                stolen.word, stolen.deck
+                                                                            )
+                                                                        } else {
+                                                                            format!(
+                                                                                "Stole card '{}' to {}",
+                                                                                stolen.word, stolen.deck
+                                                                            )
+                                                                        };
+                                                                        let _ = show_mining_toast.try_run((true, toast));
+                                                                    }
+                                                                    Err(err) => {
+                                                                        let _ = show_mining_toast.try_run((false, err));
+                                                                    }
+                                                                }
+                                                            });
+                                                        }),
+                                                    }),
                                                 });
                                             }
                                         }
-                                    });
-
-                                    // Show Steal notification for newly mined cards from peers
-                                    for ev in sync.new_mined_events {
-                                        let is_new = wt_seen_event_ids
-                                            .try_update_value(|seen| seen.insert(ev.event_id))
-                                            .unwrap_or(false);
-                                        if !is_new {
-                                            continue;
-                                        }
-                                        let word_cmp = ev.card.word.trim().to_string();
-                                        let already_in_deck = anki_words.with_untracked(|state| {
-                                            state
-                                                .as_ref()
-                                                .ok()
-                                                .and_then(|opt| opt.as_deref())
-                                                .is_some_and(|list| {
-                                                    list.iter().any(|w| {
-                                                        w.word.eq_ignore_ascii_case(&word_cmp)
-                                                    })
-                                                })
-                                        });
-                                        let msg = if already_in_deck {
-                                            format!(
-                                                "{} mined \"{}\" (already in your deck)",
-                                                ev.miner_name, ev.card.word
-                                            )
-                                        } else {
-                                            format!(
-                                                "{} mined a word: {}",
-                                                ev.miner_name, ev.card.word
-                                            )
-                                        };
-                                        let card_to_steal = ev.card.clone();
-                                        notices.show(Notice {
-                                            message: msg,
-                                            action: Some(NoticeAction {
-                                                label: "Steal".into(),
-                                                callback: Callback::new(move |()| {
-                                                    let card = card_to_steal.clone();
+                                        Err(err) => {
+                                            let lower = err.to_ascii_lowercase();
+                                            if err.contains("404") || lower.contains("not found") {
+                                                if wt_is_host.try_get_untracked().unwrap_or(false) {
+                                                    let use_pin = wt_use_pin.try_get_untracked().unwrap_or(false);
+                                                    let _ = push_wt_room_cb.try_run((use_pin, false));
+                                                } else {
+                                                    let cid_rejoin = effective_cid.clone();
+                                                    let name_rejoin = display_name_wt.clone();
                                                     leptos::task::spawn_local(async move {
-                                                        match api::steal_mined_card(&MiningStealRequest { card }).await {
-                                                            Ok(stolen) => {
-                                                                deck_refetch.try_update(|n| *n += 1);
-                                                                if let Some(mw) = stolen.mined_word {
-                                                                    mined_words.try_update(|list| {
-                                                                        list.retain(|item| item.id != mw.id && item.note_id != mw.note_id);
-                                                                        list.insert(0, mw);
-                                                                    });
+                                                        if let Ok(rooms) = api::fetch_atsumaru_rooms().await {
+                                                            if let Some(matching) = rooms.into_iter().find(|r| {
+                                                                !r.has_pin
+                                                                    && ((!info_hash_snap.is_empty() && r.info_hash == info_hash_snap)
+                                                                        || r.torrent_title == info_name_snap)
+                                                            }) {
+                                                                if let Ok(joined) = api::join_atsumaru_room(
+                                                                    &matching.room_id,
+                                                                    &JoinAtsumaruRoomRequest {
+                                                                        client_id: cid_rejoin,
+                                                                        display_name: name_rejoin,
+                                                                        pin_code: None,
+                                                                    },
+                                                                )
+                                                                .await
+                                                                {
+                                                                    wt_room_id.try_set(Some(joined.room_id));
+                                                                    wt_participant_count.try_set(joined.participant_count);
+                                                                    wt_latest_event_id.try_set(joined.latest_event_id);
+                                                                    last_wt_sync_ms.try_set(0);
+                                                                    return;
                                                                 }
-                                                                let toast = if stolen.already_in_deck {
-                                                                    format!(
-                                                                        "Copied '{}' to {} (already in deck)",
-                                                                        stolen.word, stolen.deck
-                                                                    )
-                                                                } else {
-                                                                    format!(
-                                                                        "Stole card '{}' to {}",
-                                                                        stolen.word, stolen.deck
-                                                                    )
-                                                                };
-                                                                let _ = show_mining_toast.try_run((true, toast));
-                                                            }
-                                                            Err(err) => {
-                                                                let _ = show_mining_toast.try_run((false, err));
                                                             }
                                                         }
+                                                        wt_participant_count.try_set(1);
+                                                        wt_participants.try_set(Vec::new());
                                                     });
-                                                }),
-                                            }),
-                                        });
+                                                }
+                                            }
+                                        }
                                     }
-                                }
-                            });
+                                });
+                            }
                         }
                     }
                 }
@@ -2041,85 +2289,14 @@ pub fn PlayerPage(
         on_cleanup(move || {
             alive_drop.store(false, Ordering::Relaxed);
             send_heartbeat_now();
+            let cid = api::effective_atsumaru_client_id(&settings.get_untracked().atsumaru.client_id);
             if let Some(rid) = wt_room_id.try_get_untracked().flatten() {
-                let cid = settings.get_untracked().atsumaru.client_id;
                 leptos::task::spawn_local(async move {
                     let _ = api::leave_atsumaru_room(&rid, Some(&cid)).await;
                 });
             }
         });
     }
-
-    let push_wt_room_cb = Callback::new(move |(use_pin, regenerate_pin): (bool, bool)| {
-        let Some(Some(info)) = stream_info.try_get_untracked() else {
-            return;
-        };
-        let fid = selected_file_id.try_get_untracked().unwrap_or(0);
-        let fname = info
-            .files
-            .iter()
-            .find(|f| f.file_id == fid)
-            .map(|f| f.name.clone())
-            .unwrap_or_else(|| info.name.clone());
-        let cfg = settings.get_untracked().atsumaru;
-        if !cfg.is_configured() {
-            wt_error.try_set(Some(
-                "Configure Atsumaru Server URL and API key in Settings → Atsumaru.".to_string(),
-            ));
-            return;
-        }
-        let mag = magnet_or_url.try_get_untracked().unwrap_or_default();
-        let fallback_mag = if mag.is_empty() {
-            format!("magnet:?xt=urn:btih:{}", info.info_hash)
-        } else {
-            mag
-        };
-        let sub_data = subtitle_track.try_get_untracked().flatten();
-        let sec_sub_data = secondary_subtitle_track.try_get_untracked().flatten();
-        let req = CreateAtsumaruRoomRequest {
-            room_id: wt_room_id.try_get_untracked().flatten(),
-            host_client_id: cfg.client_id,
-            host_name: cfg.display_name,
-            torrent_title: info.name,
-            anime_title: None,
-            cover_url: None,
-            magnet_or_url: fallback_mag,
-            info_hash: info.info_hash,
-            file_id: fid,
-            file_name: fname,
-            position_sec: current_time.try_get_untracked().unwrap_or(0.0),
-            duration_sec: duration.try_get_untracked().unwrap_or(0.0),
-            is_playing: is_playing.try_get_untracked().unwrap_or(false),
-            playback_rate: playback_rate.try_get_untracked().unwrap_or(1.0),
-            subtitle_track: sub_data.as_ref().map(|t| t.label.clone()),
-            subtitle_track_data: sub_data,
-            subtitle_offset_ms: subtitle_offset_ms.try_get_untracked().unwrap_or(0),
-            secondary_subtitle_track: sec_sub_data.as_ref().map(|t| t.label.clone()),
-            secondary_subtitle_track_data: sec_sub_data,
-            secondary_subtitle_offset_ms: secondary_subtitle_offset_ms
-                .try_get_untracked()
-                .unwrap_or(0),
-            use_pin,
-            regenerate_pin,
-        };
-        wt_busy.try_set(true);
-        wt_error.try_set(None);
-        leptos::task::spawn_local(async move {
-            match api::create_atsumaru_room(&req).await {
-                Ok(resp) => {
-                    wt_room_id.try_set(Some(resp.room_id));
-                    wt_use_pin.try_set(resp.has_pin);
-                    wt_pin_code.try_set(resp.pin_code);
-                    wt_participant_count.try_set(resp.room.participant_count);
-                    sync_launch_snapshot();
-                }
-                Err(e) => {
-                    wt_error.try_set(Some(e));
-                }
-            }
-            wt_busy.try_set(false);
-        });
-    });
 
     // Video actions
     let toggle_play = move || {
@@ -2134,6 +2311,7 @@ pub fn PlayerPage(
                 let _ = v.pause();
                 is_playing.try_set(false);
             }
+            last_wt_sync_ms.try_set(0);
             send_heartbeat_now();
         }
     };
@@ -2151,6 +2329,7 @@ pub fn PlayerPage(
             let next = (v.current_time() + delta).clamp(0.0, max_t);
             v.set_current_time(next);
             current_time.set(next);
+            last_wt_sync_ms.try_set(0);
             send_heartbeat_now();
         }
     };
@@ -2162,6 +2341,7 @@ pub fn PlayerPage(
             let clamped = pos.max(0.0);
             v.set_current_time(clamped);
             current_time.set(clamped);
+            last_wt_sync_ms.try_set(0);
             send_heartbeat_now();
         }
     };
@@ -3182,7 +3362,7 @@ pub fn PlayerPage(
                                 if let Some(rid) = wt_room_id.try_get_untracked().flatten() {
                                     wt_room_id.try_set(None);
                                     wt_participants.try_set(Vec::new());
-                                    let cid = settings.get_untracked().atsumaru.client_id;
+                                    let cid = api::effective_atsumaru_client_id(&settings.get_untracked().atsumaru.client_id);
                                     leptos::task::spawn_local(async move {
                                         let _ = api::leave_atsumaru_room(&rid, Some(&cid)).await;
                                     });
@@ -3625,11 +3805,10 @@ pub fn PlayerPage(
                                     }
                                 />
                                 {move || {
-                                    let total = duration.get() * 1000.0;
-                                    if total <= 0.0 { return None; }
                                     let dur_sec = duration.get();
+                                    let total = dur_sec * 1000.0;
                                     let (show_chapters, highlight) = settings.with(|s| (s.general.show_chapters, s.general.highlight_op_ed));
-                                    let ranges = if highlight {
+                                    let ranges = if total > 0.0 && highlight {
                                         detected_skip_segments.get().into_iter().map(|seg| {
                                             let left = (seg.start_ms as f64 / total * 100.0).clamp(0.0, 100.0);
                                             let width = (seg.end_ms as f64 / total * 100.0 - left).clamp(0.0, 100.0 - left);
@@ -3637,7 +3816,7 @@ pub fn PlayerPage(
                                             view! { <span class="timeline-range" title=label style=format!("left:{left}%;width:{width}%;")></span> }
                                         }).collect_view()
                                     } else { Vec::new() };
-                                    let ticks = if show_chapters {
+                                    let ticks = if total > 0.0 && show_chapters {
                                         chapters.get().into_iter().map(|chapter| {
                                             let start = chapter.start_ms as f64 / 1000.0;
                                             let position = (chapter.start_ms as f64 / total * 100.0).clamp(0.0, 100.0);
@@ -3647,13 +3826,14 @@ pub fn PlayerPage(
                                                 on:click=move |_| seek_to(start)></button> }
                                         }).collect_view()
                                     } else { Vec::new() };
-                                    let self_cid = settings.with_untracked(|s| s.atsumaru.client_id.clone());
+                                    let self_cid = settings.with_untracked(|s| api::effective_atsumaru_client_id(&s.atsumaru.client_id));
+                                    let effective_dur_sec = if dur_sec > 0.0 { dur_sec } else { 1440.0 };
                                     let peer_pins = wt_participants.get().into_iter().filter_map(|peer| {
-                                        if peer.client_id == self_cid || dur_sec <= 0.0 {
+                                        if peer.client_id == self_cid {
                                             return None;
                                         }
-                                        let peer_pos = peer.position_sec.clamp(0.0, dur_sec);
-                                        let left = (peer_pos / dur_sec * 100.0).clamp(0.0, 100.0);
+                                        let peer_pos = peer.position_sec.clamp(0.0, effective_dur_sec);
+                                        let left = (peer_pos / effective_dur_sec * 100.0).clamp(0.0, 100.0);
                                         let status_word = if peer.is_playing { "Playing" } else { "Paused" };
                                         let title = format!(
                                             "Jump to {} ({} · {})",
@@ -3684,6 +3864,9 @@ pub fn PlayerPage(
                                             </button>
                                         })
                                     }).collect_view();
+                                    if ranges.is_empty() && ticks.is_empty() && peer_pins.is_empty() {
+                                        return None;
+                                    }
                                     Some(view! { <div class="timeline-markers">{ranges}{ticks}{peer_pins}</div> })
                                 }}
                             </div>
@@ -4082,36 +4265,41 @@ pub fn PlayerPage(
                                                             }}
                                                         </span>
                                                     </button>
-                                                    <button
-                                                        type="button"
-                                                        class="ctrl-btn"
-                                                        title="Bookmark this cue"
-                                                        on:click=move |_| bookmark_cue(cue_for_bm.clone(), None)
-                                                    >
-                                                        <IconBookmark size=12 />
-                                                    </button>
-                                                    <button
-                                                        type="button"
-                                                        class="ctrl-btn"
-                                                        title="Sync subtitle offset so this line matches the current video timestamp"
-                                                        on:click=move |_| sync_cue_to_current_time(cue_start_ms)
-                                                    >
-                                                        "Sync"
-                                                    </button>
-                                                    <button
-                                                        type="button"
-                                                        class="ctrl-btn"
-                                                        title="Update the latest Anki card from this cue"
-                                                        disabled=move || mining_busy.get()
-                                                        on:mousedown=move |ev| {
-                                                            if selected_subtitle_text().is_some() {
-                                                                ev.prevent_default();
+                                                    <div class="cue-actions">
+                                                        <button
+                                                            type="button"
+                                                            class="ctrl-btn ctrl-icon cue-action-btn"
+                                                            title="Bookmark this cue"
+                                                            aria-label="Bookmark this cue"
+                                                            on:click=move |_| bookmark_cue(cue_for_bm.clone(), None)
+                                                        >
+                                                            <IconBookmark size=13 />
+                                                        </button>
+                                                        <button
+                                                            type="button"
+                                                            class="ctrl-btn ctrl-icon cue-action-btn"
+                                                            title="Sync subtitle offset so this line matches the current video timestamp"
+                                                            aria-label="Sync subtitle offset to this cue"
+                                                            on:click=move |_| sync_cue_to_current_time(cue_start_ms)
+                                                        >
+                                                            <IconRefreshCw size=13 />
+                                                        </button>
+                                                        <button
+                                                            type="button"
+                                                            class="ctrl-btn ctrl-icon cue-action-btn"
+                                                            title="Update the latest Anki card from this cue"
+                                                            aria-label="Mine this cue to Anki"
+                                                            disabled=move || mining_busy.get()
+                                                            on:mousedown=move |ev| {
+                                                                if selected_subtitle_text().is_some() {
+                                                                    ev.prevent_default();
+                                                                }
                                                             }
-                                                        }
-                                                        on:click=move |_| mine_cue(cue.clone(), None, None, false)
-                                                    >
-                                                        "Mine"
-                                                    </button>
+                                                            on:click=move |_| mine_cue(cue.clone(), None, None, false)
+                                                        >
+                                                            <IconSparkles size=13 />
+                                                        </button>
+                                                    </div>
                                                 </div>
                                             }
                                         }
@@ -5147,7 +5335,7 @@ pub fn PlayerPage(
                                                                                                             let _ = api::share_atsumaru_mined_word(
                                                                                                                 &rid,
                                                                                                                 &ShareMinedWordRequest {
-                                                                                                                    client_id: cfg_wt.client_id,
+                                                                                                                    client_id: api::effective_atsumaru_client_id(&cfg_wt.client_id),
                                                                                                                     miner_name: cfg_wt.display_name,
                                                                                                                     card,
                                                                                                                 },
@@ -5298,7 +5486,7 @@ pub fn PlayerPage(
                                         class="btn btn-danger btn-sm"
                                         on:click=move |_| {
                                             if let Some(rid) = wt_room_id.get_untracked() {
-                                                let cid = settings.get_untracked().atsumaru.client_id;
+                                                let cid = api::effective_atsumaru_client_id(&settings.get_untracked().atsumaru.client_id);
                                                 wt_room_id.set(None);
                                                 wt_pin_code.set(None);
                                                 wt_participants.set(Vec::new());

@@ -32,6 +32,7 @@ fn App() -> impl IntoView {
     let mined_words = RwSignal::new(Vec::<MinedWordRecord>::new());
     let bookmarks = RwSignal::new(Vec::<BookmarkedCueRecord>::new());
     let launch_state = RwSignal::new(Option::<PlayerLaunchState>::None);
+    let launch_nonce = RwSignal::new(0u64);
     let pending_route = RwSignal::new(Option::<ActiveRoute>::None);
     let modal_saving = RwSignal::new(false);
     let modal_error = RwSignal::new(Option::<String>::None);
@@ -55,6 +56,7 @@ fn App() -> impl IntoView {
                                 if route.get_untracked() == ActiveRoute::Home
                                     && launch_state.get_untracked().is_none()
                                 {
+                                    launch_nonce.update(|n| *n += 1);
                                     launch_state.set(Some(state));
                                     route.set(ActiveRoute::Player);
                                 }
@@ -131,6 +133,7 @@ fn App() -> impl IntoView {
     };
 
     let on_open_player = Callback::new(move |next: PlayerLaunchState| {
+        launch_nonce.update(|n| *n += 1);
         launch_state.set(Some(next));
         route.set(ActiveRoute::Player);
     });
@@ -215,18 +218,30 @@ fn App() -> impl IntoView {
                     />
                 </div>
 
-                <Show when=move || route.get() == ActiveRoute::Player>
-                    <PlayerPage
-                        launch=launch_state
-                        settings=settings
-                        saved_settings=saved_settings
-                        sessions=sessions
-                        favourites=favourites
-                        mined_words=mined_words
-                        bookmarks=bookmarks
-                        on_back_home=on_back_home
-                    />
-                </Show>
+                <For
+                    each=move || {
+                        if launch_state.get().is_some() {
+                            vec![launch_nonce.get()]
+                        } else {
+                            Vec::new()
+                        }
+                    }
+                    key=|id| *id
+                    children=move |_| view! {
+                        <div style:display=move || if route.get() == ActiveRoute::Player { "block" } else { "none" }>
+                            <PlayerPage
+                                launch=launch_state
+                                settings=settings
+                                saved_settings=saved_settings
+                                sessions=sessions
+                                favourites=favourites
+                                mined_words=mined_words
+                                bookmarks=bookmarks
+                                on_back_home=on_back_home
+                            />
+                        </div>
+                    }
+                />
 
                 <div style:display=move || if route.get() == ActiveRoute::Settings { "block" } else { "none" }>
                     <SettingsPage

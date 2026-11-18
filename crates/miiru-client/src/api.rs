@@ -702,6 +702,26 @@ pub async fn leave_atsumaru_room(room_id: &str, client_id: Option<&str>) -> Resu
     Ok(())
 }
 
+pub fn effective_atsumaru_client_id(configured: &str) -> String {
+    let base = configured.trim();
+    let prefix = if base.is_empty() { "miiru" } else { base };
+    let tab_suffix = web_sys::window()
+        .and_then(|w| w.session_storage().ok().flatten())
+        .and_then(|storage| {
+            if let Ok(Some(existing)) = storage.get_item("miiru_wt_tab_id") {
+                if !existing.trim().is_empty() {
+                    return Some(existing);
+                }
+            }
+            let r = (js_sys::Math::random() * (u32::MAX as f64)) as u32;
+            let generated = format!("{r:08x}");
+            let _ = storage.set_item("miiru_wt_tab_id", &generated);
+            Some(generated)
+        })
+        .unwrap_or_else(|| "tab".to_string());
+    format!("{prefix}-{tab_suffix}")
+}
+
 pub async fn fetch_discord_status() -> Result<DiscordStatusResponse, String> {
     let resp = Request::get("/api/discord/status")
         .send()

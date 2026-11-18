@@ -311,18 +311,30 @@ pub async fn update_latest(
         }
     };
 
-    let mut excluded_non_def: BTreeSet<&str> = config
-        .fields
-        .values()
-        .filter(|m| !m.field.is_empty())
-        .map(|m| m.field.as_str())
-        .collect();
-    excluded_non_def.remove("");
     let sentence_audio_field = config
         .fields
         .get(&MiningField::Audio)
         .map(|m| m.field.as_str())
         .filter(|s| !s.is_empty());
+    let screenshot_field = config
+        .fields
+        .get(&MiningField::Screenshot)
+        .map(|m| m.field.as_str())
+        .filter(|s| !s.is_empty());
+    let mut excluded_non_def: BTreeSet<&str> = [
+        MiningField::Word,
+        MiningField::Sentence,
+        MiningField::SentenceTranslation,
+        MiningField::Audio,
+        MiningField::Screenshot,
+        MiningField::Source,
+    ]
+    .iter()
+    .filter_map(|k| config.fields.get(k))
+    .map(|m| m.field.as_str())
+    .filter(|s| !s.is_empty())
+    .collect();
+    excluded_non_def.remove("");
 
     let definition = extract_definition_from_note(&latest_note_snapshot.fields, &excluded_non_def);
     let (word_audio_filename, word_audio_base64) = match extract_word_audio_filename_from_note(
@@ -336,15 +348,36 @@ pub async fn update_latest(
         None => (None, None),
     };
 
-    let extra_fields: BTreeMap<String, String> = latest_note_snapshot
+    let mut extra_fields: BTreeMap<String, String> = latest_note_snapshot
         .fields
         .iter()
-        .filter(|(_, f)| {
+        .filter(|(k, f)| {
             let trimmed = f.value.trim();
-            !trimmed.is_empty() && !trimmed.starts_with("[sound:") && !trimmed.starts_with("<img")
+            if trimmed.is_empty()
+                || sentence_audio_field.is_some_and(|sf| sf.eq_ignore_ascii_case(k))
+                || screenshot_field.is_some_and(|sf| sf.eq_ignore_ascii_case(k))
+                || (trimmed.starts_with("[sound:") && trimmed.ends_with(']'))
+            {
+                return false;
+            }
+            if trimmed.starts_with("<img") && strip_html_plain(trimmed).is_empty() {
+                return false;
+            }
+            true
         })
         .map(|(k, f)| (k.clone(), f.value.clone()))
         .collect();
+
+    if let Some(ref def) = definition {
+        extra_fields.insert("__miiru_definition".to_string(), def.clone());
+    }
+    if let Some(ref r) = reading {
+        extra_fields.insert("__miiru_reading".to_string(), r.clone());
+    }
+    if let (Some(fname), Some(b64)) = (&word_audio_filename, &word_audio_base64) {
+        extra_fields.insert("__miiru_word_audio_filename".to_string(), fname.clone());
+        extra_fields.insert("__miiru_word_audio_base64".to_string(), b64.clone());
+    }
 
     let (audio_filename, audio_base64) = match captured_audio {
         Some((name, b64)) => (Some(name), Some(b64)),
@@ -631,38 +664,117 @@ fn extract_word_and_reading_from_note(
     (final_word, reading)
 }
 
-fn extract_definition_from_note(
-    note_fields: &BTreeMap<String, anki::Field>,
+const PRIMARY_DEF_CANDIDATES: &[&str] = &[
+    "maindefinition",
+    "primarydefinition",
+    "definition",
+    "definitions",
+    "glossary",
+    "glossary1",
+    "meaning",
+    "meanings",
+    "wordmeaning",
+    "vocabmeaning",
+    "vocabularyenglish",
+    "vocabdef",
+    "back",
+    "english",
+    "def",
+    "explanation",
+    "secondarydefinition",
+    "extradefinitions",
+    "意味",
+    "語釈",
+    "解説",
+    "説明",
+    "訳",
+];
+
+const SECONDARY_DEF_CANDIDATES: &[&str] = &["selectiontext", "paselectiontext"];
+
+fn normalize_field_key(name: &str) -> String {
+    name.chars()
+        .filter(|c| !c.is_whitespace() && *c != '_' && *c != '-')
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn is_valid_definition_value(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || (trimmed.starts_with("[sound:") && trimmed.ends_with(']')) {
+        return false;
+    }
+    if trimmed.starts_with("<img") && strip_html_plain(trimmed).is_empty() {
+        return false;
+    }
+    true
+}
+
+fn is_fuzzy_def_key(norm_key: &str) -> bool {
+    norm_key != "definitionpicture"
+        && !norm_key.starts_with("__miiru_")
+        && (norm_key.contains("def")
+            || norm_key.contains("gloss")
+            || norm_key.contains("mean")
+            || norm_key.contains("back")
+            || norm_key.contains("expl")
+            || norm_key.contains("意味")
+            || norm_key.contains("語釈")
+            || norm_key.contains("解説"))
+}
+
+fn extract_definition_from_map(
+    fields: &BTreeMap<String, String>,
     excluded: &BTreeSet<&str>,
 ) -> Option<String> {
-    const DEF_CANDIDATES: &[&str] = &[
-        "definition",
-        "definitions",
-        "glossary",
-        "maindefinition",
-        "meaning",
-        "meanings",
-        "selectiontext",
-        "english",
-        "def",
-        "意味",
-        "語釈",
-    ];
-    for candidate in DEF_CANDIDATES {
-        if let Some((name, field)) = note_fields
+    let excluded_norm: BTreeSet<String> = excluded.iter().map(|s| normalize_field_key(s)).collect();
+    for candidate in PRIMARY_DEF_CANDIDATES {
+        if let Some((name, val)) = fields
             .iter()
-            .find(|(k, _)| k.trim().eq_ignore_ascii_case(candidate))
+            .find(|(k, _)| normalize_field_key(k) == *candidate)
         {
-            if excluded.contains(name.as_str()) {
+            if excluded_norm.contains(&normalize_field_key(name)) {
                 continue;
             }
-            let raw = field.value.trim();
-            if !raw.is_empty() && !raw.starts_with("[sound:") && !raw.starts_with("<img") {
-                return Some(raw.to_string());
+            if is_valid_definition_value(val) {
+                return Some(val.trim().to_string());
+            }
+        }
+    }
+    for (name, val) in fields {
+        let norm = normalize_field_key(name);
+        if excluded_norm.contains(&norm) {
+            continue;
+        }
+        if is_fuzzy_def_key(&norm) && is_valid_definition_value(val) {
+            return Some(val.trim().to_string());
+        }
+    }
+    for candidate in SECONDARY_DEF_CANDIDATES {
+        if let Some((name, val)) = fields
+            .iter()
+            .find(|(k, _)| normalize_field_key(k) == *candidate)
+        {
+            if excluded_norm.contains(&normalize_field_key(name)) {
+                continue;
+            }
+            if is_valid_definition_value(val) {
+                return Some(val.trim().to_string());
             }
         }
     }
     None
+}
+
+fn extract_definition_from_note(
+    note_fields: &BTreeMap<String, anki::Field>,
+    excluded: &BTreeSet<&str>,
+) -> Option<String> {
+    let plain_map: BTreeMap<String, String> = note_fields
+        .iter()
+        .map(|(k, f)| (k.clone(), f.value.clone()))
+        .collect();
+    extract_definition_from_map(&plain_map, excluded)
 }
 
 fn extract_sound_filename(value: &str) -> Option<String> {
@@ -846,13 +958,19 @@ pub async fn steal_card(
         .collect();
 
     // Carry over compatible non-media extra fields (e.g. definitions / pitch / reading) first,
-    // matching case-insensitively, then overwrite with Miiru's configured mappings.
+    // matching exact then normalized keys, then cross-map definition / reading / word audio.
     for (k, v) in &card.extra_fields {
+        if k.starts_with("__miiru_") {
+            continue;
+        }
+        let k_norm = normalize_field_key(k);
         if let Some(slot) = fields.get_mut(k) {
-            *slot = v.clone();
+            if slot.trim().is_empty() {
+                *slot = v.clone();
+            }
         } else if let Some((_, slot)) = fields
             .iter_mut()
-            .find(|(target_k, _)| target_k.trim().eq_ignore_ascii_case(k.trim()))
+            .find(|(target_k, _)| normalize_field_key(target_k) == k_norm)
         {
             if slot.trim().is_empty() {
                 *slot = v.clone();
@@ -860,7 +978,49 @@ pub async fn steal_card(
         }
     }
 
-    if let Some(reading) = card.reading.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
+    let resolved_reading = card
+        .reading
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            card.extra_fields
+                .get("__miiru_reading")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            for candidate in [
+                "reading",
+                "furigana",
+                "hiragana",
+                "kana",
+                "wordreading",
+                "expressionreading",
+                "expressionfurigana",
+                "wordfurigana",
+                "読み",
+                "ふりがな",
+            ] {
+                if let Some((_, val)) = card
+                    .extra_fields
+                    .iter()
+                    .find(|(k, _)| normalize_field_key(k) == candidate)
+                {
+                    let (stripped_w, parsed_r) = strip_ruby_field(val.trim());
+                    if let Some(r) = parsed_r.filter(|r| !r.is_empty()) {
+                        return Some(r);
+                    }
+                    if !stripped_w.is_empty() {
+                        return Some(stripped_w);
+                    }
+                }
+            }
+            None
+        });
+
+    if let Some(reading) = resolved_reading.as_deref() {
         for candidate in [
             "reading",
             "furigana",
@@ -875,7 +1035,7 @@ pub async fn steal_card(
         ] {
             if let Some((_, slot)) = fields
                 .iter_mut()
-                .find(|(k, _)| k.trim().eq_ignore_ascii_case(candidate))
+                .find(|(k, _)| normalize_field_key(k) == candidate)
             {
                 if slot.trim().is_empty() {
                     *slot = escape_html(reading);
@@ -885,33 +1045,101 @@ pub async fn steal_card(
         }
     }
 
-    if let Some(definition) = card
+    let mapped_names: BTreeSet<&str> = [
+        MiningField::Word,
+        MiningField::Sentence,
+        MiningField::SentenceTranslation,
+        MiningField::Audio,
+        MiningField::Screenshot,
+        MiningField::Source,
+    ]
+    .iter()
+    .filter_map(|k| config.fields.get(k))
+    .map(|m| m.field.as_str())
+    .filter(|s| !s.is_empty())
+    .collect();
+
+    let resolved_definition = card
         .definition
         .as_deref()
         .map(str::trim)
         .filter(|d| !d.is_empty())
-    {
-        for candidate in [
-            "definition",
-            "definitions",
-            "glossary",
-            "maindefinition",
-            "meaning",
-            "meanings",
-            "selectiontext",
-            "english",
-            "def",
-            "意味",
-            "語釈",
-        ] {
-            if let Some((_, slot)) = fields
-                .iter_mut()
-                .find(|(k, _)| k.trim().eq_ignore_ascii_case(candidate))
-            {
-                if slot.trim().is_empty() {
-                    *slot = definition.to_string();
+        .map(ToString::to_string)
+        .or_else(|| {
+            card.extra_fields
+                .get("__miiru_definition")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| extract_definition_from_map(&card.extra_fields, &mapped_names));
+
+    if let Some(definition) = resolved_definition.as_deref() {
+        let mapped_norm: BTreeSet<String> =
+            mapped_names.iter().map(|s| normalize_field_key(s)).collect();
+        let has_primary_def_populated = fields.iter().any(|(k, v)| {
+            let norm = normalize_field_key(k);
+            !mapped_norm.contains(&norm)
+                && !SECONDARY_DEF_CANDIDATES.contains(&norm.as_str())
+                && (PRIMARY_DEF_CANDIDATES.contains(&norm.as_str()) || is_fuzzy_def_key(&norm))
+                && !v.trim().is_empty()
+        });
+
+        if !has_primary_def_populated {
+            let mut filled = false;
+            for candidate in PRIMARY_DEF_CANDIDATES {
+                if mapped_norm.contains(*candidate) {
+                    continue;
                 }
-                break;
+                if let Some((_, slot)) = fields
+                    .iter_mut()
+                    .find(|(k, _)| normalize_field_key(k) == *candidate)
+                {
+                    if slot.trim().is_empty() {
+                        *slot = definition.to_string();
+                        filled = true;
+                        break;
+                    }
+                }
+            }
+            if !filled {
+                if let Some((_, slot)) = fields.iter_mut().find(|(k, _)| {
+                    let norm = normalize_field_key(k);
+                    !mapped_norm.contains(&norm)
+                        && !SECONDARY_DEF_CANDIDATES.contains(&norm.as_str())
+                        && is_fuzzy_def_key(&norm)
+                }) {
+                    if slot.trim().is_empty() {
+                        *slot = definition.to_string();
+                        filled = true;
+                    }
+                }
+            }
+            if !filled {
+                for candidate in SECONDARY_DEF_CANDIDATES {
+                    if mapped_norm.contains(*candidate) {
+                        continue;
+                    }
+                    if let Some((_, slot)) = fields
+                        .iter_mut()
+                        .find(|(k, _)| normalize_field_key(k) == *candidate)
+                    {
+                        if slot.trim().is_empty() {
+                            *slot = definition.to_string();
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // If the target note type is Lapis-like (MainDefinition + Glossary), ensure MainDefinition is not blank
+        // when Glossary came from extra_fields or vice versa.
+        if let Some((_, main_slot)) = fields
+            .iter_mut()
+            .find(|(k, _)| normalize_field_key(k) == "maindefinition")
+        {
+            if main_slot.trim().is_empty() && !mapped_norm.contains("maindefinition") {
+                *main_slot = definition.to_string();
             }
         }
     }
@@ -1011,11 +1239,34 @@ pub async fn steal_card(
         }
     }
 
-    if let Some(word_audio_b64) = card.word_audio_base64.as_deref() {
+    let word_audio_b64_opt = card
+        .word_audio_base64
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            card.extra_fields
+                .get("__miiru_word_audio_base64")
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    let word_audio_fname_opt = card
+        .word_audio_filename
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            card.extra_fields
+                .get("__miiru_word_audio_filename")
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+
+    if let Some(word_audio_b64) = word_audio_b64_opt {
         if let Ok(bytes) = STANDARD.decode(word_audio_b64) {
-            let ext = card
-                .word_audio_filename
-                .as_deref()
+            let ext = word_audio_fname_opt
                 .and_then(|n| n.rsplit_once('.').map(|(_, e)| e))
                 .filter(|e| !e.is_empty() && e.len() <= 6)
                 .unwrap_or("mp3");
@@ -1300,5 +1551,149 @@ mod tests {
         let tags: Vec<String> = serde_json::from_value(add_note["params"]["note"]["tags"].clone()).unwrap();
         assert!(tags.contains(&"miiru::already_in_deck".to_string()));
         assert!(tags.contains(&"miiru::stolen".to_string()));
+    }
+
+    #[tokio::test]
+    async fn steal_card_maps_yomitan_definition_reading_and_word_audio_onto_lapis_via_extra_fields() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured_actions = Arc::new(parking_lot::Mutex::new(Vec::<serde_json::Value>::new()));
+        let actions_srv = captured_actions.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let actions_ref = actions_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    loop {
+                        let n = stream.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let hdr = String::from_utf8_lossy(&buf[..hdr_end]);
+                            let content_len: usize = hdr
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            if buf.len() >= hdr_end + 4 + content_len {
+                                let body_bytes = &buf[hdr_end + 4..hdr_end + 4 + content_len];
+                                let req: serde_json::Value =
+                                    serde_json::from_slice(body_bytes).unwrap();
+                                actions_ref.lock().push(req.clone());
+                                let result = match req["action"].as_str().unwrap_or("") {
+                                    "modelFieldNames" => json!([
+                                        "Expression",
+                                        "ExpressionFurigana",
+                                        "ExpressionReading",
+                                        "ExpressionAudio",
+                                        "SelectionText",
+                                        "MainDefinition",
+                                        "Sentence",
+                                        "SentenceAudio",
+                                        "Picture",
+                                        "Glossary",
+                                        "MiscInfo"
+                                    ]),
+                                    "findNotes" => json!([]),
+                                    "storeMediaFile" => json!(req["params"]["filename"]),
+                                    "addNote" => json!(777u64),
+                                    _ => json!(null),
+                                };
+                                let resp_body =
+                                    serde_json::to_vec(&json!({ "result": result, "error": null }))
+                                        .unwrap();
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    resp_body.len()
+                                );
+                                let _ = stream.write_all(resp.as_bytes()).await;
+                                let _ = stream.write_all(&resp_body).await;
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let db = Database::open_in_memory().unwrap();
+        let mut settings = AppSettings::default();
+        settings.general.ankiconnect_url = format!("http://{addr}");
+        settings.mining.deck = "Japanese::Mining".into();
+        settings.mining.model = "Lapis".into();
+        settings.mining.fields.insert(
+            MiningField::Word,
+            FieldMapping { field: "Expression".into(), overwrite: true },
+        );
+        settings.mining.fields.insert(
+            MiningField::Sentence,
+            FieldMapping { field: "Sentence".into(), overwrite: true },
+        );
+        settings.mining.fields.insert(
+            MiningField::Audio,
+            FieldMapping { field: "SentenceAudio".into(), overwrite: true },
+        );
+        settings.mining.fields.insert(
+            MiningField::Screenshot,
+            FieldMapping { field: "Picture".into(), overwrite: true },
+        );
+
+        let mut extra = BTreeMap::new();
+        extra.insert("__miiru_definition".into(), "<ul><li>duty; mission</li></ul>".into());
+        extra.insert("__miiru_reading".into(), "にんむ".into());
+        extra.insert("__miiru_word_audio_filename".into(), "ninmu.mp3".into());
+        extra.insert("__miiru_word_audio_base64".into(), STANDARD.encode(b"word-audio"));
+
+        let card = SharedMinedCard {
+            word: "任務".into(),
+            reading: None,
+            definition: None,
+            sentence: "重要任務があるから".into(),
+            sentence_translation: None,
+            word_audio_filename: None,
+            word_audio_base64: None,
+            audio_filename: None,
+            audio_base64: None,
+            screenshot_filename: None,
+            screenshot_base64: None,
+            screenshot_format: None,
+            source: None,
+            speaker: None,
+            anime_title: "Sample Series".into(),
+            torrent_title: "[Sample] Sample Series - 01".into(),
+            info_hash: "0123456789abcdef0123456789abcdef01234567".into(),
+            file_id: 0,
+            file_name: "Episode 01.mkv".into(),
+            episode_number: Some(1),
+            timestamp_ms: 5000,
+            tags: Vec::new(),
+            extra_fields: extra,
+        };
+
+        let http = reqwest::Client::new();
+        let res = steal_card(&db, &http, &settings, card).await.unwrap();
+        assert_eq!(res.note_id, 777);
+
+        let actions = captured_actions.lock().clone();
+        let add_note = actions
+            .iter()
+            .find(|a| a["action"] == "addNote")
+            .expect("addNote called");
+        let fields = &add_note["params"]["note"]["fields"];
+        assert_eq!(fields["Expression"], "任務");
+        assert_eq!(fields["ExpressionReading"], "にんむ");
+        assert_eq!(fields["MainDefinition"], "<ul><li>duty; mission</li></ul>");
+        assert!(fields["ExpressionAudio"].as_str().unwrap().starts_with("[sound:"));
     }
 }

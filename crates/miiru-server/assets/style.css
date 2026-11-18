@@ -1187,7 +1187,7 @@ body {
 
 /* Transcript Sidebar */
 .transcript-sidebar {
-    width: clamp(255px, 21vw, 310px);
+    width: clamp(300px, 24vw, 350px);
     height: auto;
     max-height: 82vh;
     display: flex;
@@ -1207,7 +1207,8 @@ body {
 
 .cue-item {
     display: flex;
-    gap: 0.55rem;
+    flex-direction: column;
+    gap: 0.18rem;
     text-align: left;
     background: var(--bg-base);
     color: var(--text-main);
@@ -1215,7 +1216,9 @@ body {
     border-radius: 6px;
     padding: 0.45rem 0.6rem;
     cursor: pointer;
-    font-size: 0.86rem;
+    font-size: 0.88rem;
+    line-height: 1.4;
+    word-break: break-word;
 }
 
 .cue-item:hover {
@@ -1430,7 +1433,7 @@ body {
 
 .cue-row {
     display: flex;
-    align-items: center;
+    align-items: stretch;
     gap: 0.35rem;
 }
 
@@ -1438,6 +1441,21 @@ body {
     flex: 1;
     min-width: 0;
     overflow-wrap: anywhere;
+}
+
+.cue-actions {
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 0.22rem;
+    flex-shrink: 0;
+}
+
+.cue-action-btn {
+    width: 26px;
+    height: 24px;
+    padding: 0;
+    border-radius: 5px;
 }
 
 .mining-toast {
@@ -1913,6 +1931,8 @@ body {
 .timeline-markers {
     position: absolute;
     inset: 0 6px;
+    height: 16px;
+    z-index: 6;
     pointer-events: none;
 }
 
@@ -1962,12 +1982,12 @@ body {
 }
 
 .timeline-user-dot {
-    width: 11px;
-    height: 11px;
+    width: 13px;
+    height: 13px;
     border-radius: 50%;
-    background: var(--accent-2);
-    border: 2px solid #0e0e14;
-    box-shadow: 0 0 0 1px rgb(255 255 255 / 45%);
+    background: var(--accent-sec, #89b4fa);
+    border: 2px solid #ffffff;
+    box-shadow: 0 1px 4px rgb(0 0 0 / 75%);
     transition: transform 0.14s ease, background-color 0.14s ease;
 }
 
