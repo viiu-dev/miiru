@@ -1,14 +1,17 @@
 use gloo_net::http::Request;
 use miiru_shared::mining::{
     LatestAnkiNoteResponse, MiningCaptureRequest, MiningCaptureResponse, MiningCatalog,
-    MiningCatalogRequest,
+    MiningCatalogRequest, MiningStealRequest, MiningStealResponse,
 };
 use miiru_shared::{
-    subtitles::SubtitleTrack, ActiveStreamInfo, AppSettings, BookmarkedCueRecord,
-    CreateBookmarkRequest, EmbeddedSubtitlesResponse, FavouriteRecord, FlareSolverrConfig,
-    FlareSolverrManageStatus, FlareSolverrTestResponse, JimakuEntry, JimakuFile,
-    JimakuTestResponse, MinedWordRecord, PlaybackHeartbeat, StartStreamRequest,
-    SubtitleArchiveEntry, TorrentSearchResponse, UpsertFavouriteRequest, WatchSessionRecord,
+    subtitles::SubtitleTrack, ActiveStreamInfo, AppSettings, AtsumaruConfig, AtsumaruRoomSummary,
+    AtsumaruTestResponse, BookmarkedCueRecord, CreateAtsumaruRoomRequest,
+    CreateAtsumaruRoomResponse, CreateBookmarkRequest, EmbeddedSubtitlesResponse, FavouriteRecord,
+    FlareSolverrConfig, FlareSolverrManageStatus, FlareSolverrTestResponse, JimakuEntry,
+    JimakuFile, JimakuTestResponse, JoinAtsumaruRoomRequest, JoinAtsumaruRoomResponse,
+    MinedWordRecord, PlaybackHeartbeat, ShareMinedWordRequest, SharedMinedWordEvent,
+    StartStreamRequest, SubtitleArchiveEntry, SyncAtsumaruRoomRequest, SyncAtsumaruRoomResponse,
+    TorrentSearchResponse, UpsertFavouriteRequest, WatchSessionRecord,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
@@ -526,6 +529,8 @@ pub async fn launch_episode(
         subtitle_offset_ms: subtitles.primary_offset_ms,
         secondary_subtitle_track: subtitles.secondary,
         secondary_subtitle_offset_ms: subtitles.secondary_offset_ms,
+        watch_together_room_id: None,
+        watch_together_latest_event_id: 0,
     }
 }
 
@@ -583,4 +588,115 @@ pub async fn start_linked_episode(
         }
     }
     Err(error)
+}
+
+pub async fn upload_local_video_file(file: &web_sys::File) -> Result<ActiveStreamInfo, String> {
+    let url = format!(
+        "/api/stream/local-upload?name={}",
+        urlencoding::encode(&file.name())
+    );
+    let resp = Request::post(&url)
+        .body(wasm_bindgen::JsValue::from(file))
+        .map_err(|e| format!("Failed preparing file upload: {e}"))?
+        .send()
+        .await
+        .map_err(|e| format!("Network error: {e}"))?;
+    parse_json_response(resp).await
+}
+
+pub async fn steal_mined_card(req: &MiningStealRequest) -> Result<MiningStealResponse, String> {
+    let resp = Request::post("/api/mining/steal")
+        .json(req)
+        .map_err(|e| format!("Serialize error: {e}"))?
+        .send()
+        .await
+        .map_err(|e| format!("Network error: {e}"))?;
+    parse_json_response(resp).await
+}
+
+pub async fn test_atsumaru(cfg: &AtsumaruConfig) -> Result<AtsumaruTestResponse, String> {
+    let resp = Request::post("/api/atsumaru/test")
+        .json(cfg)
+        .map_err(|e| format!("Serialize error: {e}"))?
+        .send()
+        .await
+        .map_err(|e| format!("Network error: {e}"))?;
+    parse_json_response(resp).await
+}
+
+pub async fn fetch_atsumaru_rooms() -> Result<Vec<AtsumaruRoomSummary>, String> {
+    let resp = Request::get("/api/atsumaru/rooms")
+        .send()
+        .await
+        .map_err(|e| format!("Network error: {e}"))?;
+    parse_json_response(resp).await
+}
+
+pub async fn create_atsumaru_room(
+    req: &CreateAtsumaruRoomRequest,
+) -> Result<CreateAtsumaruRoomResponse, String> {
+    let resp = Request::post("/api/atsumaru/rooms")
+        .json(req)
+        .map_err(|e| format!("Serialize error: {e}"))?
+        .send()
+        .await
+        .map_err(|e| format!("Network error: {e}"))?;
+    parse_json_response(resp).await
+}
+
+pub async fn join_atsumaru_room(
+    room_id: &str,
+    req: &JoinAtsumaruRoomRequest,
+) -> Result<JoinAtsumaruRoomResponse, String> {
+    let url = format!("/api/atsumaru/rooms/{}/join", urlencoding::encode(room_id));
+    let resp = Request::post(&url)
+        .json(req)
+        .map_err(|e| format!("Serialize error: {e}"))?
+        .send()
+        .await
+        .map_err(|e| format!("Network error: {e}"))?;
+    parse_json_response(resp).await
+}
+
+pub async fn sync_atsumaru_room(
+    room_id: &str,
+    req: &SyncAtsumaruRoomRequest,
+) -> Result<SyncAtsumaruRoomResponse, String> {
+    let url = format!("/api/atsumaru/rooms/{}/sync", urlencoding::encode(room_id));
+    let resp = Request::post(&url)
+        .json(req)
+        .map_err(|e| format!("Serialize error: {e}"))?
+        .send()
+        .await
+        .map_err(|e| format!("Network error: {e}"))?;
+    parse_json_response(resp).await
+}
+
+pub async fn share_atsumaru_mined_word(
+    room_id: &str,
+    req: &ShareMinedWordRequest,
+) -> Result<SharedMinedWordEvent, String> {
+    let url = format!("/api/atsumaru/rooms/{}/mined", urlencoding::encode(room_id));
+    let resp = Request::post(&url)
+        .json(req)
+        .map_err(|e| format!("Serialize error: {e}"))?
+        .send()
+        .await
+        .map_err(|e| format!("Network error: {e}"))?;
+    parse_json_response(resp).await
+}
+
+pub async fn leave_atsumaru_room(room_id: &str, client_id: Option<&str>) -> Result<(), String> {
+    let mut url = format!("/api/atsumaru/rooms/{}", urlencoding::encode(room_id));
+    if let Some(cid) = client_id.filter(|s| !s.trim().is_empty()) {
+        url.push_str(&format!("?client_id={}", urlencoding::encode(cid)));
+    }
+    let resp = Request::delete(&url)
+        .send()
+        .await
+        .map_err(|e| format!("Network error: {e}"))?;
+    if !resp.ok() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    Ok(())
 }

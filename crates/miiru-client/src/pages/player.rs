@@ -14,15 +14,20 @@ use std::{
 use gloo_timers::future::TimeoutFuture;
 use leptos::{html, prelude::*};
 use miiru_shared::{
-    AppSettings, AutoPauseCueState, BookmarkedCueRecord, CreateBookmarkRequest, EmbeddedSubtitleInfo,
-    FavouriteRecord, JimakuEntry, JimakuFile, MinedWordRecord, PlaybackHeartbeat, SubtitleArchiveEntry,
-    UpsertFavouriteRequest, WatchSessionRecord, active_secondary_cues_for_time, binds::Action,
-    clean_anime_title, compute_auto_playback_rate, episode::{Chapter, EpisodeSubtitles}, format_bytes,
-    group_torrent_videos, is_archive_filename,
-    mining::{AnkiWord, CardKind, MiningCaptureRequest, MiningField},
+    AppSettings, AutoPauseCueState, BookmarkedCueRecord, CreateAtsumaruRoomRequest,
+    CreateBookmarkRequest, EmbeddedSubtitleInfo, FavouriteRecord, JimakuEntry, JimakuFile,
+    MinedWordRecord, PlaybackHeartbeat, ShareMinedWordRequest, SubtitleArchiveEntry,
+    SyncAtsumaruRoomRequest, UpsertFavouriteRequest, WatchSessionRecord,
+    active_secondary_cues_for_time, binds::Action, clean_anime_title, compute_auto_playback_rate,
+    episode::{Chapter, EpisodeSubtitles},
+    format_bytes, group_torrent_videos, is_archive_filename,
+    mining::{AnkiWord, CardKind, MiningCaptureRequest, MiningField, MiningStealRequest},
     normalize_anime_group_key, parse_episode_number, parse_season_number, rank_jimaku_entries,
     rank_jimaku_files_with_season, step_auto_pause_at_cue_end,
-    subtitles::{SkipKind, SkipSegment, SubtitleCue, SubtitleTrack, detect_op_ed_segments_for_duration, parse_subtitle_content},
+    subtitles::{
+        SkipKind, SkipSegment, SubtitleCue, SubtitleTrack, detect_op_ed_segments_for_duration,
+        parse_subtitle_content,
+    },
     suggest_anime_search_queries,
 };
 use analysis::{EpisodeStatistics, WordSegmenter, highlight_index, render_highlighted_text};
@@ -36,10 +41,10 @@ use crate::{
     api,
     icons::{
         IconArrowLeft, IconBookOpen, IconBookmark, IconCaptions, IconChevronLeft,
-        IconChevronRight, IconEye, IconEyeOff, IconHeart, IconLanguages, IconList, IconMaximize,
-        IconMinimize, IconPause, IconPlay, IconRepeat, IconRotateCcw, IconRotateCw, IconSkipBack,
-        IconSkipForward, IconSparkles, IconSquare, IconStepForward, IconTrash2, IconVolume2,
-        IconVolumeX,
+        IconChevronRight, IconEye, IconEyeOff, IconHeart, IconLanguages, IconList, IconLock,
+        IconMaximize, IconMinimize, IconPause, IconPlay, IconRepeat, IconRotateCcw, IconRotateCw,
+        IconSkipBack, IconSkipForward, IconSparkles, IconSquare, IconStepForward, IconTrash2,
+        IconUsers, IconVolume2, IconVolumeX,
     },
     pages::home::{format_duration_sec, PlayerLaunchState},
 };
@@ -357,6 +362,29 @@ pub fn PlayerPage(
     let episode_ended = RwSignal::new(false);
     let show_mined_modal = RwSignal::new(false);
     let show_bookmarks_modal = RwSignal::new(false);
+
+    // Watch Together (Atsumaru) state
+    let wt_room_id = RwSignal::new(
+        initial
+            .as_ref()
+            .and_then(|l| l.watch_together_room_id.clone()),
+    );
+    let wt_latest_event_id = RwSignal::new(
+        initial
+            .as_ref()
+            .map(|l| l.watch_together_latest_event_id)
+            .unwrap_or(0),
+    );
+    let wt_modal_open = RwSignal::new(false);
+    let wt_use_pin = RwSignal::new(false);
+    let wt_pin_code = RwSignal::new(Option::<String>::None);
+    let wt_busy = RwSignal::new(false);
+    let wt_error = RwSignal::new(Option::<String>::None);
+    let wt_participant_count = RwSignal::new(1usize);
+    let wt_catchup_rate = RwSignal::new(Option::<f64>::None);
+    let wt_sync_in_flight = RwSignal::new(false);
+    let wt_notified_paused_peers = StoredValue::new(BTreeSet::<String>::new());
+    let wt_seen_event_ids = StoredValue::new(BTreeSet::<u64>::new());
 
     // Controls auto-hide state (YouTube-style)
     let controls_visible = RwSignal::new(true);
@@ -682,6 +710,8 @@ pub fn PlayerPage(
                 st.subtitle_offset_ms = cur_off;
                 st.secondary_subtitle_track = cur_sec_sub;
                 st.secondary_subtitle_offset_ms = cur_sec_off;
+                st.watch_together_room_id = wt_room_id.try_get_untracked().flatten();
+                st.watch_together_latest_event_id = wt_latest_event_id.try_get_untracked().unwrap_or(0);
             }
         });
     };
@@ -982,26 +1012,31 @@ pub fn PlayerPage(
 
         // Enforce fast-forward over long non-dialogue gaps, returning to normal speed 300ms before next cue
         let auto_rate = if !v.paused() && !is_looping {
-            subtitle_track
+            wt_catchup_rate
                 .try_get_untracked()
                 .flatten()
-                .and_then(|track| {
-                    let cur_media_ms = (cur_sec * 1000.0).round().max(0.0) as u64;
-                    let dur_val = duration.try_get_untracked().unwrap_or(0.0);
-                    let dur_ms = if dur_val.is_finite() && dur_val > 0.0 {
-                        (dur_val * 1000.0).round() as u64
-                    } else {
-                        0
-                    };
-                    let segs = subtitle_segments.get_untracked();
-                    compute_auto_playback_rate(
-                        &track,
-                        &segs,
-                        cur_media_ms,
-                        offset,
-                        dur_ms,
-                        &gen_cfg,
-                    )
+                .or_else(|| {
+                    subtitle_track
+                        .try_get_untracked()
+                        .flatten()
+                        .and_then(|track| {
+                            let cur_media_ms = (cur_sec * 1000.0).round().max(0.0) as u64;
+                            let dur_val = duration.try_get_untracked().unwrap_or(0.0);
+                            let dur_ms = if dur_val.is_finite() && dur_val > 0.0 {
+                                (dur_val * 1000.0).round() as u64
+                            } else {
+                                0
+                            };
+                            let segs = subtitle_segments.get_untracked();
+                            compute_auto_playback_rate(
+                                &track,
+                                &segs,
+                                cur_media_ms,
+                                offset,
+                                dur_ms,
+                                &gen_cfg,
+                            )
+                        })
                 })
         } else {
             None
@@ -1362,6 +1397,24 @@ pub fn PlayerPage(
                                 list.retain(|item| item.id != mw.id && item.note_id != mw.note_id);
                                 list.insert(0, mw);
                             });
+                        }
+                        if let (Some(rid), Some(card)) =
+                            (wt_room_id.try_get_untracked().flatten(), result.shared_card.clone())
+                        {
+                            let cfg_wt = settings.get_untracked().atsumaru;
+                            if cfg_wt.is_configured() {
+                                leptos::task::spawn_local(async move {
+                                    let _ = api::share_atsumaru_mined_word(
+                                        &rid,
+                                        &ShareMinedWordRequest {
+                                            client_id: cfg_wt.client_id,
+                                            miner_name: cfg_wt.display_name,
+                                            card,
+                                        },
+                                    )
+                                    .await;
+                                });
+                            }
                         }
                         if result.updated_fields == 0 {
                             (true, "Anki unchanged".to_string())
@@ -1769,6 +1822,151 @@ pub fn PlayerPage(
                     }
                 }
 
+                if ticks % 17 == 0 {
+                    if let (Some(rid), Some(Some(info))) = (
+                        wt_room_id.try_get_untracked().flatten(),
+                        stream_info.try_get_untracked(),
+                    ) {
+                        let cfg_wt = settings.get_untracked().atsumaru;
+                        if cfg_wt.is_configured() && wt_sync_in_flight.try_get_untracked() == Some(false) {
+                            wt_sync_in_flight.try_set(true);
+                            let (pos_sec, dur_sec, playing_now, rate_now) =
+                                if let Some(Some(v)) = video_ref.try_get_untracked() {
+                                    (
+                                        v.current_time(),
+                                        if v.duration().is_finite() { v.duration() } else { 0.0 },
+                                        !v.paused(),
+                                        v.playback_rate(),
+                                    )
+                                } else {
+                                    (
+                                        current_time.try_get_untracked().unwrap_or(0.0),
+                                        duration.try_get_untracked().unwrap_or(0.0),
+                                        is_playing.try_get_untracked().unwrap_or(false),
+                                        playback_rate.try_get_untracked().unwrap_or(1.0),
+                                    )
+                                };
+                            let last_ev = wt_latest_event_id.try_get_untracked().unwrap_or(0);
+                            let sync_req = SyncAtsumaruRoomRequest {
+                                client_id: cfg_wt.client_id,
+                                display_name: cfg_wt.display_name,
+                                position_sec: pos_sec,
+                                duration_sec: dur_sec,
+                                is_playing: playing_now,
+                                playback_rate: rate_now,
+                                last_event_id: last_ev,
+                            };
+                            let _ = info;
+                            leptos::task::spawn_local(async move {
+                                let res = api::sync_atsumaru_room(&rid, &sync_req).await;
+                                if wt_sync_in_flight.is_disposed() {
+                                    return;
+                                }
+                                wt_sync_in_flight.try_set(false);
+                                if let Ok(sync) = res {
+                                    wt_participant_count.try_set(sync.participant_count);
+                                    wt_catchup_rate.try_set(sync.recommended_playback_rate);
+                                    wt_latest_event_id.try_update(|cur| {
+                                        *cur = (*cur).max(sync.latest_event_id);
+                                    });
+
+                                    // Notify once per >20s pause episode per peer
+                                    let active_paused_ids: BTreeSet<String> = sync
+                                        .peers_paused_over_20s
+                                        .iter()
+                                        .map(|p| p.client_id.clone())
+                                        .collect();
+                                    wt_notified_paused_peers.update_value(|notified| {
+                                        notified.retain(|id| active_paused_ids.contains(id));
+                                        for peer in &sync.peers_paused_over_20s {
+                                            if notified.insert(peer.client_id.clone()) {
+                                                notices.show(Notice {
+                                                    message: format!(
+                                                        "{} paused for {}s — playback is too far apart",
+                                                        peer.display_name, peer.paused_seconds
+                                                    ),
+                                                    action: None,
+                                                });
+                                            }
+                                        }
+                                    });
+
+                                    // Show Steal notification for newly mined cards from peers
+                                    for ev in sync.new_mined_events {
+                                        let is_new = wt_seen_event_ids
+                                            .try_update_value(|seen| seen.insert(ev.event_id))
+                                            .unwrap_or(false);
+                                        if !is_new {
+                                            continue;
+                                        }
+                                        let word_cmp = ev.card.word.trim().to_string();
+                                        let already_in_deck = anki_words.with_untracked(|state| {
+                                            state
+                                                .as_ref()
+                                                .ok()
+                                                .and_then(|opt| opt.as_deref())
+                                                .is_some_and(|list| {
+                                                    list.iter().any(|w| {
+                                                        w.word.eq_ignore_ascii_case(&word_cmp)
+                                                    })
+                                                })
+                                        });
+                                        let msg = if already_in_deck {
+                                            format!(
+                                                "{} mined \"{}\" (already in your deck)",
+                                                ev.miner_name, ev.card.word
+                                            )
+                                        } else {
+                                            format!(
+                                                "{} mined a word: {}",
+                                                ev.miner_name, ev.card.word
+                                            )
+                                        };
+                                        let card_to_steal = ev.card.clone();
+                                        notices.show(Notice {
+                                            message: msg,
+                                            action: Some(NoticeAction {
+                                                label: "Steal".into(),
+                                                callback: Callback::new(move |()| {
+                                                    let card = card_to_steal.clone();
+                                                    leptos::task::spawn_local(async move {
+                                                        match api::steal_mined_card(&MiningStealRequest { card }).await {
+                                                            Ok(stolen) => {
+                                                                deck_refetch.try_update(|n| *n += 1);
+                                                                if let Some(mw) = stolen.mined_word {
+                                                                    mined_words.try_update(|list| {
+                                                                        list.retain(|item| item.id != mw.id && item.note_id != mw.note_id);
+                                                                        list.insert(0, mw);
+                                                                    });
+                                                                }
+                                                                let toast = if stolen.already_in_deck {
+                                                                    format!(
+                                                                        "Copied '{}' to {} (already in deck)",
+                                                                        stolen.word, stolen.deck
+                                                                    )
+                                                                } else {
+                                                                    format!(
+                                                                        "Stole card '{}' to {}",
+                                                                        stolen.word, stolen.deck
+                                                                    )
+                                                                };
+                                                                let _ = show_mining_toast.try_run((true, toast));
+                                                            }
+                                                            Err(err) => {
+                                                                let _ = show_mining_toast.try_run((false, err));
+                                                            }
+                                                        }
+                                                    });
+                                                }),
+                                            }),
+                                        });
+                                    }
+                                }
+                            });
+                        }
+                    }
+                }
+
                 if ticks % 40 == 0 {
                     if let Some(Some(info)) = stream_info.try_get_untracked() {
                         if let Ok(updated) = api::fetch_stream_status(info.torrent_id).await {
@@ -1804,8 +2002,85 @@ pub fn PlayerPage(
         on_cleanup(move || {
             alive_drop.store(false, Ordering::Relaxed);
             send_heartbeat_now();
+            if let Some(rid) = wt_room_id.try_get_untracked().flatten() {
+                let cid = settings.get_untracked().atsumaru.client_id;
+                leptos::task::spawn_local(async move {
+                    let _ = api::leave_atsumaru_room(&rid, Some(&cid)).await;
+                });
+            }
         });
     }
+
+    let push_wt_room_cb = Callback::new(move |(use_pin, regenerate_pin): (bool, bool)| {
+        let Some(Some(info)) = stream_info.try_get_untracked() else {
+            return;
+        };
+        let fid = selected_file_id.try_get_untracked().unwrap_or(0);
+        let fname = info
+            .files
+            .iter()
+            .find(|f| f.file_id == fid)
+            .map(|f| f.name.clone())
+            .unwrap_or_else(|| info.name.clone());
+        let cfg = settings.get_untracked().atsumaru;
+        if !cfg.is_configured() {
+            wt_error.try_set(Some(
+                "Configure Atsumaru Server URL and API key in Settings → Atsumaru.".to_string(),
+            ));
+            return;
+        }
+        let mag = magnet_or_url.try_get_untracked().unwrap_or_default();
+        let fallback_mag = if mag.is_empty() {
+            format!("magnet:?xt=urn:btih:{}", info.info_hash)
+        } else {
+            mag
+        };
+        let sub_data = subtitle_track.try_get_untracked().flatten();
+        let sec_sub_data = secondary_subtitle_track.try_get_untracked().flatten();
+        let req = CreateAtsumaruRoomRequest {
+            room_id: wt_room_id.try_get_untracked().flatten(),
+            host_client_id: cfg.client_id,
+            host_name: cfg.display_name,
+            torrent_title: info.name,
+            anime_title: None,
+            cover_url: None,
+            magnet_or_url: fallback_mag,
+            info_hash: info.info_hash,
+            file_id: fid,
+            file_name: fname,
+            position_sec: current_time.try_get_untracked().unwrap_or(0.0),
+            duration_sec: duration.try_get_untracked().unwrap_or(0.0),
+            is_playing: is_playing.try_get_untracked().unwrap_or(false),
+            playback_rate: playback_rate.try_get_untracked().unwrap_or(1.0),
+            subtitle_track: sub_data.as_ref().map(|t| t.label.clone()),
+            subtitle_track_data: sub_data,
+            subtitle_offset_ms: subtitle_offset_ms.try_get_untracked().unwrap_or(0),
+            secondary_subtitle_track: sec_sub_data.as_ref().map(|t| t.label.clone()),
+            secondary_subtitle_track_data: sec_sub_data,
+            secondary_subtitle_offset_ms: secondary_subtitle_offset_ms
+                .try_get_untracked()
+                .unwrap_or(0),
+            use_pin,
+            regenerate_pin,
+        };
+        wt_busy.try_set(true);
+        wt_error.try_set(None);
+        leptos::task::spawn_local(async move {
+            match api::create_atsumaru_room(&req).await {
+                Ok(resp) => {
+                    wt_room_id.try_set(Some(resp.room_id));
+                    wt_use_pin.try_set(resp.has_pin);
+                    wt_pin_code.try_set(resp.pin_code);
+                    wt_participant_count.try_set(resp.room.participant_count);
+                    sync_launch_snapshot();
+                }
+                Err(e) => {
+                    wt_error.try_set(Some(e));
+                }
+            }
+            wt_busy.try_set(false);
+        });
+    });
 
     // Video actions
     let toggle_play = move || {
@@ -2228,9 +2503,14 @@ pub fn PlayerPage(
     // Global window keydown listener (capture phase) & document fullscreenchange listener
     if let Some(win) = web_sys::window() {
         let key_cb = Closure::wrap(Box::new(move |ev: web_sys::KeyboardEvent| {
-            if ev.is_composing() || download_open.get_untracked() {
-                if ev.key() == "Escape" && download_open.get_untracked() {
-                    download_open.set(false);
+            if ev.is_composing() || download_open.get_untracked() || wt_modal_open.get_untracked() {
+                if ev.key() == "Escape" {
+                    if download_open.get_untracked() {
+                        download_open.set(false);
+                    }
+                    if wt_modal_open.get_untracked() {
+                        wt_modal_open.set(false);
+                    }
                 }
                 return;
             }
@@ -2829,12 +3109,44 @@ pub fn PlayerPage(
                             <span>{move || if is_current_favourited.get() { "Saved" } else { "Favourite" }}</span>
                         </button>
 
+                        <Show when=move || settings.with(|s| s.atsumaru.is_configured()) || wt_room_id.get().is_some()>
+                            <button
+                                class=move || if wt_room_id.get().is_some() { "btn btn-secondary btn-sm" } else { "btn btn-ghost btn-sm" }
+                                type="button"
+                                title="Start or manage Watch Together session on Atsumaru"
+                                on:click=move |_| {
+                                    wt_modal_open.set(true);
+                                    if wt_room_id.get_untracked().is_none() {
+                                        let _ = push_wt_room_cb.try_run((wt_use_pin.get_untracked(), false));
+                                    }
+                                }
+                            >
+                                <IconUsers size=14 />
+                                <span>
+                                    {move || {
+                                        if wt_room_id.get().is_some() {
+                                            format!("Watch together ({})", wt_participant_count.get())
+                                        } else {
+                                            "Watch together".to_string()
+                                        }
+                                    }}
+                                </span>
+                            </button>
+                        </Show>
+
                         <button
                             class="btn btn-danger btn-sm"
                             type="button"
-                            title="Stop Torrent Stream"
+                            title="Stop Stream"
                             on:click=move |_| {
                                 send_heartbeat_now();
+                                if let Some(rid) = wt_room_id.try_get_untracked().flatten() {
+                                    wt_room_id.try_set(None);
+                                    let cid = settings.get_untracked().atsumaru.client_id;
+                                    leptos::task::spawn_local(async move {
+                                        let _ = api::leave_atsumaru_room(&rid, Some(&cid)).await;
+                                    });
+                                }
                                 if let Some(info) = stream_info.get_untracked() {
                                     let tid = info.torrent_id;
                                     leptos::task::spawn_local(async move {
@@ -4747,6 +5059,25 @@ pub fn PlayerPage(
                                                                                                         list.insert(0, mw);
                                                                                                     });
                                                                                                 }
+                                                                                                if let (Some(rid), Some(card)) = (
+                                                                                                    wt_room_id.try_get_untracked().flatten(),
+                                                                                                    result.shared_card.clone(),
+                                                                                                ) {
+                                                                                                    let cfg_wt = settings.get_untracked().atsumaru;
+                                                                                                    if cfg_wt.is_configured() {
+                                                                                                        leptos::task::spawn_local(async move {
+                                                                                                            let _ = api::share_atsumaru_mined_word(
+                                                                                                                &rid,
+                                                                                                                &ShareMinedWordRequest {
+                                                                                                                    client_id: cfg_wt.client_id,
+                                                                                                                    miner_name: cfg_wt.display_name,
+                                                                                                                    card,
+                                                                                                                },
+                                                                                                            )
+                                                                                                            .await;
+                                                                                                        });
+                                                                                                    }
+                                                                                                }
                                                                                                 if result.updated_fields == 0 {
                                                                                                     (true, "Anki unchanged".to_string())
                                                                                                 } else {
@@ -4799,6 +5130,121 @@ pub fn PlayerPage(
                             </div>
                         }
                     }}
+                </Show>
+
+                <Show when=move || wt_modal_open.get()>
+                    <div
+                        class="modal-backdrop"
+                        on:click=move |_| wt_modal_open.set(false)
+                    >
+                        <div
+                            class="modal-card card"
+                            role="dialog"
+                            aria-modal="true"
+                            aria-labelledby="wt-host-modal-title"
+                            on:click=move |ev| ev.stop_propagation()
+                        >
+                            <div class="section-header">
+                                <div class="modal-header">
+                                    <IconUsers size=18 />
+                                    <h3 id="wt-host-modal-title">"Watch Together — Atsumaru"</h3>
+                                </div>
+                                <button
+                                    type="button"
+                                    class="btn btn-ghost btn-sm"
+                                    on:click=move |_| wt_modal_open.set(false)
+                                >
+                                    "Close"
+                                </button>
+                            </div>
+
+                            <p class="page-subtitle">
+                                "Peers connected to the same Atsumaru server will see this title in Currently Watching with a Watching together tag. Pausing lets you mine words without stopping others, and resuming speeds up playback until you catch up."
+                            </p>
+
+                            <Show when=move || wt_room_id.get().is_some()>
+                                <div class="wt-status-row">
+                                    <span class="badge badge-accent">
+                                        {move || format!("{} watching", wt_participant_count.get())}
+                                    </span>
+                                    <span class="text-sub">
+                                        {move || format!("Room: {}", wt_room_id.get().unwrap_or_default())}
+                                    </span>
+                                </div>
+                            </Show>
+
+                            <label class="checkbox-label">
+                                <input
+                                    type="checkbox"
+                                    disabled=move || wt_busy.get()
+                                    prop:checked=move || wt_use_pin.get()
+                                    on:change=move |ev| {
+                                        let checked = event_target_checked(&ev);
+                                        wt_use_pin.set(checked);
+                                        let _ = push_wt_room_cb.try_run((checked, false));
+                                    }
+                                />
+                                <span>"Enable random 6-character PIN code to join"</span>
+                            </label>
+
+                            <Show when=move || wt_use_pin.get() && wt_pin_code.get().is_some()>
+                                <div class="wt-pin-display card">
+                                    <div class="wt-pin-meta">
+                                        <IconLock size=15 />
+                                        <span>"Room PIN Code:"</span>
+                                    </div>
+                                    <code class="wt-pin-code">{move || wt_pin_code.get().unwrap_or_default()}</code>
+                                    <button
+                                        type="button"
+                                        class="btn btn-ghost btn-sm"
+                                        disabled=move || wt_busy.get()
+                                        on:click=move |_| {
+                                            let _ = push_wt_room_cb.try_run((true, true));
+                                        }
+                                    >
+                                        "New Code"
+                                    </button>
+                                </div>
+                            </Show>
+
+                            <Show when=move || wt_error.get().is_some()>
+                                <div class="alert alert-danger">
+                                    {move || wt_error.get().unwrap_or_default()}
+                                </div>
+                            </Show>
+
+                            <div class="modal-actions">
+                                <Show when=move || wt_room_id.get().is_some()>
+                                    <button
+                                        type="button"
+                                        class="btn btn-danger btn-sm"
+                                        on:click=move |_| {
+                                            if let Some(rid) = wt_room_id.get_untracked() {
+                                                let cid = settings.get_untracked().atsumaru.client_id;
+                                                wt_room_id.set(None);
+                                                wt_pin_code.set(None);
+                                                wt_catchup_rate.set(None);
+                                                wt_modal_open.set(false);
+                                                leptos::task::spawn_local(async move {
+                                                    let _ = api::leave_atsumaru_room(&rid, Some(&cid)).await;
+                                                });
+                                            }
+                                        }
+                                    >
+                                        "End Watch Together"
+                                    </button>
+                                </Show>
+                                <button
+                                    type="button"
+                                    class="btn btn-primary btn-sm"
+                                    disabled=move || wt_busy.get()
+                                    on:click=move |_| wt_modal_open.set(false)
+                                >
+                                    "Done"
+                                </button>
+                            </div>
+                        </div>
+                    </div>
                 </Show>
             </Show>
         </div>

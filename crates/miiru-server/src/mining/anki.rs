@@ -140,4 +140,33 @@ impl<'a> AnkiConnect<'a> {
         )
         .await
     }
+
+    pub async fn model_field_names(&self, model: &str) -> Result<Vec<String>> {
+        self.call("modelFieldNames", json!({ "modelName": model }))
+            .await
+    }
+
+    pub async fn add_note(
+        &self,
+        deck: &str,
+        model: &str,
+        fields: BTreeMap<String, String>,
+        tags: Vec<String>,
+    ) -> Result<u64> {
+        self.call(
+            "addNote",
+            json!({
+                "note": {
+                    "deckName": deck,
+                    "modelName": model,
+                    "fields": fields,
+                    "options": {
+                        "allowDuplicate": true
+                    },
+                    "tags": tags,
+                }
+            }),
+        )
+        .await
+    }
 }

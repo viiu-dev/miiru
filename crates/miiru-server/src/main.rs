@@ -1,4 +1,5 @@
 mod db;
+mod discord;
 mod episode;
 mod jimaku;
 mod mining;
@@ -9,7 +10,8 @@ mod trackers;
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 
 use axum::{
-    extract::{Path, Query, Request, State},
+    body::Body,
+    extract::{DefaultBodyLimit, Path, Query, Request, State},
     http::{header, HeaderMap, StatusCode},
     middleware::{self, Next},
     response::{Html, IntoResponse, Json, Response},
@@ -17,16 +19,19 @@ use axum::{
     Router,
 };
 use db::Database;
-use futures::future::join_all;
+use discord::DiscordRpc;
+use futures::{future::join_all, StreamExt};
 use jimaku::JimakuClient;
 use miiru_shared::{
     clean_anime_title, extract_anime_title_candidates, normalize_anime_group_key,
-    mining::{MiningCaptureRequest, MiningCatalogRequest},
-    AppSettings, CreateBookmarkRequest, FlareSolverrConfig, PlaybackHeartbeat, StartStreamRequest,
-    UpsertFavouriteRequest,
+    mining::{MiningCaptureRequest, MiningCatalogRequest, MiningStealRequest},
+    AppSettings, AtsumaruConfig, AtsumaruRoomSummary, AtsumaruTestResponse, CreateAtsumaruRoomRequest,
+    CreateBookmarkRequest, FlareSolverrConfig, JoinAtsumaruRoomRequest, PlaybackHeartbeat,
+    ShareMinedWordRequest, StartStreamRequest, SyncAtsumaruRoomRequest, UpsertFavouriteRequest,
 };
 use serde::{Deserialize, Serialize};
 use stream::StreamManager;
+use tokio::io::AsyncWriteExt;
 use tower_http::{cors::CorsLayer, services::ServeDir, trace::TraceLayer};
 use trackers::flaresolverr::{FlareSolverrClient, FlareSolverrProcessManager};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
@@ -39,6 +44,8 @@ struct AppState {
     flaresolverr_mgr: FlareSolverrProcessManager,
     jimaku: JimakuClient,
     streams: Arc<StreamManager>,
+    discord: DiscordRpc,
+    data_dir: PathBuf,
     mining_job: Arc<tokio::sync::Mutex<()>>,
     assets_dir: PathBuf,
     releases: Arc<
@@ -117,13 +124,21 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
+    let initial_mined = db.list_mined_words(None, None, None, None).unwrap_or_default();
+    let discord = DiscordRpc::start(
+        initial_mined.len(),
+        initial_mined.first().map(|w| w.word.clone()),
+    );
+
     let state = AppState {
         db,
         http: http.clone(),
-        flaresolverr: FlareSolverrClient::with_data_dir(http.clone(), data_dir),
+        flaresolverr: FlareSolverrClient::with_data_dir(http.clone(), data_dir.clone()),
         flaresolverr_mgr,
         jimaku: JimakuClient::new(http),
         streams,
+        discord,
+        data_dir,
         mining_job: Arc::new(tokio::sync::Mutex::new(())),
         assets_dir: assets_dir.clone(),
         releases: Default::default(),
@@ -144,8 +159,12 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/flaresolverr/manage/install", post(manage_flaresolverr_install))
         .route("/api/flaresolverr/manage/start", post(manage_flaresolverr_start))
         .route("/api/flaresolverr/manage/stop", post(manage_flaresolverr_stop))
-        // Torrent streaming
+        // Torrent, YouTube & local video streaming
         .route("/api/stream/start", post(start_stream))
+        .route(
+            "/api/stream/local-upload",
+            post(upload_local_stream).layer(DefaultBodyLimit::disable()),
+        )
         .route("/api/stream/{torrent_id}/status", get(stream_status))
         .route("/api/stream/{torrent_id}", delete(stop_stream))
         .route("/api/stream/{torrent_id}/{file_id}", get(stream_video))
@@ -206,11 +225,24 @@ async fn main() -> anyhow::Result<()> {
                 .route("/api/mining/catalog", post(mining_catalog))
                 .route("/api/mining/latest", get(mining_latest_note))
                 .route("/api/mining/capture", post(mining_capture))
+                .route("/api/mining/steal", post(mining_steal))
                 .route("/api/mining/words", get(get_mined_words))
                 .route("/api/mining/words/{id}", delete(delete_mined_word))
                 .route("/api/mining/known-words", get(get_known_anki_words))
                 .route("/api/bookmarks", get(get_bookmarks).post(post_bookmark))
                 .route("/api/bookmarks/{id}", delete(delete_bookmark))
+                .route("/api/atsumaru/test", post(atsumaru_test))
+                .route(
+                    "/api/atsumaru/rooms",
+                    get(atsumaru_list_rooms).post(atsumaru_create_room),
+                )
+                .route("/api/atsumaru/rooms/{room_id}/join", post(atsumaru_join_room))
+                .route("/api/atsumaru/rooms/{room_id}/sync", post(atsumaru_sync_room))
+                .route(
+                    "/api/atsumaru/rooms/{room_id}/mined",
+                    post(atsumaru_share_mined),
+                )
+                .route("/api/atsumaru/rooms/{room_id}", delete(atsumaru_leave_room))
                 .route_layer(middleware::from_fn(local_origin)),
         )
         .layer(TraceLayer::new_for_http())
@@ -367,6 +399,67 @@ async fn start_stream(
             return Json(info).into_response();
         }
     }
+
+    let raw = req.magnet_or_url.trim();
+    if let Some(hash) = raw.strip_prefix("local-hash:") {
+        let dir = state.data_dir.join("local-files");
+        let prefix = format!("{hash}--");
+        let found = std::fs::read_dir(&dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .find(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(&prefix)
+            })
+            .map(|e| e.path());
+        if let Some(path) = found {
+            return match state.streams.register_local_file(
+                path,
+                Some(hash.to_string()),
+                req.title.clone(),
+                "Local File",
+            ) {
+                Ok(info) => Json(info).into_response(),
+                Err(e) => json_error(StatusCode::NOT_FOUND, format!("{e:#}")),
+            };
+        }
+    }
+
+    if stream::youtube::is_youtube_url(raw) {
+        match stream::youtube::download_youtube_video(&state.http, &state.data_dir, raw).await {
+            Ok((video_id, video_path, yt_title)) => {
+                let title = req
+                    .title
+                    .filter(|t| !t.trim().is_empty())
+                    .unwrap_or(yt_title);
+                return match state.streams.register_local_file(
+                    video_path,
+                    Some(format!("yt-{video_id}")),
+                    Some(title),
+                    "YouTube",
+                ) {
+                    Ok(info) => Json(info).into_response(),
+                    Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
+                };
+            }
+            Err(e) => return json_error(StatusCode::BAD_GATEWAY, format!("{e:#}")),
+        }
+    }
+
+    if let Some(local_path) = stream::parse_local_file_path(raw) {
+        return match state
+            .streams
+            .register_local_file(local_path, None, req.title.clone(), "Local File")
+        {
+            Ok(info) => Json(info).into_response(),
+            Err(e) => json_error(StatusCode::BAD_REQUEST, format!("{e:#}")),
+        };
+    }
+
     let settings = match state.db.get_settings(None) {
         Ok(s) => s,
         Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
@@ -396,6 +489,87 @@ async fn start_stream(
     }
 }
 
+#[derive(Deserialize)]
+struct LocalUploadQuery {
+    name: Option<String>,
+}
+
+async fn upload_local_stream(
+    State(state): State<AppState>,
+    Query(query): Query<LocalUploadQuery>,
+    body: Body,
+) -> Response {
+    let raw_name = query
+        .name
+        .as_deref()
+        .unwrap_or("local-video.mp4")
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("local-video.mp4")
+        .trim();
+    let sanitized: String = raw_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_control() || matches!(c, '/' | '\\' | ':' | '\0') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let clean_name = if sanitized.is_empty() {
+        "local-video.mp4".to_string()
+    } else {
+        sanitized
+    };
+
+    let now_nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64;
+    let hash = format!("local-{now_nanos:016x}");
+    let dir = state.data_dir.join("local-files");
+    if let Err(e) = tokio::fs::create_dir_all(&dir).await {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, e);
+    }
+    let dest_path = dir.join(format!("{hash}--{clean_name}"));
+    let mut file = match tokio::fs::File::create(&dest_path).await {
+        Ok(f) => f,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+
+    let mut data_stream = body.into_data_stream();
+    while let Some(chunk) = data_stream.next().await {
+        match chunk {
+            Ok(bytes) => {
+                if let Err(e) = file.write_all(&bytes).await {
+                    let _ = tokio::fs::remove_file(&dest_path).await;
+                    return json_error(StatusCode::INTERNAL_SERVER_ERROR, e);
+                }
+            }
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&dest_path).await;
+                return json_error(StatusCode::BAD_REQUEST, e);
+            }
+        }
+    }
+    if let Err(e) = file.flush().await {
+        let _ = tokio::fs::remove_file(&dest_path).await;
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, e);
+    }
+    drop(file);
+
+    match state.streams.register_local_file(
+        dest_path,
+        Some(hash),
+        Some(clean_name),
+        "Local File",
+    ) {
+        Ok(info) => Json(info).into_response(),
+        Err(e) => json_error(StatusCode::BAD_REQUEST, format!("{e:#}")),
+    }
+}
+
 async fn stream_status(
     State(state): State<AppState>,
     Path(torrent_id): Path<usize>,
@@ -410,6 +584,7 @@ async fn stop_stream(
     State(state): State<AppState>,
     Path(torrent_id): Path<usize>,
 ) -> Response {
+    state.discord.set_watching(None);
     match state.streams.stop_stream(torrent_id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
@@ -460,6 +635,13 @@ async fn post_playback_heartbeat(
     State(state): State<AppState>,
     Json(hb): Json<PlaybackHeartbeat>,
 ) -> Response {
+    let display = clean_anime_title(&hb.torrent_title);
+    let title = if display.is_empty() {
+        hb.file_name.clone()
+    } else {
+        display
+    };
+    state.discord.set_watching(Some(title));
     match state.db.upsert_playback_heartbeat(&hb) {
         Ok(rec) => Json(rec).into_response(),
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
@@ -838,7 +1020,40 @@ async fn mining_capture(
         Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
     match mining::update_latest(&state.db, &state.http, &state.streams, &settings, req).await {
-        Ok(result) => Json(result).into_response(),
+        Ok(result) => {
+            if result.mined_word.is_some() {
+                if let Ok(all) = state.db.list_mined_words(None, None, None, None) {
+                    state
+                        .discord
+                        .record_mined_word(all.len(), all.first().map(|w| w.word.clone()));
+                }
+            }
+            Json(result).into_response()
+        }
+        Err(e) => json_error(StatusCode::BAD_REQUEST, format!("{e:#}")),
+    }
+}
+
+async fn mining_steal(
+    State(state): State<AppState>,
+    Json(req): Json<MiningStealRequest>,
+) -> Response {
+    let Ok(_job) = state.mining_job.try_lock() else {
+        return json_error(StatusCode::CONFLICT, "A mining update is already in progress.");
+    };
+    let settings = match state.db.get_settings(None) {
+        Ok(settings) => settings,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    match mining::steal_card(&state.db, &state.http, &settings, req.card).await {
+        Ok(result) => {
+            if let Ok(all) = state.db.list_mined_words(None, None, None, None) {
+                state
+                    .discord
+                    .record_mined_word(all.len(), all.first().map(|w| w.word.clone()));
+            }
+            Json(result).into_response()
+        }
         Err(e) => json_error(StatusCode::BAD_REQUEST, format!("{e:#}")),
     }
 }
@@ -916,4 +1131,317 @@ async fn delete_bookmark(State(state): State<AppState>, Path(id): Path<i64>) -> 
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
+}
+
+fn atsumaru_endpoint(base: &str, suffix: &str) -> Result<String, Response> {
+    let trimmed = base.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "Configure Atsumaru server URL and API key in Settings → Atsumaru.",
+        ));
+    }
+    let normalized = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    };
+    let parsed = url::Url::parse(&normalized)
+        .map_err(|e| json_error(StatusCode::BAD_REQUEST, format!("Invalid Atsumaru URL: {e}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "Atsumaru URL must use HTTP or HTTPS.",
+        ));
+    }
+    Ok(format!(
+        "{}{}",
+        normalized.trim_end_matches('/'),
+        suffix
+    ))
+}
+
+fn atsumaru_cfg_from_db(state: &AppState) -> Result<AtsumaruConfig, Response> {
+    let settings = state
+        .db
+        .get_settings(None)
+        .map_err(|e| json_error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    if !settings.atsumaru.is_configured() {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "Atsumaru is not configured in Settings → Atsumaru.",
+        ));
+    }
+    Ok(settings.atsumaru)
+}
+
+async fn forward_atsumaru_json(
+    http: &reqwest::Client,
+    method: reqwest::Method,
+    url: &str,
+    api_key: &str,
+    body: Option<serde_json::Value>,
+) -> Response {
+    let mut builder = http
+        .request(method, url)
+        .timeout(std::time::Duration::from_secs(10))
+        .header(header::AUTHORIZATION, format!("Bearer {}", api_key.trim()));
+    if let Some(json_body) = body {
+        builder = builder.json(&json_body);
+    }
+    let resp = match builder.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            return json_error(
+                StatusCode::BAD_GATEWAY,
+                format!("Could not reach Atsumaru server: {e}"),
+            );
+        }
+    };
+    let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    if status == StatusCode::NO_CONTENT {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    let text = resp.text().await.unwrap_or_default();
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
+        (status, Json(val)).into_response()
+    } else if !status.is_success() {
+        json_error(status, if text.is_empty() { "Atsumaru error".to_string() } else { text })
+    } else {
+        status.into_response()
+    }
+}
+
+async fn atsumaru_test(
+    State(state): State<AppState>,
+    Json(cfg): Json<AtsumaruConfig>,
+) -> Response {
+    let url = match atsumaru_endpoint(&cfg.url, "/api/health") {
+        Ok(u) => u,
+        Err(_) => {
+            return Json(AtsumaruTestResponse {
+                ok: false,
+                message: "Enter a valid Atsumaru HTTP/HTTPS URL.".to_string(),
+                active_rooms: 0,
+            })
+            .into_response();
+        }
+    };
+    if cfg.api_key.trim().is_empty() {
+        return Json(AtsumaruTestResponse {
+            ok: false,
+            message: "Enter the API key from Atsumaru config.toml.".to_string(),
+            active_rooms: 0,
+        })
+        .into_response();
+    }
+    #[derive(Deserialize)]
+    struct UpstreamHealth {
+        ok: bool,
+        active_rooms: Option<usize>,
+    }
+    match state
+        .http
+        .get(&url)
+        .timeout(std::time::Duration::from_secs(6))
+        .header(header::AUTHORIZATION, format!("Bearer {}", cfg.api_key.trim()))
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => match r.json::<UpstreamHealth>().await {
+            Ok(h) if h.ok => Json(AtsumaruTestResponse {
+                ok: true,
+                message: format!(
+                    "Connected to Atsumaru ({} active room(s)).",
+                    h.active_rooms.unwrap_or(0)
+                ),
+                active_rooms: h.active_rooms.unwrap_or(0),
+            })
+            .into_response(),
+            Ok(_) | Err(_) => Json(AtsumaruTestResponse {
+                ok: false,
+                message: "Unexpected response from Atsumaru server.".to_string(),
+                active_rooms: 0,
+            })
+            .into_response(),
+        },
+        Ok(r) if r.status() == reqwest::StatusCode::UNAUTHORIZED => Json(AtsumaruTestResponse {
+            ok: false,
+            message: "Authentication failed: check the Atsumaru API key.".to_string(),
+            active_rooms: 0,
+        })
+        .into_response(),
+        Ok(r) => Json(AtsumaruTestResponse {
+            ok: false,
+            message: format!("Atsumaru returned HTTP {}.", r.status().as_u16()),
+            active_rooms: 0,
+        })
+        .into_response(),
+        Err(e) => Json(AtsumaruTestResponse {
+            ok: false,
+            message: format!("Could not connect to Atsumaru: {e}"),
+            active_rooms: 0,
+        })
+        .into_response(),
+    }
+}
+
+async fn atsumaru_list_rooms(State(state): State<AppState>) -> Response {
+    let settings = match state.db.get_settings(None) {
+        Ok(s) => s,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    if !settings.atsumaru.is_configured() {
+        return Json(Vec::<AtsumaruRoomSummary>::new()).into_response();
+    }
+    let url = match atsumaru_endpoint(&settings.atsumaru.url, "/api/rooms") {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    forward_atsumaru_json(
+        &state.http,
+        reqwest::Method::GET,
+        &url,
+        &settings.atsumaru.api_key,
+        None,
+    )
+    .await
+}
+
+async fn atsumaru_create_room(
+    State(state): State<AppState>,
+    Json(mut req): Json<CreateAtsumaruRoomRequest>,
+) -> Response {
+    let cfg = match atsumaru_cfg_from_db(&state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    if req.host_client_id.trim().is_empty() {
+        req.host_client_id = cfg.client_id.clone();
+    }
+    if req.host_name.trim().is_empty() {
+        req.host_name = cfg.display_name.clone();
+    }
+    if req.anime_title.is_none() {
+        let cleaned = clean_anime_title(&req.torrent_title);
+        if !cleaned.is_empty() {
+            req.anime_title = Some(cleaned);
+        }
+    }
+    let url = match atsumaru_endpoint(&cfg.url, "/api/rooms") {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    let val = serde_json::to_value(req).unwrap_or_default();
+    forward_atsumaru_json(&state.http, reqwest::Method::POST, &url, &cfg.api_key, Some(val)).await
+}
+
+async fn atsumaru_join_room(
+    State(state): State<AppState>,
+    Path(room_id): Path<String>,
+    Json(mut req): Json<JoinAtsumaruRoomRequest>,
+) -> Response {
+    let cfg = match atsumaru_cfg_from_db(&state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    if req.client_id.trim().is_empty() {
+        req.client_id = cfg.client_id.clone();
+    }
+    if req.display_name.trim().is_empty() {
+        req.display_name = cfg.display_name.clone();
+    }
+    let url = match atsumaru_endpoint(
+        &cfg.url,
+        &format!("/api/rooms/{}/join", urlencoding::encode(&room_id)),
+    ) {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    let val = serde_json::to_value(req).unwrap_or_default();
+    forward_atsumaru_json(&state.http, reqwest::Method::POST, &url, &cfg.api_key, Some(val)).await
+}
+
+async fn atsumaru_sync_room(
+    State(state): State<AppState>,
+    Path(room_id): Path<String>,
+    Json(mut req): Json<SyncAtsumaruRoomRequest>,
+) -> Response {
+    let cfg = match atsumaru_cfg_from_db(&state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    if req.client_id.trim().is_empty() {
+        req.client_id = cfg.client_id.clone();
+    }
+    if req.display_name.trim().is_empty() {
+        req.display_name = cfg.display_name.clone();
+    }
+    let url = match atsumaru_endpoint(
+        &cfg.url,
+        &format!("/api/rooms/{}/sync", urlencoding::encode(&room_id)),
+    ) {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    let val = serde_json::to_value(req).unwrap_or_default();
+    forward_atsumaru_json(&state.http, reqwest::Method::POST, &url, &cfg.api_key, Some(val)).await
+}
+
+async fn atsumaru_share_mined(
+    State(state): State<AppState>,
+    Path(room_id): Path<String>,
+    Json(mut req): Json<ShareMinedWordRequest>,
+) -> Response {
+    let cfg = match atsumaru_cfg_from_db(&state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    if req.client_id.trim().is_empty() {
+        req.client_id = cfg.client_id.clone();
+    }
+    if req.miner_name.trim().is_empty() {
+        req.miner_name = cfg.display_name.clone();
+    }
+    let url = match atsumaru_endpoint(
+        &cfg.url,
+        &format!("/api/rooms/{}/mined", urlencoding::encode(&room_id)),
+    ) {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    let val = serde_json::to_value(req).unwrap_or_default();
+    forward_atsumaru_json(&state.http, reqwest::Method::POST, &url, &cfg.api_key, Some(val)).await
+}
+
+#[derive(Deserialize)]
+struct LeaveRoomQuery {
+    client_id: Option<String>,
+}
+
+async fn atsumaru_leave_room(
+    State(state): State<AppState>,
+    Path(room_id): Path<String>,
+    Query(query): Query<LeaveRoomQuery>,
+) -> Response {
+    let cfg = match atsumaru_cfg_from_db(&state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let cid = query
+        .client_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| cfg.client_id.clone());
+    let url = match atsumaru_endpoint(
+        &cfg.url,
+        &format!(
+            "/api/rooms/{}?client_id={}",
+            urlencoding::encode(&room_id),
+            urlencoding::encode(&cid)
+        ),
+    ) {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    forward_atsumaru_json(&state.http, reqwest::Method::DELETE, &url, &cfg.api_key, None).await
 }

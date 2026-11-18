@@ -1,19 +1,22 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use leptos::prelude::*;
+use leptos::{html, prelude::*};
 use wasm_bindgen::JsCast;
+use web_sys::HtmlInputElement;
 use miiru_shared::{
-    ActiveStreamInfo, AppSettings, BookmarkedCueRecord, FavouriteRecord, MinedWordRecord,
-    StartStreamRequest, TorrentSearchResult, UpsertFavouriteRequest, WatchSessionRecord,
-    clean_anime_title, episode::{EpisodeRelease, EpisodeSubtitles, OfflineEpisode}, format_bytes,
-    normalize_anime_group_key, parse_episode_number, subtitles::SubtitleTrack,
+    ActiveStreamInfo, AppSettings, AtsumaruRoomSummary, BookmarkedCueRecord, FavouriteRecord,
+    JoinAtsumaruRoomRequest, MinedWordRecord, StartStreamRequest, TorrentSearchResult,
+    UpsertFavouriteRequest, WatchSessionRecord, clean_anime_title,
+    episode::{EpisodeRelease, EpisodeSubtitles, OfflineEpisode},
+    format_bytes, normalize_anime_group_key, parse_episode_number,
+    subtitles::SubtitleTrack,
 };
 
 use crate::{
     api,
     icons::{
-        IconBookOpen, IconBookmark, IconFilter, IconHeart, IconPlay, IconRefreshCw, IconSearch,
-        IconTrash2,
+        IconBookOpen, IconBookmark, IconFilter, IconFolder, IconHeart, IconLock, IconPlay,
+        IconRefreshCw, IconSearch, IconTrash2, IconUsers,
     },
 };
 
@@ -26,6 +29,8 @@ pub struct PlayerLaunchState {
     pub subtitle_offset_ms: i64,
     pub secondary_subtitle_track: Option<SubtitleTrack>,
     pub secondary_subtitle_offset_ms: i64,
+    pub watch_together_room_id: Option<String>,
+    pub watch_together_latest_event_id: u64,
 }
 
 pub fn format_duration_sec(sec: f64) -> String {
@@ -66,10 +71,18 @@ pub fn HomePage(
 
     let releases = RwSignal::new(BTreeMap::<String, EpisodeRelease>::new());
     let downloads = RwSignal::new(Vec::<OfflineEpisode>::new());
+    let watch_together_rooms = RwSignal::new(Vec::<AtsumaruRoomSummary>::new());
+    let local_video_input_ref = NodeRef::<html::Input>::new();
+    let pin_modal_room = RwSignal::new(Option::<AtsumaruRoomSummary>::None);
+    let pin_input = RwSignal::new(String::new());
+    let pin_error = RwSignal::new(Option::<String>::None);
+    let pin_busy = RwSignal::new(false);
+
     Effect::new(move |_| {
         if !is_active.get() {
             return;
         }
+        let configured_atsumaru = settings.with(|s| s.atsumaru.is_configured());
         let refresh = move || {
             leptos::task::spawn_local(async move {
                 if let Ok(list) = api::get_json("/api/downloads").await {
@@ -78,10 +91,17 @@ pub fn HomePage(
                 if let Ok(list) = api::get_json("/api/releases").await {
                     releases.try_set(list);
                 }
+                if configured_atsumaru {
+                    if let Ok(rooms) = api::fetch_atsumaru_rooms().await {
+                        watch_together_rooms.try_set(rooms);
+                    }
+                } else {
+                    watch_together_rooms.try_set(Vec::new());
+                }
             })
         };
         refresh();
-        if let Ok(timer) = set_interval_with_handle(refresh, std::time::Duration::from_secs(20)) {
+        if let Ok(timer) = set_interval_with_handle(refresh, std::time::Duration::from_secs(5)) {
             on_cleanup(move || timer.clear());
         }
     });
@@ -216,7 +236,10 @@ pub fn HomePage(
         ev.prevent_default();
         let url = direct_magnet.get().trim().to_string();
         if url.is_empty() {
-            error_msg.set(Some("Paste a magnet:? URI or .torrent URL first.".to_string()));
+            error_msg.set(Some(
+                "Paste a magnet:? URI, .torrent URL, YouTube link, or local file path first."
+                    .to_string(),
+            ));
             return;
         }
         launch_stream(
@@ -236,7 +259,114 @@ pub fn HomePage(
         );
     };
 
+    let on_pick_local_video = move |ev: leptos::ev::Event| {
+        let target: HtmlInputElement = event_target(&ev);
+        let Some(files) = target.files() else {
+            return;
+        };
+        let Some(file) = files.get(0) else {
+            return;
+        };
+        launching_id.set(Some("local-upload".to_string()));
+        error_msg.set(None);
+        leptos::task::spawn_local(async move {
+            match api::upload_local_video_file(&file).await {
+                Ok(stream) => {
+                    let magnet_fallback = format!("local-hash:{}", stream.info_hash);
+                    let state = api::launch_episode(
+                        stream,
+                        magnet_fallback,
+                        None,
+                        EpisodeSubtitles::default(),
+                    )
+                    .await;
+                    launching_id.try_set(None);
+                    on_open_player.run(state);
+                }
+                Err(e) => {
+                    launching_id.try_set(None);
+                    error_msg.try_set(Some(format!("Failed opening local video file: {e}")));
+                }
+            }
+        });
+        target.set_value("");
+    };
+
+    let join_watch_together = move |room_id: String, pin_code: Option<String>, from_modal: bool| {
+        let cfg = settings.get_untracked().atsumaru;
+        if from_modal {
+            pin_busy.try_set(true);
+            pin_error.try_set(None);
+        } else {
+            launching_id.try_set(Some(format!("wt-{room_id}")));
+            error_msg.try_set(None);
+        }
+        let req = JoinAtsumaruRoomRequest {
+            client_id: cfg.client_id,
+            display_name: cfg.display_name,
+            pin_code,
+        };
+        leptos::task::spawn_local(async move {
+            match api::join_atsumaru_room(&room_id, &req).await {
+                Ok(joined) => {
+                    let stream_req = StartStreamRequest {
+                        magnet_or_url: joined.magnet_or_url.clone(),
+                        title: Some(joined.torrent_title.clone()),
+                        tracker_id: None,
+                        page_url: None,
+                        preferred_file_id: Some(joined.file_id),
+                    };
+                    match api::start_stream(&stream_req).await {
+                        Ok(stream) => {
+                            let subs = EpisodeSubtitles {
+                                primary: joined.subtitle_track_data,
+                                primary_offset_ms: joined.subtitle_offset_ms,
+                                secondary: joined.secondary_subtitle_track_data,
+                                secondary_offset_ms: joined.secondary_subtitle_offset_ms,
+                            };
+                            let mut state = api::launch_episode(
+                                stream,
+                                joined.magnet_or_url,
+                                Some(joined.position_sec),
+                                subs,
+                            )
+                            .await;
+                            // Respect the Watch Together room's current position rather than older local history.
+                            state.initial_seek_sec = Some(joined.position_sec);
+                            state.watch_together_room_id = Some(joined.room_id);
+                            state.watch_together_latest_event_id = joined.latest_event_id;
+                            pin_modal_room.try_set(None);
+                            pin_busy.try_set(false);
+                            launching_id.try_set(None);
+                            on_open_player.run(state);
+                        }
+                        Err(e) => {
+                            pin_busy.try_set(false);
+                            launching_id.try_set(None);
+                            let msg = format!("Joined room, but failed starting stream: {e}");
+                            if from_modal {
+                                pin_error.try_set(Some(msg));
+                            } else {
+                                error_msg.try_set(Some(msg));
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    pin_busy.try_set(false);
+                    launching_id.try_set(None);
+                    if from_modal {
+                        pin_error.try_set(Some(e));
+                    } else {
+                        error_msg.try_set(Some(format!("Could not join Watch Together room: {e}")));
+                    }
+                }
+            }
+        });
+    };
+
     let refresh_sessions = move |_| {
+        let configured_atsumaru = settings.with_untracked(|s| s.atsumaru.is_configured());
         leptos::task::spawn_local(async move {
             if let Ok(list) = api::fetch_watch_sessions().await {
                 sessions.try_set(list);
@@ -249,6 +379,11 @@ pub fn HomePage(
             }
             if let Ok(bms) = api::fetch_bookmarks(None, None, None).await {
                 bookmarks.try_set(bms);
+            }
+            if configured_atsumaru {
+                if let Ok(rooms) = api::fetch_atsumaru_rooms().await {
+                    watch_together_rooms.try_set(rooms);
+                }
             }
         });
     };
@@ -285,7 +420,7 @@ pub fn HomePage(
                     <div>
                         <h1 class="page-title">"Stream Media & Mine Vocabulary"</h1>
                         <p class="page-subtitle">
-                            "Play magnet links, .torrent files, or search your user-configured sources with Yomitan-ready subtitles."
+                            "Play magnet links, .torrent files, YouTube links, local video files, or search your user-configured sources with Yomitan-ready subtitles."
                         </p>
                     </div>
                 </div>
@@ -400,7 +535,7 @@ pub fn HomePage(
                     <input
                         class="input"
                         type="text"
-                        placeholder="Quick play: paste magnet:?xt=urn:btih:... or .torrent URL"
+                        placeholder="Quick play: paste magnet:?..., .torrent URL, YouTube link, or local file path"
                         prop:value=move || direct_magnet.get()
                         on:input=move |ev| direct_magnet.set(event_target_value(&ev))
                     />
@@ -415,11 +550,40 @@ pub fn HomePage(
                                 if launching_id.get().as_deref() == Some("direct-magnet") {
                                     "Connecting..."
                                 } else {
-                                    "Play Magnet / URL"
+                                    "Play Link / URL"
                                 }
                             }}
                         </span>
                     </button>
+                    <button
+                        class="btn btn-secondary"
+                        type="button"
+                        disabled=move || launching_id.get().as_deref() == Some("local-upload")
+                        title="Pick a video file from your computer"
+                        on:click=move |_| {
+                            if let Some(inp) = local_video_input_ref.get_untracked() {
+                                inp.click();
+                            }
+                        }
+                    >
+                        <IconFolder size=15 />
+                        <span>
+                            {move || {
+                                if launching_id.get().as_deref() == Some("local-upload") {
+                                    "Uploading..."
+                                } else {
+                                    "Local File"
+                                }
+                            }}
+                        </span>
+                    </button>
+                    <input
+                        node_ref=local_video_input_ref
+                        type="file"
+                        accept="video/*,.mkv,.mp4,.webm,.avi,.m4v,.mov,.ts"
+                        style="display: none;"
+                        on:change=on_pick_local_video
+                    />
                 </form>
 
                 <Show when=move || error_msg.get().is_some()>
@@ -470,7 +634,7 @@ pub fn HomePage(
                 </section>
             </Show>
 
-            <Show when=move || !grouped_sessions.get().is_empty()>
+            <Show when=move || !grouped_sessions.get().is_empty() || !watch_together_rooms.get().is_empty()>
                 <section class="card">
                     <div class="section-header">
                         <h2>"Currently Watching"</h2>
@@ -480,6 +644,106 @@ pub fn HomePage(
                         </button>
                     </div>
                     <div class="session-grid">
+                        <For
+                            each=move || watch_together_rooms.get()
+                            key=|r| format!("wt-{}-{}", r.room_id, r.updated_ms)
+                            children=move |room| {
+                                let room_for_click = room.clone();
+                                let room_for_btn = room.clone();
+                                let room_id_cmp = format!("wt-{}", room.room_id);
+                                let display_title = room
+                                    .anime_title
+                                    .clone()
+                                    .filter(|t| !t.trim().is_empty())
+                                    .unwrap_or_else(|| clean_anime_title(&room.torrent_title));
+                                let pct = if room.duration_sec > 0.0 {
+                                    ((room.position_sec / room.duration_sec) * 100.0).clamp(0.0, 100.0)
+                                } else {
+                                    0.0
+                                };
+                                let ep_label = parse_episode_number(&room.file_name)
+                                    .map(|ep| format!("Episode {ep}"))
+                                    .unwrap_or_else(|| "Watch Room".to_string());
+                                let handle_click = move |chosen: AtsumaruRoomSummary| {
+                                    if chosen.has_pin {
+                                        pin_input.set(String::new());
+                                        pin_error.set(None);
+                                        pin_modal_room.set(Some(chosen));
+                                    } else {
+                                        join_watch_together(chosen.room_id, None, false);
+                                    }
+                                };
+                                let handle_card = handle_click.clone();
+                                let handle_btn = handle_click;
+                                view! {
+                                    <div
+                                        class="session-card session-card-with-poster watch-together-card"
+                                        on:click=move |_| handle_card(room_for_click.clone())
+                                    >
+                                        <div class="media-poster">
+                                            {match room.cover_url.clone() {
+                                                Some(url) => view! {
+                                                    <img src=url alt=display_title.clone() loading="lazy" />
+                                                }.into_any(),
+                                                None => view! {
+                                                    <div class="poster-fallback">"観"</div>
+                                                }.into_any(),
+                                            }}
+                                        </div>
+                                        <div class="session-body">
+                                            <div class="session-top">
+                                                <span class="badge badge-accent">
+                                                    <IconUsers size=12 />
+                                                    <span>"Watching together"</span>
+                                                </span>
+                                                <span class="badge badge-surface">{ep_label}</span>
+                                                {room.has_pin.then(|| view! {
+                                                    <span class="badge badge-surface" title="6-character PIN required">
+                                                        <IconLock size=11 />
+                                                        <span>"PIN"</span>
+                                                    </span>
+                                                })}
+                                            </div>
+                                            <div class="session-title" title=room.torrent_title.clone()>
+                                                {display_title}
+                                            </div>
+                                            <div class="session-file" title=room.file_name.clone()>
+                                                {format!("Host: {} · {} watching", room.host_name, room.participant_count)}
+                                            </div>
+                                            <div class="session-progress-track">
+                                                <div
+                                                    class="session-progress-fill"
+                                                    style=format!("width: {pct:.1}%")
+                                                ></div>
+                                            </div>
+                                            <div class="session-meta">
+                                                <span>
+                                                    {format!(
+                                                        "{} / {}",
+                                                        format_duration_sec(room.position_sec),
+                                                        format_duration_sec(room.duration_sec)
+                                                    )}
+                                                </span>
+                                                <div class="session-actions">
+                                                    <button
+                                                        class="btn btn-primary btn-sm"
+                                                        type="button"
+                                                        disabled=move || launching_id.get().as_deref() == Some(room_id_cmp.as_str())
+                                                        on:click=move |ev| {
+                                                            ev.stop_propagation();
+                                                            handle_btn(room_for_btn.clone());
+                                                        }
+                                                    >
+                                                        <IconUsers size=13 />
+                                                        <span>"Join"</span>
+                                                    </button>
+                                                </div>
+                                            </div>
+                                        </div>
+                                    </div>
+                                }
+                            }
+                        />
                         <For
                             each=move || grouped_sessions.get()
                             key=|s| format!("{}-{}-{}", s.id, s.updated_at, s.position_sec as u64)
@@ -1477,6 +1741,82 @@ pub fn HomePage(
                                         </div>
                                     </Show>
                                 </Show>
+                            </div>
+                        </div>
+                    }
+                })
+            }}
+
+            {move || {
+                pin_modal_room.get().map(|room| {
+                    let room_id = room.room_id.clone();
+                    let room_title = room
+                        .anime_title
+                        .clone()
+                        .filter(|t| !t.trim().is_empty())
+                        .unwrap_or_else(|| clean_anime_title(&room.torrent_title));
+                    let on_submit_pin = move |ev: leptos::ev::SubmitEvent| {
+                        ev.prevent_default();
+                        let code = pin_input.get_untracked().trim().to_ascii_uppercase();
+                        if code.len() != 6 {
+                            pin_error.set(Some("Enter the 6-character PIN code.".to_string()));
+                            return;
+                        }
+                        join_watch_together(room_id.clone(), Some(code), true);
+                    };
+                    view! {
+                        <div class="modal-backdrop" on:click=move |_| pin_modal_room.set(None)>
+                            <div
+                                class="modal-card card"
+                                role="dialog"
+                                aria-modal="true"
+                                aria-labelledby="wt-pin-title"
+                                on:click=move |ev| ev.stop_propagation()
+                            >
+                                <div class="modal-header">
+                                    <IconLock size=18 />
+                                    <h3 id="wt-pin-title">"Enter 6-Character Watch Together PIN"</h3>
+                                </div>
+                                <p class="page-subtitle">
+                                    {format!("{} requested a 6-character PIN to watch \"{}\" together.", room.host_name, room_title)}
+                                </p>
+                                <form class="pin-modal-form" on:submit=on_submit_pin>
+                                    <input
+                                        class="input pin-code-input"
+                                        type="text"
+                                        maxlength="6"
+                                        placeholder="6-character PIN"
+                                        autofocus=true
+                                        prop:value=move || pin_input.get()
+                                        on:input=move |ev| {
+                                            pin_error.set(None);
+                                            pin_input.set(event_target_value(&ev).to_ascii_uppercase());
+                                        }
+                                    />
+                                    <Show when=move || pin_error.get().is_some()>
+                                        <div class="alert alert-danger">
+                                            {move || pin_error.get().unwrap_or_default()}
+                                        </div>
+                                    </Show>
+                                    <div class="modal-actions">
+                                        <button
+                                            type="button"
+                                            class="btn btn-ghost"
+                                            disabled=move || pin_busy.get()
+                                            on:click=move |_| pin_modal_room.set(None)
+                                        >
+                                            "Cancel"
+                                        </button>
+                                        <button
+                                            type="submit"
+                                            class="btn btn-primary"
+                                            disabled=move || pin_busy.get()
+                                        >
+                                            <IconUsers size=15 />
+                                            <span>{move || if pin_busy.get() { "Verifying..." } else { "Join Watch Together" }}</span>
+                                        </button>
+                                    </div>
+                                </form>
                             </div>
                         </div>
                     }

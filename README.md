@@ -55,11 +55,14 @@ Environment variables:
 - `MIIRU_DB_PATH` — SQLite database path (default: `miiru.db`)
 - `MIIRU_TRACKERS_FILE` — Optional path to a local JSON array of `TrackerConfig` objects loaded on startup (default: `.miiru-trackers.json`, gitignored)
 - `MIIRU_ANNOUNCE_TRACKERS` — Optional comma-separated list of announce URLs appended to synthesized magnet URIs when an indexer item provides an info hash
+- `MIIRU_DISCORD_CLIENT_ID` — Optional Discord Application ID for local Discord Rich Presence updates (shows active media title, total words mined, and latest mined word)
 
 ---
 
-## Watching and downloading
+## Watching, Local Files, YouTube & Watch Together
 
+- Use the quick-play bar on the home page to play magnet links, `.torrent` URLs, **YouTube links** (prepared via `yt-dlp`), direct local filesystem paths, or pick a **Local File** directly from your device.
+- **Settings → Atsumaru** connects Miiru to a centralized headless [atsumaru](https://github.com/kouzan-org/atsumaru) server using its URL and `api_key`. Press **Watch together** in the player to host a session (optionally protected by a random 6-character PIN code). Peers see active sessions under **Currently Watching** tagged **Watching together**, automatically catch up with playback speedup after pausing to mine words (notifying the partner if paused over 20 seconds), and can click **Steal** on mined-word notifications to copy exact cards into their own Anki deck.
 - Use **Download** in the player to review the episode, size, destination, and subtitles. Miiru defaults to `~/Documents/miiru/` on the server. Downloads include embedded tracks, matching torrent subtitle files, and copies of the loaded primary and translation tracks with their timing offsets. Open a completed download from **Downloaded episodes** on the home page. Mining from a download still uses the configured AnkiConnect service.
 - **Settings → Player** controls hover pause, timeline chapter and opening/ending markers, automatic skipping, and next-episode autoplay. **Settings → Binds** changes the shortcuts shown in the player. Subtitle Picture-in-Picture uses the browser’s Document Picture-in-Picture feature.
 - **Currently Watching** shows an episode badge when AniList reports a newer aired episode for an ongoing series. Miiru checks at server startup and every six hours.
@@ -93,7 +96,9 @@ The **Source** field contains a local Miiru link to the same torrent, file, and 
   - [x] **Trackers & FlareSolverr**: Direct **Magnet Links** out of the box, user-configured **RSS Indexer**, **HTML Indexer**, custom RSS & Torznab sources (in-app or via `.miiru-trackers.json`), automatic/per-source **FlareSolverr** Cloudflare bypass, and one-click local **FlareSolverr install & auto-run**
   - [x] **Subtitles**: Jimaku.cc API key & base URL, connection test, font size, bottom offset, text/background/outline colors, transparency sliders, ASS tag stripping, and blur-subtitles training mode
   - [x] **General & Player**: Stream cache budget, default playback speed, seek step, auto-hide controls timeout, optional seek buttons, automatic episode subtitle fetching, Yomitan hover-pause, auto-pause at cue end, silence/OP/ED speed controls, and playback preferences
-  - [x] **Mining & Anki**: AnkiConnect URL, automatic enrichment toggle, deck & note type selection, field mapping, per-field overwrite toggles, audio padding, and screenshot format
+  - [x] **Mining & Anki**: AnkiConnect URL, automatic enrichment toggle, deck & note type selection, field mapping (including `sentence_translation` placeholder), per-field overwrite toggles, audio padding, and screenshot format
+  - [x] **Atsumaru**: Headless server URL and API key authentication for Watch Together matchmaking, catch-up playback sync, >20s pause notifications, 6-character PIN codes, and one-click card **Steal**
+  - [x] **Discord Rich Presence**: Live local IPC activity showing Miiru, current title, total words mined, and latest mined word
   - [x] **Backup & Restore**: Export and import settings as `.json` files
 - [x] Server-Side Playback State Tracking: Persistent SQLite `watch_sessions` (position, selected episode, primary & secondary subtitle tracks, and timing offsets) updated via client heartbeats and cached metadata/favourites
 

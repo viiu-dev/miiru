@@ -1,16 +1,85 @@
 pub mod offline;
 pub mod storage;
+pub mod youtube;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::SeekFrom,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU16, Ordering},
+        atomic::{AtomicU16, AtomicUsize, Ordering},
         Arc,
     },
     time::Duration,
 };
+
+const LOCAL_ID_START: usize = 1 << 29;
+
+#[derive(Clone)]
+struct LocalStream {
+    info_hash: String,
+    name: String,
+    path: PathBuf,
+    file_name: String,
+    length: u64,
+    state_label: String,
+}
+
+impl LocalStream {
+    fn to_stream_info(&self, torrent_id: usize) -> ActiveStreamInfo {
+        ActiveStreamInfo {
+            torrent_id,
+            info_hash: self.info_hash.clone(),
+            name: self.name.clone(),
+            files: vec![StreamFileEntry {
+                file_id: 0,
+                name: self.file_name.clone(),
+                length: self.length,
+                is_video: true,
+                is_subtitle: false,
+            }],
+            selected_file_id: 0,
+            download_speed_bps: 0,
+            uploaded_bytes: 0,
+            downloaded_bytes: self.length,
+            connected_peers: 0,
+            stream_ready: true,
+            state_label: self.state_label.clone(),
+        }
+    }
+}
+
+/// Resolves a user-supplied string to a local file path if it uses `file://`, `/...`, or `~/...`.
+pub fn parse_local_file_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("file://") {
+        let decoded = urlencoding::decode(rest).ok()?;
+        let p = PathBuf::from(decoded.as_ref());
+        return Some(p);
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            return Some(PathBuf::from(home).join(rest));
+        }
+    }
+    let path = PathBuf::from(trimmed);
+    if path.is_absolute() || path.exists() {
+        Some(path)
+    } else {
+        None
+    }
+}
+
+fn deterministic_local_hash(path: &Path, len: u64) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in path.to_string_lossy().as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h ^= len;
+    h = h.wrapping_mul(0x0100_0000_01b3);
+    format!("local-{h:016x}")
+}
 
 use anyhow::{bail, Context, Result};
 use axum::{
@@ -39,6 +108,8 @@ pub struct StreamManager {
     storage_factory: EphemeralStreamStorageFactory,
     server_port: AtomicU16,
     pub downloads: offline::Downloads,
+    local_streams: parking_lot::Mutex<BTreeMap<usize, LocalStream>>,
+    next_local_id: AtomicUsize,
     media: parking_lot::Mutex<BTreeMap<(String, usize), Arc<tokio::sync::OnceCell<MediaProbe>>>>,
     pending_stop: tokio::sync::Mutex<BTreeSet<usize>>,
 }
@@ -76,9 +147,57 @@ impl StreamManager {
             storage_factory,
             server_port: AtomicU16::new(3000),
             downloads: offline::Downloads::new(offline_index),
+            local_streams: parking_lot::Mutex::new(BTreeMap::new()),
+            next_local_id: AtomicUsize::new(LOCAL_ID_START),
             media: Default::default(),
             pending_stop: Default::default(),
         })
+    }
+
+    pub fn register_local_file(
+        &self,
+        path: PathBuf,
+        info_hash: Option<String>,
+        display_title: Option<String>,
+        state_label: &str,
+    ) -> Result<ActiveStreamInfo> {
+        let meta = std::fs::metadata(&path)
+            .with_context(|| format!("Local video file not found: {}", path.display()))?;
+        anyhow::ensure!(meta.is_file(), "Path is not a file: {}", path.display());
+        let length = meta.len();
+        let file_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("video.mp4")
+            .to_string();
+        let name = display_title
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| file_name.clone());
+        let hash = info_hash.unwrap_or_else(|| deterministic_local_hash(&path, length));
+
+        let mut map = self.local_streams.lock();
+        if let Some((&existing_id, existing)) = map.iter_mut().find(|(_, s)| s.info_hash == hash) {
+            existing.path = path;
+            existing.name = name;
+            existing.file_name = file_name;
+            existing.length = length;
+            existing.state_label = state_label.to_string();
+            return Ok(existing.to_stream_info(existing_id));
+        }
+
+        let id = self.next_local_id.fetch_add(1, Ordering::Relaxed);
+        let entry = LocalStream {
+            info_hash: hash,
+            name,
+            path,
+            file_name,
+            length,
+            state_label: state_label.to_string(),
+        };
+        let info = entry.to_stream_info(id);
+        map.insert(id, entry);
+        Ok(info)
     }
 
     pub fn set_server_port(&self, port: u16) {
@@ -131,6 +250,9 @@ impl StreamManager {
     }
 
     pub fn get_status(&self, torrent_id: usize) -> Result<ActiveStreamInfo> {
+        if let Some(local) = self.local_streams.lock().get(&torrent_id) {
+            return Ok(local.to_stream_info(torrent_id));
+        }
         if let Some(hash) = self.downloads.hash_for_id(torrent_id) {
             return self
                 .downloads
@@ -147,6 +269,9 @@ impl StreamManager {
     }
 
     pub fn torrent_hash(&self, torrent_id: usize) -> Result<String> {
+        if let Some(local) = self.local_streams.lock().get(&torrent_id) {
+            return Ok(local.info_hash.clone());
+        }
         if let Some(hash) = self.downloads.hash_for_id(torrent_id) {
             return Ok(hash);
         }
@@ -154,6 +279,9 @@ impl StreamManager {
     }
 
     pub async fn stop_stream(&self, torrent_id: usize) -> Result<()> {
+        if self.local_streams.lock().remove(&torrent_id).is_some() {
+            return Ok(());
+        }
         if self.downloads.hash_for_id(torrent_id).is_some() {
             return Ok(());
         }
@@ -188,6 +316,16 @@ impl StreamManager {
         file_id: usize,
         req_headers: &HeaderMap,
     ) -> Result<Response> {
+        let local_path = self
+            .local_streams
+            .lock()
+            .get(&torrent_id)
+            .map(|l| l.path.clone());
+        if let Some(path) = local_path {
+            let file = tokio::fs::File::open(&path).await?;
+            let length = file.metadata().await?.len();
+            return Self::serve_file(file, length, video_mime(&path), req_headers).await;
+        }
         let hash = self.torrent_hash(torrent_id)?;
         if let Some(path) = self.downloads.file(&hash, file_id) {
             let file = tokio::fs::File::open(&path).await?;
@@ -592,5 +730,38 @@ fn video_mime(path: &Path) -> &'static str {
         Some("mov") => "video/quicktime",
         Some("ts") => "video/mp2t",
         _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_file_uri_and_local_paths() {
+        let p1 = parse_local_file_path("file:///tmp/my%20video.mkv").unwrap();
+        assert_eq!(p1, PathBuf::from("/tmp/my video.mkv"));
+
+        let p2 = parse_local_file_path("/var/media/clip.mp4").unwrap();
+        assert_eq!(p2, PathBuf::from("/var/media/clip.mp4"));
+
+        assert_eq!(parse_local_file_path("magnet:?xt=urn:btih:1234"), None);
+    }
+
+    #[tokio::test]
+    async fn serve_file_handles_range_requests() {
+        let data = b"0123456789abcdef".to_vec();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RANGE, HeaderValue::from_static("bytes=4-9"));
+        let resp = StreamManager::serve_file(
+            std::io::Cursor::new(data),
+            16,
+            "video/mp4",
+            &headers,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(resp.headers().get(header::CONTENT_RANGE).unwrap(), "bytes 4-9/16");
     }
 }

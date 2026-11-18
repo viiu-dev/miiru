@@ -14,7 +14,7 @@ use crate::{
     icons::{
         IconCaptions, IconCheck, IconDownload, IconEye, IconEyeOff, IconPalette, IconPlay,
         IconPlus, IconRadio, IconRefreshCw, IconSliders, IconSparkles, IconSquare, IconTrash2,
-        IconUpload,
+        IconUpload, IconUsers,
     },
 };
 
@@ -25,6 +25,7 @@ pub enum SettingsTab {
     Subtitles,
     General,
     Mining,
+    Atsumaru,
     Binds,
     Backup,
 }
@@ -58,6 +59,10 @@ pub fn SettingsPage(
     let jimaku_test_status = RwSignal::new(Option::<(bool, String)>::None);
     let jimaku_testing = RwSignal::new(false);
     let show_jimaku_key = RwSignal::new(false);
+
+    let atsumaru_test_status = RwSignal::new(Option::<(bool, String)>::None);
+    let atsumaru_testing = RwSignal::new(false);
+    let show_atsumaru_key = RwSignal::new(false);
 
     let has_unsaved = Memo::new(move |_| settings.get() != saved_settings.get());
 
@@ -264,6 +269,14 @@ pub fn SettingsPage(
                         >
                             <IconSparkles size=15 />
                             <span>"Mining & Anki"</span>
+                        </button>
+                        <button
+                            type="button"
+                            class=move || if active_tab.get() == SettingsTab::Atsumaru { "settings-tab active" } else { "settings-tab" }
+                            on:click=move |_| active_tab.set(SettingsTab::Atsumaru)
+                        >
+                            <IconUsers size=15 />
+                            <span>"Atsumaru"</span>
                         </button>
                         <button type="button"
                             class=move || if active_tab.get() == SettingsTab::Binds { "settings-tab active" } else { "settings-tab" }
@@ -1541,6 +1554,114 @@ pub fn SettingsPage(
                                 persist_settings(settings.get_untracked(), "Settings saved to server.");
                             })
                         />
+                    </Show>
+
+                    <Show when=move || active_tab.get() == SettingsTab::Atsumaru>
+                        <section class="card">
+                            <h2 class="section-title">"Atsumaru — Watch Together"</h2>
+                            <p class="page-subtitle">
+                                "Connect to a centralized Atsumaru server for Watch Together matchmaking, synchronized playback, and shared card stealing. Leave fields empty to disable."
+                            </p>
+
+                            <div class="form-grid">
+                                <label class="field field-wide">
+                                    <span class="field-label">"Atsumaru Server URL"</span>
+                                    <input
+                                        class="input"
+                                        type="url"
+                                        placeholder="http://localhost:4000"
+                                        prop:value=move || settings.get().atsumaru.url
+                                        on:input=move |ev| {
+                                            let v = event_target_value(&ev);
+                                            settings.update(|s| s.atsumaru.url = v);
+                                            atsumaru_test_status.set(None);
+                                        }
+                                    />
+                                </label>
+
+                                <label class="field field-wide">
+                                    <span class="field-label">"API Key (from atsumaru config.toml)"</span>
+                                    <div class="input-with-btn">
+                                        <input
+                                            class="input"
+                                            type=move || if show_atsumaru_key.get() { "text" } else { "password" }
+                                            placeholder="Paste api_key from config.toml"
+                                            prop:value=move || settings.get().atsumaru.api_key
+                                            on:input=move |ev| {
+                                                let v = event_target_value(&ev);
+                                                settings.update(|s| s.atsumaru.api_key = v);
+                                                atsumaru_test_status.set(None);
+                                            }
+                                        />
+                                        <button
+                                            type="button"
+                                            class="btn btn-ghost btn-sm"
+                                            title="Toggle API key visibility"
+                                            on:click=move |_| show_atsumaru_key.update(|v| *v = !*v)
+                                        >
+                                            <Show
+                                                when=move || show_atsumaru_key.get()
+                                                fallback=move || view! { <IconEye size=15 /> }
+                                            >
+                                                <IconEyeOff size=15 />
+                                            </Show>
+                                        </button>
+                                    </div>
+                                </label>
+
+                                <label class="field field-wide">
+                                    <span class="field-label">"Display Name (shown in Watch Together)"</span>
+                                    <input
+                                        class="input"
+                                        type="text"
+                                        placeholder="Learner"
+                                        prop:value=move || settings.get().atsumaru.display_name
+                                        on:input=move |ev| {
+                                            let v = event_target_value(&ev);
+                                            settings.update(|s| s.atsumaru.display_name = v);
+                                        }
+                                    />
+                                </label>
+                            </div>
+
+                            <div class="action-row">
+                                <button
+                                    type="button"
+                                    class="btn btn-secondary"
+                                    disabled=move || atsumaru_testing.get()
+                                    on:click=move |_| {
+                                        let cfg = settings.get_untracked().atsumaru;
+                                        atsumaru_testing.set(true);
+                                        atsumaru_test_status.set(None);
+                                        leptos::task::spawn_local(async move {
+                                            match api::test_atsumaru(&cfg).await {
+                                                Ok(res) => {
+                                                    atsumaru_test_status.try_set(Some((res.ok, res.message)));
+                                                }
+                                                Err(e) => {
+                                                    atsumaru_test_status.try_set(Some((false, e)));
+                                                }
+                                            }
+                                            atsumaru_testing.try_set(false);
+                                        });
+                                    }
+                                >
+                                    <span>{move || if atsumaru_testing.get() { "Testing..." } else { "Test Connection" }}</span>
+                                </button>
+                                <button type="button" class="btn btn-primary" on:click=save_current>
+                                    <IconCheck size=15 />
+                                    <span>"Save Atsumaru Settings"</span>
+                                </button>
+                            </div>
+
+                            <Show when=move || atsumaru_test_status.get().is_some()>
+                                {move || atsumaru_test_status.get().map(|(ok, msg)| view! {
+                                    <div class=if ok { "alert alert-success" } else { "alert alert-danger" }>
+                                        {msg}
+                                    </div>
+                                })}
+                            </Show>
+                        </section>
                     </Show>
 
                     <Show when=move || active_tab.get() == SettingsTab::Binds>

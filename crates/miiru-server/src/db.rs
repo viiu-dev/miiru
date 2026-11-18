@@ -191,8 +191,16 @@ impl Database {
         )?;
         let mut parsed: AppSettings = serde_json::from_str(&raw).unwrap_or_default();
         ensure_builtin_trackers(&mut parsed.trackers);
+        let mut dirty = false;
         if matches!(parsed.subtitles.bottom_offset_px, 72 | 18) {
             parsed.subtitles.bottom_offset_px = 16;
+            dirty = true;
+        }
+        if parsed.atsumaru.client_id.trim().is_empty() {
+            parsed.atsumaru.client_id = generate_client_id();
+            dirty = true;
+        }
+        if dirty {
             if let Ok(updated_json) = serde_json::to_string(&parsed) {
                 let _ = conn.execute(
                     "UPDATE user_settings SET settings_json = ?2, updated_at = datetime('now') WHERE user_id = ?1",
@@ -210,6 +218,9 @@ impl Database {
     ) -> Result<AppSettings> {
         let uid = user_id.unwrap_or(DEFAULT_USER_ID);
         ensure_builtin_trackers(&mut settings.trackers);
+        if settings.atsumaru.client_id.trim().is_empty() {
+            settings.atsumaru.client_id = generate_client_id();
+        }
         let json = serde_json::to_string(&settings)?;
         let conn = self.conn.lock();
         conn.execute(
@@ -798,6 +809,20 @@ impl Database {
         )?;
         Ok(changed > 0)
     }
+}
+
+fn generate_client_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64;
+    let pid = std::process::id() as u64;
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let mixed = nanos ^ (pid.rotate_left(17)) ^ (seq.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    format!("miiru-{:016x}", mixed)
 }
 
 fn get_cached_metadata_with_conn(
