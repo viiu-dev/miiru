@@ -1,6 +1,10 @@
 use std::{
+    collections::BTreeSet,
     path::PathBuf,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -9,7 +13,7 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    sync::Notify,
+    sync::{Notify, oneshot},
 };
 
 // Default Discord Application ID (overridable in Settings → Discord or via MIIRU_DISCORD_CLIENT_ID).
@@ -39,6 +43,8 @@ pub struct DiscordRpc {
     state: Arc<Mutex<PresenceSnapshot>>,
     diag: Arc<Mutex<ConnectionDiag>>,
     notify: Arc<Notify>,
+    force_reconnect: Arc<AtomicBool>,
+    test_waiters: Arc<Mutex<Vec<oneshot::Sender<DiscordStatusResponse>>>>,
     env_client_id: Option<String>,
 }
 
@@ -67,6 +73,8 @@ impl DiscordRpc {
             state: Arc::new(Mutex::new(snapshot)),
             diag: Arc::new(Mutex::new(ConnectionDiag::default())),
             notify: Arc::new(Notify::new()),
+            force_reconnect: Arc::new(AtomicBool::new(false)),
+            test_waiters: Arc::new(Mutex::new(Vec::new())),
             env_client_id,
         };
 
@@ -156,54 +164,34 @@ impl DiscordRpc {
         }
     }
 
+    fn drain_test_waiters(&self) {
+        let waiters: Vec<_> = {
+            let mut guard = self.test_waiters.lock();
+            std::mem::take(&mut *guard)
+        };
+        if waiters.is_empty() {
+            return;
+        }
+        let st = self.status();
+        for tx in waiters {
+            let _ = tx.send(st.clone());
+        }
+    }
+
     #[cfg(unix)]
     pub async fn test_connection(&self) -> DiscordStatusResponse {
-        let snap = self.snapshot();
-        let client_id = self.effective_client_id(&snap.config);
-        let Some(socket_path) = find_discord_ipc_socket() else {
-            let mut diag = self.diag.lock();
-            diag.connected = false;
-            diag.socket_path = None;
-            diag.last_error = Some(
-                "No local Discord IPC socket found (searched XDG_RUNTIME_DIR, Flatpak, Vesktop, Snap, and /tmp)."
-                    .to_string(),
-            );
-            drop(diag);
-            return self.status();
-        };
-
-        match connect_and_handshake(&socket_path, &client_id).await {
-            Ok(mut stream) => {
-                let mut sent_ok = Ok(());
-                if snap.config.enabled {
-                    if let Ok(frame) =
-                        encode_ipc_frame(1, &build_activity_payload(&snap, std::process::id()))
-                    {
-                        sent_ok = stream.write_all(&frame).await.map_err(anyhow::Error::from);
-                    }
-                }
-                let mut diag = self.diag.lock();
-                diag.socket_path = Some(socket_path.to_string_lossy().into_owned());
-                match sent_ok {
-                    Ok(()) => {
-                        diag.connected = true;
-                        diag.last_error = None;
-                    }
-                    Err(err) => {
-                        diag.connected = false;
-                        diag.last_error = Some(format!("{err:#}"));
-                    }
-                }
-            }
-            Err(err) => {
-                let mut diag = self.diag.lock();
-                diag.connected = false;
-                diag.socket_path = Some(socket_path.to_string_lossy().into_owned());
-                diag.last_error = Some(format!("{err:#}"));
-            }
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut guard = self.test_waiters.lock();
+            guard.push(tx);
         }
+        self.force_reconnect.store(true, Ordering::SeqCst);
         self.notify.notify_one();
-        self.status()
+
+        match tokio::time::timeout(Duration::from_secs(12), rx).await {
+            Ok(Ok(st)) => st,
+            _ => self.status(),
+        }
     }
 
     #[cfg(not(unix))]
@@ -217,6 +205,11 @@ impl DiscordRpc {
         let pid = std::process::id();
 
         loop {
+            let forced = self.force_reconnect.swap(false, Ordering::SeqCst);
+            if forced {
+                active = None;
+            }
+
             let snap = self.snapshot();
             let client_id = self.effective_client_id(&snap.config);
 
@@ -231,47 +224,58 @@ impl DiscordRpc {
                     diag.connected = false;
                     diag.last_error = None;
                 }
+                self.drain_test_waiters();
                 self.notify.notified().await;
                 continue;
             }
 
-            let Some(socket_path) = find_discord_ipc_socket() else {
+            let sockets = find_all_discord_ipc_sockets();
+            if sockets.is_empty() {
                 active = None;
                 {
                     let mut diag = self.diag.lock();
                     diag.connected = false;
                     diag.socket_path = None;
-                    diag.last_error = Some("Waiting for running Discord client IPC socket.".into());
+                    diag.last_error = Some(
+                        "No local Discord IPC socket found (searched XDG_RUNTIME_DIR, Flatpak, Vesktop, Equibop, Snap, and /tmp)."
+                            .to_string(),
+                    );
                 }
+                self.drain_test_waiters();
                 tokio::select! {
                     _ = self.notify.notified() => {}
                     _ = tokio::time::sleep(Duration::from_secs(10)) => {}
                 }
                 continue;
-            };
+            }
 
             let need_reconnect = match &active {
-                Some((path, cid, _)) => path != &socket_path || cid != &client_id,
+                Some((path, cid, _)) => cid != &client_id || !sockets.contains(path),
                 None => true,
             };
 
             if need_reconnect {
                 active = None;
-                match connect_and_handshake(&socket_path, &client_id).await {
-                    Ok(stream) => {
-                        active = Some((socket_path.clone(), client_id.clone(), stream));
-                        let mut diag = self.diag.lock();
-                        diag.connected = true;
-                        diag.socket_path = Some(socket_path.to_string_lossy().into_owned());
-                        diag.last_error = None;
+                match connect_first_working_socket(&sockets, &client_id).await {
+                    Ok((socket_path, stream)) => {
+                        {
+                            let mut diag = self.diag.lock();
+                            diag.connected = true;
+                            diag.socket_path = Some(socket_path.to_string_lossy().into_owned());
+                            diag.last_error = None;
+                        }
+                        active = Some((socket_path, client_id.clone(), stream));
                     }
                     Err(err) => {
                         {
                             let mut diag = self.diag.lock();
                             diag.connected = false;
-                            diag.socket_path = Some(socket_path.to_string_lossy().into_owned());
+                            diag.socket_path = sockets
+                                .first()
+                                .map(|p| p.to_string_lossy().into_owned());
                             diag.last_error = Some(format!("{err:#}"));
                         }
+                        self.drain_test_waiters();
                         tokio::select! {
                             _ = self.notify.notified() => {}
                             _ = tokio::time::sleep(Duration::from_secs(10)) => {}
@@ -281,7 +285,7 @@ impl DiscordRpc {
                 }
             }
 
-            if let Some((_, _, ref mut stream)) = active {
+            if let Some((ref active_path, _, ref mut stream)) = active {
                 let payload = if snap.title.is_none() && !snap.config.show_when_idle {
                     build_clear_payload(pid)
                 } else {
@@ -295,10 +299,49 @@ impl DiscordRpc {
                             let mut diag = self.diag.lock();
                             diag.connected = false;
                             diag.last_error = Some(format!("IPC write error: {err}"));
+                        } else if let Err(err) = stream.flush().await {
+                            active = None;
+                            let mut diag = self.diag.lock();
+                            diag.connected = false;
+                            diag.last_error = Some(format!("IPC flush error: {err}"));
                         } else {
-                            let _ = stream.flush().await;
-                            // Drain any non-blocking ACK/error frame from Discord so buffer stays clear
-                            drain_ipc_reply(stream).await;
+                            let reply_timeout = if forced {
+                                Duration::from_millis(600)
+                            } else {
+                                Duration::from_millis(120)
+                            };
+                            match read_ipc_reply_opt(stream, reply_timeout).await {
+                                Ok(Some((op, body))) => {
+                                    if op == 2
+                                        || body.get("evt").and_then(|v| v.as_str()) == Some("ERROR")
+                                    {
+                                        let msg = extract_ipc_error(&body)
+                                            .unwrap_or("Discord rejected SET_ACTIVITY");
+                                        active = None;
+                                        let mut diag = self.diag.lock();
+                                        diag.connected = false;
+                                        diag.last_error = Some(msg.to_string());
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(err) => {
+                                    // Timeout on optional SET_ACTIVITY reply is fine; EOF / reset is a real disconnect.
+                                    let is_eof = err.to_string().contains("EOF")
+                                        || err.to_string().contains("early eof")
+                                        || err.to_string().contains("reset by peer");
+                                    if is_eof {
+                                        let sock_str = active_path.to_string_lossy().into_owned();
+                                        active = None;
+                                        let mut diag = self.diag.lock();
+                                        diag.connected = false;
+                                        diag.socket_path = Some(sock_str);
+                                        diag.last_error = Some(
+                                            "Discord closed the IPC connection after SET_ACTIVITY."
+                                                .to_string(),
+                                        );
+                                    }
+                                }
+                            }
                         }
                     }
                     Err(err) => {
@@ -306,6 +349,8 @@ impl DiscordRpc {
                     }
                 }
             }
+
+            self.drain_test_waiters();
 
             tokio::select! {
                 _ = self.notify.notified() => {}
@@ -317,6 +362,7 @@ impl DiscordRpc {
     #[cfg(not(unix))]
     async fn run_loop(&self) {
         loop {
+            self.drain_test_waiters();
             self.notify.notified().await;
         }
     }
@@ -329,6 +375,18 @@ pub fn encode_ipc_frame(opcode: u32, payload: &Value) -> anyhow::Result<Vec<u8>>
     frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
     frame.extend_from_slice(&body);
     Ok(frame)
+}
+
+fn clamp_discord_field(s: String) -> String {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut out: String = trimmed.chars().take(128).collect();
+    if out.chars().count() == 1 {
+        out.push('\u{200b}');
+    }
+    out
 }
 
 fn expand_template(template: &str, snap: &PresenceSnapshot) -> String {
@@ -365,14 +423,14 @@ fn expand_template(template: &str, snap: &PresenceSnapshot) -> String {
         "—".to_string()
     };
 
-    template
-        .replace("{title}", title)
-        .replace("{episode}", &episode_str)
-        .replace("{count}", &count_str)
-        .replace("{latest}", latest)
-        .replace("{paused}", paused_tag)
-        .trim()
-        .to_string()
+    clamp_discord_field(
+        template
+            .replace("{title}", title)
+            .replace("{episode}", &episode_str)
+            .replace("{count}", &count_str)
+            .replace("{latest}", latest)
+            .replace("{paused}", paused_tag),
+    )
 }
 
 pub fn format_presence_lines(snap: &PresenceSnapshot) -> (Option<String>, Option<String>) {
@@ -392,7 +450,7 @@ pub fn format_presence_lines(snap: &PresenceSnapshot) -> (Option<String>, Option
                 && cfg.show_pause_indicator
                 && !cfg.details_template.contains("{paused}")
             {
-                rendered.push_str(" (Paused)");
+                rendered = clamp_discord_field(format!("{rendered} (Paused)"));
             }
             rendered
         }
@@ -415,7 +473,8 @@ pub fn format_presence_lines(snap: &PresenceSnapshot) -> (Option<String>, Option
     let state = if state_parts.is_empty() {
         None
     } else {
-        Some(state_parts.join(" · "))
+        let joined = clamp_discord_field(state_parts.join(" · "));
+        (!joined.is_empty()).then_some(joined)
     };
     let details = (!details_raw.is_empty()).then_some(details_raw);
     (details, state)
@@ -441,31 +500,31 @@ pub fn build_activity_payload(snap: &PresenceSnapshot, pid: u32) -> Value {
     let (details, state) = format_presence_lines(snap);
     let cfg = &snap.config;
 
-    let mut assets = json!({});
-    let large_text = cfg.large_image_text.trim();
-    if !large_text.is_empty() {
-        assets["large_text"] = json!(large_text);
-    } else {
-        assets["large_text"] = json!("Miiru");
-    }
     let large_key = cfg.large_image_key.trim();
-    if !large_key.is_empty() {
-        assets["large_image"] = json!(large_key);
-    }
+    let large_text = cfg.large_image_text.trim();
     let small_key = cfg.small_image_key.trim();
-    if !small_key.is_empty() {
-        assets["small_image"] = json!(small_key);
-    }
     let small_text = cfg.small_image_text.trim();
-    if !small_text.is_empty() {
-        assets["small_text"] = json!(small_text);
-    }
 
     let mut activity = json!({
         "name": "Miiru",
         "type": cfg.activity_type.as_ipc_type(),
-        "assets": assets,
     });
+    if !large_key.is_empty() || !small_key.is_empty() {
+        let mut assets = json!({});
+        if !large_key.is_empty() {
+            assets["large_image"] = json!(large_key);
+            if !large_text.is_empty() {
+                assets["large_text"] = json!(large_text);
+            }
+        }
+        if !small_key.is_empty() {
+            assets["small_image"] = json!(small_key);
+            if !small_text.is_empty() {
+                assets["small_text"] = json!(small_text);
+            }
+        }
+        activity["assets"] = assets;
+    }
     if let Some(d) = details {
         activity["details"] = json!(d);
     }
@@ -527,8 +586,12 @@ fn candidate_ipc_dirs() -> Vec<PathBuf> {
         dirs.push(base.clone());
         dirs.push(base.join("app/com.discordapp.Discord"));
         dirs.push(base.join(".flatpak/com.discordapp.Discord/xdg-run"));
+        dirs.push(base.join("app/com.discordapp.DiscordCanary"));
+        dirs.push(base.join("app/com.discordapp.DiscordPTB"));
         dirs.push(base.join("app/dev.vencord.Vesktop"));
         dirs.push(base.join(".flatpak/dev.vencord.Vesktop/xdg-run"));
+        dirs.push(base.join("app/io.github.equicord.equibop"));
+        dirs.push(base.join(".flatpak/io.github.equicord.equibop/xdg-run"));
         dirs.push(base.join("snap.discord"));
     }
     dirs.push(PathBuf::from("/tmp"));
@@ -536,42 +599,70 @@ fn candidate_ipc_dirs() -> Vec<PathBuf> {
 }
 
 #[cfg(unix)]
-pub fn find_discord_ipc_socket() -> Option<PathBuf> {
+pub fn find_all_discord_ipc_sockets() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
     for dir in candidate_ipc_dirs() {
         for i in 0..10 {
             let candidate = dir.join(format!("discord-ipc-{i}"));
             if candidate.exists() {
-                return Some(candidate);
+                let key = std::fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
+                if seen.insert(key) {
+                    out.push(candidate);
+                }
             }
         }
     }
-    None
+    out
 }
 
 #[cfg(unix)]
-async fn read_ipc_frame(stream: &mut tokio::net::UnixStream) -> anyhow::Result<(u32, Value)> {
+fn extract_ipc_error(body: &Value) -> Option<&str> {
+    body.get("data")
+        .and_then(|d| d.get("message"))
+        .and_then(|m| m.as_str())
+        .or_else(|| body.get("message").and_then(|m| m.as_str()))
+}
+
+#[cfg(unix)]
+async fn read_ipc_frame_with_timeout(
+    stream: &mut tokio::net::UnixStream,
+    timeout: Duration,
+) -> anyhow::Result<(u32, Value)> {
     let mut header_buf = [0u8; 8];
-    tokio::time::timeout(Duration::from_secs(3), stream.read_exact(&mut header_buf)).await??;
+    tokio::time::timeout(timeout, stream.read_exact(&mut header_buf))
+        .await
+        .map_err(|_| anyhow::anyhow!("Discord IPC timed out waiting for handshake reply"))??;
     let op = u32::from_le_bytes(header_buf[0..4].try_into()?);
     let len = u32::from_le_bytes(header_buf[4..8].try_into()?) as usize;
     anyhow::ensure!(len <= 1024 * 1024, "Oversized Discord IPC reply");
     let mut reply_buf = vec![0u8; len];
-    tokio::time::timeout(Duration::from_secs(3), stream.read_exact(&mut reply_buf)).await??;
+    tokio::time::timeout(timeout, stream.read_exact(&mut reply_buf))
+        .await
+        .map_err(|_| anyhow::anyhow!("Discord IPC timed out reading reply body"))??;
     let val = serde_json::from_slice(&reply_buf).unwrap_or(Value::Null);
     Ok((op, val))
 }
 
 #[cfg(unix)]
-async fn drain_ipc_reply(stream: &mut tokio::net::UnixStream) {
+async fn read_ipc_reply_opt(
+    stream: &mut tokio::net::UnixStream,
+    timeout: Duration,
+) -> anyhow::Result<Option<(u32, Value)>> {
     let mut header_buf = [0u8; 8];
-    if let Ok(Ok(_)) =
-        tokio::time::timeout(Duration::from_millis(60), stream.read_exact(&mut header_buf)).await
-    {
-        if let Ok(len_bytes) = <[u8; 4]>::try_from(&header_buf[4..8]) {
-            let len = (u32::from_le_bytes(len_bytes) as usize).min(1024 * 1024);
-            let mut reply = vec![0u8; len];
-            let _ = tokio::time::timeout(Duration::from_millis(60), stream.read_exact(&mut reply))
-                .await;
+    match tokio::time::timeout(timeout, stream.read_exact(&mut header_buf)).await {
+        Err(_) => Ok(None),
+        Ok(Err(err)) => Err(err.into()),
+        Ok(Ok(_)) => {
+            let op = u32::from_le_bytes(header_buf[0..4].try_into()?);
+            let len = u32::from_le_bytes(header_buf[4..8].try_into()?) as usize;
+            anyhow::ensure!(len <= 1024 * 1024, "Oversized Discord IPC reply");
+            let mut reply_buf = vec![0u8; len];
+            tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut reply_buf))
+                .await
+                .map_err(|_| anyhow::anyhow!("Discord IPC timed out reading SET_ACTIVITY reply"))??;
+            let val = serde_json::from_slice(&reply_buf).unwrap_or(Value::Null);
+            Ok(Some((op, val)))
         }
     }
 }
@@ -581,7 +672,18 @@ pub async fn connect_and_handshake(
     socket_path: &std::path::Path,
     client_id: &str,
 ) -> anyhow::Result<tokio::net::UnixStream> {
-    let mut stream = tokio::net::UnixStream::connect(socket_path).await?;
+    let mut stream = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::net::UnixStream::connect(socket_path),
+    )
+    .await
+    .map_err(|_| {
+        anyhow::anyhow!(
+            "Timed out connecting to {} (stale or busy IPC socket)",
+            socket_path.display()
+        )
+    })??;
+
     let handshake = encode_ipc_frame(
         0,
         &json!({
@@ -592,17 +694,33 @@ pub async fn connect_and_handshake(
     stream.write_all(&handshake).await?;
     stream.flush().await?;
 
-    let (op, body) = read_ipc_frame(&mut stream).await?;
+    let (op, body) = read_ipc_frame_with_timeout(&mut stream, Duration::from_secs(8)).await?;
     if op == 2 || body.get("evt").and_then(|v| v.as_str()) == Some("ERROR") {
-        let msg = body
-            .get("data")
-            .and_then(|d| d.get("message"))
-            .and_then(|m| m.as_str())
-            .or_else(|| body.get("message").and_then(|m| m.as_str()))
+        let msg = extract_ipc_error(&body)
             .unwrap_or("Discord rejected IPC handshake (check Application Client ID)");
         anyhow::bail!("{msg}");
     }
     Ok(stream)
+}
+
+#[cfg(unix)]
+pub async fn connect_first_working_socket(
+    sockets: &[PathBuf],
+    client_id: &str,
+) -> anyhow::Result<(PathBuf, tokio::net::UnixStream)> {
+    let mut errors = Vec::new();
+    for path in sockets {
+        match connect_and_handshake(path, client_id).await {
+            Ok(stream) => return Ok((path.clone(), stream)),
+            Err(err) => {
+                errors.push(format!("{}: {err:#}", path.display()));
+            }
+        }
+    }
+    anyhow::bail!(
+        "Could not complete Discord IPC handshake ({}). Ensure Discord/Vesktop desktop is running and check your Application Client ID in Settings → Discord.",
+        errors.join("; ")
+    )
 }
 
 /// Sends a single update over a socket path and keeps the connection open while `read_ack` waits.
@@ -732,5 +850,50 @@ mod tests {
             .unwrap()
             .contains("覚悟"));
         let _ = std::fs::remove_file(&sock_path);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn skips_refused_socket_and_connects_to_live_fallback_socket() {
+        let dead_sock = std::env::temp_dir().join(format!(
+            "miiru-discord-ipc-dead-{}.sock",
+            std::process::id()
+        ));
+        let live_sock = std::env::temp_dir().join(format!(
+            "miiru-discord-ipc-live-{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&dead_sock);
+        let _ = std::fs::remove_file(&live_sock);
+
+        // Bind then drop dead_sock so the path exists/refuses connection like a stale Linux socket
+        let dead_listener = tokio::net::UnixListener::bind(&dead_sock).unwrap();
+        drop(dead_listener);
+
+        let live_listener = tokio::net::UnixListener::bind(&live_sock).unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut conn, _) = live_listener.accept().await.unwrap();
+            let mut hdr = [0u8; 8];
+            conn.read_exact(&mut hdr).await.unwrap();
+            let len0 = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
+            let mut body0 = vec![0u8; len0];
+            conn.read_exact(&mut body0).await.unwrap();
+            let ready = encode_ipc_frame(1, &json!({ "evt": "READY" })).unwrap();
+            conn.write_all(&ready).await.unwrap();
+            // Keep connection alive briefly so client completes handshake cleanly
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        });
+
+        let (chosen, _stream) = connect_first_working_socket(
+            &[dead_sock.clone(), live_sock.clone()],
+            "1315725418802274304",
+        )
+        .await
+        .unwrap();
+        assert_eq!(chosen, live_sock);
+
+        srv.await.unwrap();
+        let _ = std::fs::remove_file(&dead_sock);
+        let _ = std::fs::remove_file(&live_sock);
     }
 }

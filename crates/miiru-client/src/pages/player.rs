@@ -386,6 +386,9 @@ pub fn PlayerPage(
     let wt_participant_count = RwSignal::new(1usize);
     let wt_participants = RwSignal::new(Vec::<WatchTogetherParticipant>::new());
     let wt_catchup_rate = RwSignal::new(Option::<f64>::None);
+    let auto_ff_from_silence = RwSignal::new(false);
+    let wt_catching_up = RwSignal::new(false);
+    let wt_catchup_cooldown_until_ms = RwSignal::new(0u64);
     let wt_is_host = RwSignal::new(
         initial
             .as_ref()
@@ -398,6 +401,7 @@ pub fn PlayerPage(
     let last_wt_beacon_pos = StoredValue::new(Option::<(f64, bool)>::None);
     let wt_peer_beacons = StoredValue::new(BTreeMap::<String, WatchTogetherParticipant>::new());
     let wt_notified_paused_peers = StoredValue::new(BTreeSet::<String>::new());
+    let wt_notified_far_delay = StoredValue::new(BTreeSet::<String>::new());
     let wt_seen_event_ids = StoredValue::new(BTreeSet::<u64>::new());
 
     // Controls auto-hide state (YouTube-style)
@@ -1024,39 +1028,46 @@ pub fn PlayerPage(
             }
         }
 
-        // Enforce fast-forward over long non-dialogue gaps, returning to normal speed 300ms before next cue
-        let auto_rate = if !v.paused() && !is_looping {
-            wt_catchup_rate
-                .try_get_untracked()
-                .flatten()
-                .or_else(|| {
-                    subtitle_track
-                        .try_get_untracked()
-                        .flatten()
-                        .and_then(|track| {
-                            let cur_media_ms = (cur_sec * 1000.0).round().max(0.0) as u64;
-                            let dur_val = duration.try_get_untracked().unwrap_or(0.0);
-                            let dur_ms = if dur_val.is_finite() && dur_val > 0.0 {
-                                (dur_val * 1000.0).round() as u64
-                            } else {
-                                0
-                            };
-                            let segs = subtitle_segments.get_untracked();
-                            compute_auto_playback_rate(
-                                &track,
-                                &segs,
-                                cur_media_ms,
-                                offset,
-                                dur_ms,
-                                &gen_cfg,
-                            )
-                        })
-                })
+        // Enforce Watch Together catch-up or fast-forward over long non-dialogue gaps
+        let (wt_rate, silence_rate) = if !v.paused() && !is_looping {
+            let wt_r = wt_catchup_rate.try_get_untracked().flatten();
+            let sil_r = if wt_r.is_none() {
+                subtitle_track
+                    .try_get_untracked()
+                    .flatten()
+                    .and_then(|track| {
+                        let cur_media_ms = (cur_sec * 1000.0).round().max(0.0) as u64;
+                        let dur_val = duration.try_get_untracked().unwrap_or(0.0);
+                        let dur_ms = if dur_val.is_finite() && dur_val > 0.0 {
+                            (dur_val * 1000.0).round() as u64
+                        } else {
+                            0
+                        };
+                        let segs = subtitle_segments.get_untracked();
+                        compute_auto_playback_rate(
+                            &track,
+                            &segs,
+                            cur_media_ms,
+                            offset,
+                            dur_ms,
+                            &gen_cfg,
+                        )
+                    })
+            } else {
+                None
+            };
+            (wt_r, sil_r)
         } else {
-            None
+            (None, None)
         };
+        let auto_rate = wt_rate.or(silence_rate);
 
         if let Some(target_rate) = auto_rate {
+            if wt_rate.is_some() {
+                auto_ff_from_silence.try_set(false);
+            } else if silence_rate.is_some() {
+                auto_ff_from_silence.try_set(true);
+            }
             let cur_rate = v.playback_rate();
             let stepped = if (target_rate - cur_rate).abs() <= 0.16 {
                 target_rate
@@ -1077,28 +1088,32 @@ pub fn PlayerPage(
             }
         } else {
             let was_auto_ff = auto_ff_rate.try_get_untracked().flatten().is_some();
+            let was_silence_ff = auto_ff_from_silence.try_get_untracked().unwrap_or(false);
             if was_auto_ff {
-                // Back up slightly if high-speed frame updates crossed into a cue opening.
-                if let Some(track) = subtitle_track.try_get_untracked().flatten() {
-                    let cur_sub_ms = ((cur_sec * 1000.0).round() as i64).saturating_add(offset);
-                    if cur_sub_ms >= 0 {
-                        let sub_u = cur_sub_ms as u64;
-                        if let Some(cue) = track
-                            .cues
-                            .iter()
-                            .find(|c| sub_u >= c.start_ms && sub_u <= c.start_ms.saturating_add(750))
-                        {
-                            let media_cue_start_ms =
-                                (cue.start_ms as i64 - offset).max(0) as u64;
-                            let target_back_sec =
-                                (media_cue_start_ms.saturating_sub(200)) as f64 / 1000.0;
-                            if target_back_sec + 0.08 < cur_sec {
-                                v.set_current_time(target_back_sec);
-                                current_time.try_set(target_back_sec);
+                // Only back up on cue openings when exiting silence fast-forward (never Watch Together catch-up).
+                if was_silence_ff {
+                    if let Some(track) = subtitle_track.try_get_untracked().flatten() {
+                        let cur_sub_ms = ((cur_sec * 1000.0).round() as i64).saturating_add(offset);
+                        if cur_sub_ms >= 0 {
+                            let sub_u = cur_sub_ms as u64;
+                            if let Some(cue) = track
+                                .cues
+                                .iter()
+                                .find(|c| sub_u >= c.start_ms && sub_u <= c.start_ms.saturating_add(750))
+                            {
+                                let media_cue_start_ms =
+                                    (cue.start_ms as i64 - offset).max(0) as u64;
+                                let target_back_sec =
+                                    (media_cue_start_ms.saturating_sub(200)) as f64 / 1000.0;
+                                if target_back_sec + 0.08 < cur_sec {
+                                    v.set_current_time(target_back_sec);
+                                    current_time.try_set(target_back_sec);
+                                }
                             }
                         }
                     }
                 }
+                auto_ff_from_silence.try_set(false);
                 auto_ff_rate.try_set(None);
             }
             let cur_rate = v.playback_rate();
@@ -1962,6 +1977,7 @@ pub fn PlayerPage(
                             if cfg_wt.is_configured() {
                                 last_wt_sync_ms.try_set(now_wt_ms);
                                 wt_sync_started_ms.try_set(now_wt_ms);
+                                let raw_cfg_cid = cfg_wt.client_id.trim().to_string();
                                 let effective_cid = api::effective_atsumaru_client_id(&cfg_wt.client_id);
                                 let display_name_wt = cfg_wt.display_name.clone();
                                 let (pos_sec, dur_sec, playing_now, rate_now) =
@@ -2000,8 +2016,48 @@ pub fn PlayerPage(
                                     wt_sync_started_ms.try_set(0);
                                     match res {
                                         Ok(sync) => {
+                                            let is_self_cid = |cid: &str| -> bool {
+                                                cid == effective_cid
+                                                    || (!raw_cfg_cid.is_empty()
+                                                        && (cid == raw_cfg_cid
+                                                            || cid.starts_with(&format!("{raw_cfg_cid}-"))))
+                                            };
+
                                             wt_participant_count.try_set(sync.participant_count);
-                                            wt_catchup_rate.try_set(sync.recommended_playback_rate);
+
+                                            // Apply client-side catch-up hysteresis + cooldown so playback stabilizes cleanly
+                                            let next_wt_rate = if !playing_now || sync.participant_count <= 1 {
+                                                wt_catching_up.try_set(false);
+                                                None
+                                            } else {
+                                                let was_catching = wt_catching_up.try_get_untracked().unwrap_or(false);
+                                                let cooldown_until = wt_catchup_cooldown_until_ms.try_get_untracked().unwrap_or(0);
+                                                let in_cooldown = now_wt_ms < cooldown_until;
+                                                let lag = sync.lag_sec;
+                                                if was_catching {
+                                                    if lag <= 0.20 || (sync.recommended_playback_rate.is_none() && lag < 0.45) {
+                                                        wt_catching_up.try_set(false);
+                                                        wt_catchup_cooldown_until_ms.try_set(now_wt_ms + 3_500);
+                                                        None
+                                                    } else {
+                                                        let ramp = ((lag - 0.20) / 3.0).clamp(0.0, 1.0);
+                                                        let r = 1.10 + ramp * 0.40;
+                                                        Some((r * 20.0).round() / 20.0)
+                                                    }
+                                                } else {
+                                                    let enter_threshold = if in_cooldown { 1.35 } else { 0.80 };
+                                                    if lag >= enter_threshold {
+                                                        wt_catching_up.try_set(true);
+                                                        let ramp = ((lag - enter_threshold) / 3.0).clamp(0.0, 1.0);
+                                                        let r = 1.12 + ramp * 0.38;
+                                                        Some((r * 20.0).round() / 20.0)
+                                                    } else {
+                                                        None
+                                                    }
+                                                }
+                                            };
+                                            wt_catchup_rate.try_set(next_wt_rate);
+
                                             wt_latest_event_id.try_update(|cur| {
                                                 *cur = (*cur).max(sync.latest_event_id);
                                             });
@@ -2015,7 +2071,9 @@ pub fn PlayerPage(
                                             wt_notified_paused_peers.update_value(|notified| {
                                                 notified.retain(|id| active_paused_ids.contains(id));
                                                 for peer in &sync.peers_paused_over_20s {
-                                                    if notified.insert(peer.client_id.clone()) {
+                                                    if !is_self_cid(&peer.client_id)
+                                                        && notified.insert(peer.client_id.clone())
+                                                    {
                                                         notices.show(Notice {
                                                             message: format!(
                                                                 "{} paused for {}s — playback is too far apart",
@@ -2037,27 +2095,32 @@ pub fn PlayerPage(
                                                     continue;
                                                 }
                                                 if ev.card.word == "__wt_pos__" {
-                                                    wt_peer_beacons.try_update_value(|map| {
-                                                        map.insert(
-                                                            ev.miner_client_id.clone(),
-                                                            WatchTogetherParticipant {
-                                                                client_id: ev.miner_client_id.clone(),
-                                                                display_name: ev.miner_name.clone(),
-                                                                position_sec: ev.card.timestamp_ms as f64 / 1000.0,
-                                                                is_playing: ev.card.reading.as_deref() != Some("0"),
-                                                            },
-                                                        );
-                                                    });
+                                                    if !is_self_cid(&ev.miner_client_id) {
+                                                        wt_peer_beacons.try_update_value(|map| {
+                                                            map.insert(
+                                                                ev.miner_client_id.clone(),
+                                                                WatchTogetherParticipant {
+                                                                    client_id: ev.miner_client_id.clone(),
+                                                                    display_name: ev.miner_name.clone(),
+                                                                    position_sec: ev.card.timestamp_ms as f64 / 1000.0,
+                                                                    is_playing: ev.card.reading.as_deref() != Some("0"),
+                                                                },
+                                                            );
+                                                        });
+                                                    }
                                                     continue;
                                                 }
                                                 regular_events.push(ev);
                                             }
 
-                                            if !sync.participants.is_empty() {
-                                                wt_participants.try_set(sync.participants);
+                                            let peer_list: Vec<WatchTogetherParticipant> = if !sync.participants.is_empty() {
+                                                sync.participants
+                                                    .into_iter()
+                                                    .filter(|p| !is_self_cid(&p.client_id))
+                                                    .collect()
                                             } else if sync.participant_count <= 1 {
                                                 wt_peer_beacons.try_update_value(|map| map.clear());
-                                                wt_participants.try_set(Vec::new());
+                                                Vec::new()
                                             } else {
                                                 let paused_map: BTreeSet<String> = sync
                                                     .peers_paused_over_20s
@@ -2067,7 +2130,7 @@ pub fn PlayerPage(
                                                 let mut merged: Vec<WatchTogetherParticipant> = wt_peer_beacons
                                                     .try_with_value(|map| {
                                                         map.values()
-                                                            .filter(|p| p.client_id != effective_cid)
+                                                            .filter(|p| !is_self_cid(&p.client_id))
                                                             .cloned()
                                                             .map(|mut p| {
                                                                 if paused_map.contains(&p.client_id) {
@@ -2078,7 +2141,9 @@ pub fn PlayerPage(
                                                             .collect()
                                                     })
                                                     .unwrap_or_default();
-                                                if merged.is_empty() {
+                                                if merged.is_empty()
+                                                    && (sync.leader_position_sec - pos_sec).abs() >= 1.2
+                                                {
                                                     merged.push(WatchTogetherParticipant {
                                                         client_id: "peer-leader".to_string(),
                                                         display_name: "Partner".to_string(),
@@ -2086,7 +2151,6 @@ pub fn PlayerPage(
                                                         is_playing: sync.leader_is_playing,
                                                     });
                                                 }
-                                                wt_participants.try_set(merged);
 
                                                 // Broadcast silent position beacon for older Atsumaru servers
                                                 let last_b_ms = last_wt_beacon_ms.try_get_untracked().unwrap_or(0);
@@ -2140,7 +2204,82 @@ pub fn PlayerPage(
                                                         .await;
                                                     });
                                                 }
-                                            }
+                                                merged
+                                            };
+
+                                            // Offer one-click sync if delay to another user exceeds 1 minute
+                                            let far_peers: Vec<(String, String, f64, f64)> = {
+                                                let mut found: Vec<(String, String, f64, f64)> = peer_list
+                                                    .iter()
+                                                    .filter_map(|p| {
+                                                        let diff = (p.position_sec - pos_sec).abs();
+                                                        (diff > 45.0).then(|| {
+                                                            (
+                                                                p.client_id.clone(),
+                                                                p.display_name.clone(),
+                                                                p.position_sec,
+                                                                diff,
+                                                            )
+                                                        })
+                                                    })
+                                                    .collect();
+                                                if found.is_empty()
+                                                    && sync.participant_count > 1
+                                                    && (sync.leader_position_sec - pos_sec).abs() > 45.0
+                                                {
+                                                    found.push((
+                                                        "peer-leader".to_string(),
+                                                        "Partner".to_string(),
+                                                        sync.leader_position_sec,
+                                                        (sync.leader_position_sec - pos_sec).abs(),
+                                                    ));
+                                                }
+                                                found
+                                            };
+                                            let still_far_ids: BTreeSet<String> = far_peers
+                                                .iter()
+                                                .map(|(id, _, _, _)| id.clone())
+                                                .collect();
+                                            wt_notified_far_delay.update_value(|notified| {
+                                                notified.retain(|id| still_far_ids.contains(id));
+                                                if let Some((pid, pname, target_pos, diff_sec)) = far_peers
+                                                    .into_iter()
+                                                    .filter(|(_, _, _, d)| *d > 60.0)
+                                                    .max_by(|a, b| a.3.total_cmp(&b.3))
+                                                {
+                                                    if notified.insert(pid) {
+                                                        let dir = if target_pos > pos_sec {
+                                                            "ahead"
+                                                        } else {
+                                                            "behind"
+                                                        };
+                                                        let target_fmt = format_duration_sec(target_pos);
+                                                        let diff_fmt = format_duration_sec(diff_sec);
+                                                        notices.show(Notice {
+                                                            message: format!(
+                                                                "{pname} is {diff_fmt} {dir} ({target_fmt})"
+                                                            ),
+                                                            action: Some(NoticeAction {
+                                                                label: format!("Sync to {target_fmt}"),
+                                                                callback: Callback::new(move |()| {
+                                                                    autopause_state.try_set(AutoPauseCueState::default());
+                                                                    wt_catching_up.try_set(false);
+                                                                    wt_catchup_rate.try_set(None);
+                                                                    if let Some(Some(v)) = video_ref.try_get_untracked() {
+                                                                        let clamped = target_pos.max(0.0);
+                                                                        v.set_current_time(clamped);
+                                                                        current_time.try_set(clamped);
+                                                                        last_wt_sync_ms.try_set(0);
+                                                                        send_heartbeat_now();
+                                                                    }
+                                                                }),
+                                                            }),
+                                                        });
+                                                    }
+                                                }
+                                            });
+
+                                            wt_participants.try_set(peer_list);
 
                                             // Show Steal notification for newly mined cards from peers
                                             for ev in regular_events {
@@ -3826,10 +3965,18 @@ pub fn PlayerPage(
                                                 on:click=move |_| seek_to(start)></button> }
                                         }).collect_view()
                                     } else { Vec::new() };
-                                    let self_cid = settings.with_untracked(|s| api::effective_atsumaru_client_id(&s.atsumaru.client_id));
+                                    let (raw_cfg_cid, self_cid) = settings.with_untracked(|s| {
+                                        let raw = s.atsumaru.client_id.trim().to_string();
+                                        let eff = api::effective_atsumaru_client_id(&raw);
+                                        (raw, eff)
+                                    });
                                     let effective_dur_sec = if dur_sec > 0.0 { dur_sec } else { 1440.0 };
                                     let peer_pins = wt_participants.get().into_iter().filter_map(|peer| {
-                                        if peer.client_id == self_cid {
+                                        if peer.client_id == self_cid
+                                            || (!raw_cfg_cid.is_empty()
+                                                && (peer.client_id == raw_cfg_cid
+                                                    || peer.client_id.starts_with(&format!("{raw_cfg_cid}-"))))
+                                        {
                                             return None;
                                         }
                                         let peer_pos = peer.position_sec.clamp(0.0, effective_dur_sec);
@@ -4025,18 +4172,30 @@ pub fn PlayerPage(
                                     <input
                                         class="volume-slider"
                                         type="range"
-                                        title=move || format!("{} · {}", key_hint(Action::VolumeUp), key_hint(Action::VolumeDown))
+                                        title=move || {
+                                            let pct = if is_muted.get() {
+                                                0.0
+                                            } else {
+                                                (volume.get() * 100.0).clamp(0.0, 100.0)
+                                            };
+                                            format!(
+                                                "Volume {:.0}% · {} · {}",
+                                                pct,
+                                                key_hint(Action::VolumeUp),
+                                                key_hint(Action::VolumeDown)
+                                            )
+                                        }
                                         min="0"
                                         max="1"
-                                        step="0.05"
-                                        prop:value=move || volume.get()
+                                        step="0.005"
+                                        prop:value=move || if is_muted.get() { 0.0 } else { volume.get() }
                                         style=move || {
                                             let pct = if is_muted.get() {
                                                 0.0
                                             } else {
                                                 (volume.get() * 100.0).clamp(0.0, 100.0)
                                             };
-                                            format!("--progress-pct: {pct:.1}%;")
+                                            format!("--progress-pct: {pct:.2}%;")
                                         }
                                         on:input=move |ev| {
                                             bump_controls();
@@ -4044,8 +4203,9 @@ pub fn PlayerPage(
                                                 volume.set(val);
                                                 if let Some(v) = video_ref.get_untracked() {
                                                     v.set_volume(val);
-                                                    v.set_muted(val == 0.0);
-                                                    is_muted.set(val == 0.0);
+                                                    let muted = val <= 0.001;
+                                                    v.set_muted(muted);
+                                                    is_muted.set(muted);
                                                 }
                                             }
                                         }

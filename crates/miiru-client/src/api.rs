@@ -704,22 +704,24 @@ pub async fn leave_atsumaru_room(room_id: &str, client_id: Option<&str>) -> Resu
 
 pub fn effective_atsumaru_client_id(configured: &str) -> String {
     let base = configured.trim();
-    let prefix = if base.is_empty() { "miiru" } else { base };
-    let tab_suffix = web_sys::window()
-        .and_then(|w| w.session_storage().ok().flatten())
+    if !base.is_empty() {
+        return base.to_string();
+    }
+    web_sys::window()
+        .and_then(|w| w.local_storage().ok().flatten())
         .and_then(|storage| {
-            if let Ok(Some(existing)) = storage.get_item("miiru_wt_tab_id") {
+            if let Ok(Some(existing)) = storage.get_item("miiru_wt_client_id") {
                 if !existing.trim().is_empty() {
                     return Some(existing);
                 }
             }
-            let r = (js_sys::Math::random() * (u32::MAX as f64)) as u32;
-            let generated = format!("{r:08x}");
-            let _ = storage.set_item("miiru_wt_tab_id", &generated);
+            let r1 = (js_sys::Math::random() * (u32::MAX as f64)) as u32;
+            let r2 = (js_sys::Math::random() * (u32::MAX as f64)) as u32;
+            let generated = format!("miiru-{r1:08x}{r2:08x}");
+            let _ = storage.set_item("miiru_wt_client_id", &generated);
             Some(generated)
         })
-        .unwrap_or_else(|| "tab".to_string());
-    format!("{prefix}-{tab_suffix}")
+        .unwrap_or_else(|| "miiru-client".to_string())
 }
 
 pub async fn fetch_discord_status() -> Result<DiscordStatusResponse, String> {
