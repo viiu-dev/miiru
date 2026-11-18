@@ -67,21 +67,21 @@ Miiru updates either the newly created note (in automatic mode) or the newest no
 - [x] Main Page: Multi-tracker search bar, direct Magnet / `.torrent` quick-play, anime-grouped **Currently Watching** resume cards with fetched anime cover posters, and **Favourites / Save for Later** cards
 - [x] Ephemeral Torrent Streaming: `librqbit` HTTP Range (`206 Partial Content`) video streaming with bounded RAM/spill piece cache (no permanent download) and natural episode ordering starting at Episode 1
 - [x] YouTube-Style Video Player: Single-row icon-only Lucide controls with hotkey tooltips, **Previous/Next Episode (`P` / `N`)** controls, auto-hiding controls after inactivity (with subtitles moving cleanly above/below), global keyboard shortcuts, fullscreen `Esc` state sync, speed selector (`0.25x`–`2.0x`), multi-file episode switcher, auto-scrolling cue sidebar, Favourite toggle, and persisted subtitle/timestamp state across navigation
-- [x] Yomitan-Compatible Subtitles: Selectable DOM subtitle overlay (including in fullscreen), always-visible subtitle picker & timing offset below the player, automatic episode subtitle fetching (Jimaku.cc / embedded MKV, enabled by default), release/duration-aware ranking, ASS tag stripping, and local `.srt`/`.ass`/`.vtt` loader
+- [x] Yomitan-Compatible Subtitles: Selectable DOM subtitle overlay (including in fullscreen), always-visible subtitle picker & timing offset below the player, automatic episode subtitle fetching (Jimaku.cc / embedded MKV, enabled by default), release/duration-aware ranking, ASS tag stripping, blur-while-playing audio training mode (`Shift+B`, unblurred on hover/pause), auto-pause at cue end (`Q`), hidden secondary translation subtitles (hold `T` or button to peek, `Shift+T` to pin), and local `.srt`/`.ass`/`.vtt` loader
 - [x] Subtitle Provider Integration: **Jimaku.cc** API search, episode filtering, API key configuration, and one-click subtitle loading
 - [x] Settings Page (left tab sidebar + right configuration panel, and unsaved-changes confirmation modal):
   - [x] **Themes**: Catppuccin (`Mocha`, `Macchiato`, `Frappé`, `Latte`) and Rosé Pine (`Main`, `Moon`, `Dawn`) with official palettes
   - [x] **Trackers & FlareSolverr**: Built-in **Nyaa.si**, **Magnet Links**, and **1337x**, custom RSS & Torznab trackers, automatic/per-tracker **FlareSolverr** Cloudflare bypass, and one-click local **FlareSolverr install & auto-run**
-  - [x] **Subtitles**: Jimaku.cc API key & base URL, connection test, font size, bottom offset, text/background/outline colors, transparency sliders, and ASS tag stripping
-  - [x] **General & Player**: Stream cache budget, default playback speed, seek step, auto-hide controls timeout, optional seek buttons, automatic episode subtitle fetching, Yomitan hover-pause, and playback preferences
+  - [x] **Subtitles**: Jimaku.cc API key & base URL, connection test, font size, bottom offset, text/background/outline colors, transparency sliders, ASS tag stripping, and blur-subtitles training mode
+  - [x] **General & Player**: Stream cache budget, default playback speed, seek step, auto-hide controls timeout, optional seek buttons, automatic episode subtitle fetching, Yomitan hover-pause, auto-pause at cue end, silence/OP/ED speed controls, and playback preferences
   - [x] **Mining & Anki**: AnkiConnect URL, automatic enrichment toggle, deck & note type selection, field mapping, per-field overwrite toggles, audio padding, and screenshot format
   - [x] **Backup & Restore**: Export and import settings as `.json` files
-- [x] Server-Side Playback State Tracking: Persistent SQLite `watch_sessions` (position, selected episode, subtitle track, and timing offset) updated via client heartbeats and cached anime metadata/favourites
+- [x] Server-Side Playback State Tracking: Persistent SQLite `watch_sessions` (position, selected episode, primary & secondary subtitle tracks, and timing offsets) updated via client heartbeats and cached anime metadata/favourites
 
 ### Phase 2 — Mining & AnkiConnect (`v0.2`)
 - [x] Server-side FFmpeg audio clips with configurable padding and full-resolution screenshots
 - [x] AnkiConnect updates for notes created with Yomitan, with deck and field mapping
-- [x] Automatic Yomitan card enrichment + manual `U` shortcut and per-cue mining from the subtitle transcript
+- [x] Automatic Yomitan card enrichment + manual `U` shortcut, per-cue mining from the subtitle transcript, and on-the-fly cue bookmarking (`B`) with a Bookmarks modal to review, jump to playback, or mine later
 - [ ] Direct creation of new Anki notes from Miiru
 
 ### Phase 3 — Accounts, Authentication & Sync (`v0.3`)

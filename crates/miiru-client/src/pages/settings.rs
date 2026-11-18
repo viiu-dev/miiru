@@ -975,6 +975,18 @@ pub fn SettingsPage(
                                     <span>"Strip ASS override tags (recommended for clean Yomitan lookups)"</span>
                                 </label>
 
+                                <label class="checkbox-label field-wide">
+                                    <input
+                                        type="checkbox"
+                                        prop:checked=move || settings.get().subtitles.blur_subtitles
+                                        on:change=move |ev| {
+                                            let c = event_target_checked(&ev);
+                                            settings.update(|s| s.subtitles.blur_subtitles = c);
+                                        }
+                                    />
+                                    <span>"Blur subtitles during playback for audio training (clear when hovered or paused)"</span>
+                                </label>
+
                                 <label class="field">
                                     <span class="field-label">"Font Size (px)"</span>
                                     <input
@@ -1264,6 +1276,30 @@ pub fn SettingsPage(
                                         }
                                     />
                                     <span>"Auto-pause video when hovering over subtitle text (for Yomitan scanning)"</span>
+                                </label>
+
+                                <label class="checkbox-label field-wide">
+                                    <input
+                                        type="checkbox"
+                                        prop:checked=move || settings.get().subtitles.blur_subtitles
+                                        on:change=move |ev| {
+                                            let c = event_target_checked(&ev);
+                                            settings.update(|s| s.subtitles.blur_subtitles = c);
+                                        }
+                                    />
+                                    <span>"Blur subtitles during playback for audio training (clear when hovered or paused)"</span>
+                                </label>
+
+                                <label class="checkbox-label field-wide">
+                                    <input
+                                        type="checkbox"
+                                        prop:checked=move || settings.get().general.auto_pause_at_cue_end
+                                        on:change=move |ev| {
+                                            let c = event_target_checked(&ev);
+                                            settings.update(|s| s.general.auto_pause_at_cue_end = c);
+                                        }
+                                    />
+                                    <span>"Automatically pause playback at the end of each subtitle cue"</span>
                                 </label>
 
                                 <label class="checkbox-label field-wide">

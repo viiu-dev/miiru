@@ -1674,3 +1674,51 @@ body {
     pointer-events: none;
     backdrop-filter: blur(6px);
 }
+
+/* Audio training blur mode (clear on hover or pause) */
+.miiru-subtitle-line {
+    transition: filter 0.14s ease;
+}
+
+.miiru-subtitle-line.miiru-subtitle-blurred {
+    filter: blur(8px);
+}
+
+.miiru-subtitle-overlay:hover .miiru-subtitle-line.miiru-subtitle-blurred,
+.miiru-subtitle-line.miiru-subtitle-blurred:hover {
+    filter: none;
+}
+
+/* Hidden secondary translation subtitle line */
+.miiru-secondary-subtitle-line {
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    font-weight: 500;
+    opacity: 0.94;
+}
+
+.secondary-sub-summary {
+    margin-top: 0.2rem;
+    color: var(--accent-sec);
+}
+
+.embedded-track-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    background: var(--bg-base);
+    border: 1px solid var(--surface-0);
+    border-radius: 8px;
+    padding: 0.3rem 0.5rem;
+}
+
+.embedded-track-label {
+    font-size: 0.83rem;
+    color: var(--text-main);
+}
+
+.local-sub-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+    gap: 1rem;
+    width: 100%;
+}

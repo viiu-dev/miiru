@@ -3,8 +3,8 @@ use std::{collections::HashSet, path::Path};
 use anyhow::{Context, Result};
 use miiru_shared::{
     clean_anime_title, default_trackers, normalize_anime_group_key, subtitles::SubtitleTrack,
-    AppSettings, FavouriteRecord, MinedWordRecord, PlaybackHeartbeat, TrackerConfig,
-    UpsertFavouriteRequest, WatchSessionRecord,
+    AppSettings, BookmarkedCueRecord, CreateBookmarkRequest, FavouriteRecord, MinedWordRecord,
+    PlaybackHeartbeat, TrackerConfig, UpsertFavouriteRequest, WatchSessionRecord,
 };
 use parking_lot::Mutex;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -67,6 +67,9 @@ impl Database {
                 subtitle_track TEXT,
                 subtitle_track_json TEXT,
                 subtitle_offset_ms INTEGER NOT NULL DEFAULT 0,
+                secondary_subtitle_track TEXT,
+                secondary_subtitle_track_json TEXT,
+                secondary_subtitle_offset_ms INTEGER NOT NULL DEFAULT 0,
                 updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f', 'now')),
                 UNIQUE(user_id, info_hash, file_id)
             );
@@ -111,6 +114,26 @@ impl Database {
                 UNIQUE(user_id, note_id)
             );
             CREATE INDEX IF NOT EXISTS idx_mined_words_anime ON mined_words (user_id, anime_key);
+
+            CREATE TABLE IF NOT EXISTS bookmarked_cues (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                anime_key TEXT NOT NULL,
+                anime_title TEXT NOT NULL,
+                info_hash TEXT NOT NULL,
+                torrent_title TEXT NOT NULL,
+                file_id INTEGER NOT NULL,
+                file_name TEXT NOT NULL,
+                episode_number INTEGER,
+                start_ms INTEGER NOT NULL,
+                end_ms INTEGER NOT NULL,
+                timestamp_ms INTEGER NOT NULL,
+                sentence TEXT NOT NULL,
+                secondary_text TEXT,
+                created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+                UNIQUE(user_id, info_hash, file_id, start_ms, sentence)
+            );
+            CREATE INDEX IF NOT EXISTS idx_bookmarked_cues_anime ON bookmarked_cues (user_id, anime_key);
             "#,
         )?;
 
@@ -118,6 +141,9 @@ impl Database {
         for stmt in [
             "ALTER TABLE watch_sessions ADD COLUMN subtitle_track_json TEXT",
             "ALTER TABLE watch_sessions ADD COLUMN subtitle_offset_ms INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE watch_sessions ADD COLUMN secondary_subtitle_track TEXT",
+            "ALTER TABLE watch_sessions ADD COLUMN secondary_subtitle_track_json TEXT",
+            "ALTER TABLE watch_sessions ADD COLUMN secondary_subtitle_offset_ms INTEGER NOT NULL DEFAULT 0",
         ] {
             let _ = conn.execute(stmt, []);
         }
@@ -209,6 +235,10 @@ impl Database {
             .subtitle_track_data
             .as_ref()
             .and_then(|t| serde_json::to_string(t).ok());
+        let secondary_subtitle_track_json = hb
+            .secondary_subtitle_track_data
+            .as_ref()
+            .and_then(|t| serde_json::to_string(t).ok());
         let conn = self.conn.lock();
         conn.execute(
             "INSERT OR IGNORE INTO users (id, display_name) VALUES (?1, ?2)",
@@ -219,9 +249,11 @@ impl Database {
             INSERT INTO watch_sessions (
                 user_id, info_hash, torrent_title, file_id, file_name,
                 magnet_or_url, position_sec, duration_sec, playback_rate,
-                is_playing, subtitle_track, subtitle_track_json, subtitle_offset_ms, updated_at
+                is_playing, subtitle_track, subtitle_track_json, subtitle_offset_ms,
+                secondary_subtitle_track, secondary_subtitle_track_json, secondary_subtitle_offset_ms,
+                updated_at
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, strftime('%Y-%m-%d %H:%M:%f', 'now'))
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, strftime('%Y-%m-%d %H:%M:%f', 'now'))
             ON CONFLICT(user_id, info_hash, file_id) DO UPDATE SET
                 torrent_title = excluded.torrent_title,
                 file_name = excluded.file_name,
@@ -236,6 +268,9 @@ impl Database {
                 subtitle_track = COALESCE(excluded.subtitle_track, watch_sessions.subtitle_track),
                 subtitle_track_json = COALESCE(excluded.subtitle_track_json, watch_sessions.subtitle_track_json),
                 subtitle_offset_ms = excluded.subtitle_offset_ms,
+                secondary_subtitle_track = excluded.secondary_subtitle_track,
+                secondary_subtitle_track_json = excluded.secondary_subtitle_track_json,
+                secondary_subtitle_offset_ms = excluded.secondary_subtitle_offset_ms,
                 updated_at = strftime('%Y-%m-%d %H:%M:%f', 'now')
             "#,
             params![
@@ -252,6 +287,9 @@ impl Database {
                 hb.subtitle_track,
                 subtitle_track_json,
                 hb.subtitle_offset_ms,
+                hb.secondary_subtitle_track,
+                secondary_subtitle_track_json,
+                hb.secondary_subtitle_offset_ms,
             ],
         )?;
 
@@ -259,7 +297,9 @@ impl Database {
             r#"
             SELECT id, user_id, info_hash, torrent_title, file_id, file_name,
                    magnet_or_url, position_sec, duration_sec, playback_rate,
-                   is_playing, subtitle_track, subtitle_track_json, subtitle_offset_ms, updated_at
+                   is_playing, subtitle_track, subtitle_track_json, subtitle_offset_ms,
+                   secondary_subtitle_track, secondary_subtitle_track_json, secondary_subtitle_offset_ms,
+                   updated_at
             FROM watch_sessions
             WHERE user_id = ?1 AND info_hash = ?2 AND file_id = ?3
             "#,
@@ -283,7 +323,9 @@ impl Database {
                 r#"
                 SELECT id, user_id, info_hash, torrent_title, file_id, file_name,
                        magnet_or_url, position_sec, duration_sec, playback_rate,
-                       is_playing, subtitle_track, subtitle_track_json, subtitle_offset_ms, updated_at
+                       is_playing, subtitle_track, subtitle_track_json, subtitle_offset_ms,
+                       secondary_subtitle_track, secondary_subtitle_track_json, secondary_subtitle_offset_ms,
+                       updated_at
                 FROM watch_sessions
                 WHERE user_id = ?1 AND info_hash = ?2 AND file_id = ?3
                 "#,
@@ -306,7 +348,9 @@ impl Database {
             r#"
             SELECT id, user_id, info_hash, torrent_title, file_id, file_name,
                    magnet_or_url, position_sec, duration_sec, playback_rate,
-                   is_playing, subtitle_track, subtitle_track_json, subtitle_offset_ms, updated_at
+                   is_playing, subtitle_track, subtitle_track_json, subtitle_offset_ms,
+                   secondary_subtitle_track, secondary_subtitle_track_json, secondary_subtitle_offset_ms,
+                   updated_at
             FROM watch_sessions
             WHERE user_id = ?1
             ORDER BY updated_at DESC, id DESC
@@ -622,6 +666,118 @@ impl Database {
         )?;
         Ok(changed > 0)
     }
+
+    pub fn upsert_bookmarked_cue(
+        &self,
+        user_id: Option<&str>,
+        req: &CreateBookmarkRequest,
+    ) -> Result<BookmarkedCueRecord> {
+        let uid = user_id.unwrap_or(DEFAULT_USER_ID);
+        let anime_key = normalize_anime_group_key(&req.torrent_title);
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT OR IGNORE INTO users (id, display_name) VALUES (?1, ?2)",
+            params![uid, uid],
+        )?;
+        let display_title = get_cached_metadata_with_conn(&conn, &anime_key)?
+            .map(|(t, _)| t)
+            .unwrap_or_else(|| clean_anime_title(&req.torrent_title));
+
+        conn.execute(
+            r#"
+            INSERT INTO bookmarked_cues (
+                user_id, anime_key, anime_title, info_hash, torrent_title,
+                file_id, file_name, episode_number, start_ms, end_ms,
+                timestamp_ms, sentence, secondary_text
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+            ON CONFLICT(user_id, info_hash, file_id, start_ms, sentence) DO UPDATE SET
+                anime_title = excluded.anime_title,
+                torrent_title = excluded.torrent_title,
+                file_name = excluded.file_name,
+                episode_number = excluded.episode_number,
+                end_ms = excluded.end_ms,
+                timestamp_ms = excluded.timestamp_ms,
+                secondary_text = COALESCE(excluded.secondary_text, bookmarked_cues.secondary_text)
+            "#,
+            params![
+                uid,
+                anime_key,
+                display_title,
+                req.info_hash,
+                req.torrent_title,
+                req.file_id as i64,
+                req.file_name,
+                req.episode_number.map(|e| e as i64),
+                req.start_ms as i64,
+                req.end_ms as i64,
+                req.timestamp_ms as i64,
+                req.sentence,
+                req.secondary_text,
+            ],
+        )?;
+
+        let rec = conn.query_row(
+            r#"
+            SELECT id, anime_key, anime_title, info_hash, torrent_title,
+                   file_id, file_name, episode_number, start_ms, end_ms,
+                   timestamp_ms, sentence, secondary_text, created_at
+            FROM bookmarked_cues
+            WHERE user_id = ?1 AND info_hash = ?2 AND file_id = ?3 AND start_ms = ?4 AND sentence = ?5
+            "#,
+            params![
+                uid,
+                req.info_hash,
+                req.file_id as i64,
+                req.start_ms as i64,
+                req.sentence,
+            ],
+            row_to_bookmarked_cue,
+        )?;
+        Ok(rec)
+    }
+
+    pub fn list_bookmarked_cues(
+        &self,
+        user_id: Option<&str>,
+        anime_key: Option<&str>,
+        info_hash: Option<&str>,
+        file_id: Option<usize>,
+    ) -> Result<Vec<BookmarkedCueRecord>> {
+        let uid = user_id.unwrap_or(DEFAULT_USER_ID);
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT id, anime_key, anime_title, info_hash, torrent_title,
+                   file_id, file_name, episode_number, start_ms, end_ms,
+                   timestamp_ms, sentence, secondary_text, created_at
+            FROM bookmarked_cues
+            WHERE user_id = ?1
+              AND (?2 IS NULL OR anime_key = ?2)
+              AND (?3 IS NULL OR info_hash = ?3)
+              AND (?4 IS NULL OR file_id = ?4)
+            ORDER BY id DESC
+            "#,
+        )?;
+        let rows = stmt.query_map(
+            params![uid, anime_key, info_hash, file_id.map(|f| f as i64)],
+            row_to_bookmarked_cue,
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_bookmarked_cue(&self, user_id: Option<&str>, id: i64) -> Result<bool> {
+        let uid = user_id.unwrap_or(DEFAULT_USER_ID);
+        let conn = self.conn.lock();
+        let changed = conn.execute(
+            "DELETE FROM bookmarked_cues WHERE id = ?1 AND user_id = ?2",
+            params![id, uid],
+        )?;
+        Ok(changed > 0)
+    }
 }
 
 fn get_cached_metadata_with_conn(
@@ -686,6 +842,30 @@ fn row_to_mined_word(row: &rusqlite::Row<'_>) -> rusqlite::Result<MinedWordRecor
     })
 }
 
+fn row_to_bookmarked_cue(row: &rusqlite::Row<'_>) -> rusqlite::Result<BookmarkedCueRecord> {
+    let file_id_i64: i64 = row.get(5)?;
+    let ep_opt: Option<i64> = row.get(7)?;
+    let start_i64: i64 = row.get(8)?;
+    let end_i64: i64 = row.get(9)?;
+    let ts_i64: i64 = row.get(10)?;
+    Ok(BookmarkedCueRecord {
+        id: row.get(0)?,
+        anime_key: row.get(1)?,
+        anime_title: row.get(2)?,
+        info_hash: row.get(3)?,
+        torrent_title: row.get(4)?,
+        file_id: file_id_i64.max(0) as usize,
+        file_name: row.get(6)?,
+        episode_number: ep_opt.and_then(|v| (v >= 0).then_some(v as u32)),
+        start_ms: start_i64.max(0) as u64,
+        end_ms: end_i64.max(0) as u64,
+        timestamp_ms: ts_i64.max(0) as u64,
+        sentence: row.get(11)?,
+        secondary_text: row.get(12)?,
+        created_at: row.get(13)?,
+    })
+}
+
 fn row_to_watch_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<WatchSessionRecord> {
     let file_id_i64: i64 = row.get(4)?;
     let is_playing_int: i64 = row.get(10)?;
@@ -693,6 +873,10 @@ fn row_to_watch_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<WatchSessio
     let subtitle_track_data: Option<SubtitleTrack> =
         sub_json.and_then(|s| serde_json::from_str(&s).ok());
     let subtitle_offset_ms: i64 = row.get(13)?;
+    let sec_sub_json: Option<String> = row.get(15)?;
+    let secondary_subtitle_track_data: Option<SubtitleTrack> =
+        sec_sub_json.and_then(|s| serde_json::from_str(&s).ok());
+    let secondary_subtitle_offset_ms: i64 = row.get(16)?;
 
     Ok(WatchSessionRecord {
         id: row.get(0)?,
@@ -709,9 +893,12 @@ fn row_to_watch_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<WatchSessio
         subtitle_track: row.get(11)?,
         subtitle_track_data,
         subtitle_offset_ms,
+        secondary_subtitle_track: row.get(14)?,
+        secondary_subtitle_track_data,
+        secondary_subtitle_offset_ms,
         anime_title: None,
         cover_url: None,
-        updated_at: row.get(14)?,
+        updated_at: row.get(17)?,
     })
 }
 
@@ -791,6 +978,20 @@ mod tests {
             }],
         };
 
+        let sec_track1 = SubtitleTrack {
+            id: "ep1-en".into(),
+            label: "Bocchi Ep 1.en.srt".into(),
+            language: Some("en".into()),
+            format: SubtitleFormat::Srt,
+            segments: Vec::new(),
+            cues: vec![SubtitleCue {
+                index: 0,
+                start_ms: 1000,
+                end_ms: 3000,
+                text: "Guitar".into(),
+            }],
+        };
+
         db.upsert_playback_heartbeat(&PlaybackHeartbeat {
             user_id: None,
             torrent_id: 1,
@@ -806,6 +1007,9 @@ mod tests {
             subtitle_track: Some("Bocchi Ep 1.ass".into()),
             subtitle_track_data: Some(track1.clone()),
             subtitle_offset_ms: -500,
+            secondary_subtitle_track: Some("Bocchi Ep 1.en.srt".into()),
+            secondary_subtitle_track_data: Some(sec_track1.clone()),
+            secondary_subtitle_offset_ms: 250,
         })
         .unwrap();
 
@@ -840,6 +1044,9 @@ mod tests {
             subtitle_track: Some("Bocchi Ep 3.ass".into()),
             subtitle_track_data: Some(track3),
             subtitle_offset_ms: 1000,
+            secondary_subtitle_track: None,
+            secondary_subtitle_track_data: None,
+            secondary_subtitle_offset_ms: 0,
         })
         .unwrap();
 
@@ -860,6 +1067,8 @@ mod tests {
         assert_eq!(ep1_saved.position_sec, 120.5);
         assert_eq!(ep1_saved.subtitle_offset_ms, -500);
         assert_eq!(ep1_saved.subtitle_track_data.unwrap(), track1);
+        assert_eq!(ep1_saved.secondary_subtitle_offset_ms, 250);
+        assert_eq!(ep1_saved.secondary_subtitle_track_data.unwrap(), sec_track1);
 
         db.delete_watch_session(None, list[0].id).unwrap();
         assert!(db.list_watch_sessions(None).unwrap().is_empty());
@@ -883,6 +1092,9 @@ mod tests {
             subtitle_track: None,
             subtitle_track_data: None,
             subtitle_offset_ms: 0,
+            secondary_subtitle_track: None,
+            secondary_subtitle_track_data: None,
+            secondary_subtitle_offset_ms: 0,
         })
         .unwrap();
 
@@ -903,6 +1115,9 @@ mod tests {
             subtitle_track: None,
             subtitle_track_data: None,
             subtitle_offset_ms: 0,
+            secondary_subtitle_track: None,
+            secondary_subtitle_track_data: None,
+            secondary_subtitle_offset_ms: 0,
         })
         .unwrap();
 
@@ -994,6 +1209,70 @@ mod tests {
         assert!(!db.delete_mined_word(None, rec1.id).unwrap());
         assert_eq!(
             db.list_mined_words(None, Some("bocchi the rock"), None, None)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn records_lists_and_deletes_bookmarked_cues() {
+        let db = Database::open_in_memory().unwrap();
+        let b1 = db
+            .upsert_bookmarked_cue(
+                None,
+                &CreateBookmarkRequest {
+                    info_hash: "hash1".into(),
+                    torrent_title: "[SubsPlease] Bocchi the Rock! - 01.mkv".into(),
+                    file_id: 0,
+                    file_name: "[SubsPlease] Bocchi the Rock! - 01.mkv".into(),
+                    episode_number: Some(1),
+                    start_ms: 12_000,
+                    end_ms: 15_500,
+                    timestamp_ms: 13_200,
+                    sentence: "ライブに行こう！".into(),
+                    secondary_text: Some("Let's go to the concert!".into()),
+                },
+            )
+            .unwrap();
+        assert_eq!(b1.anime_key, "bocchi the rock");
+        assert_eq!(b1.episode_number, Some(1));
+        assert_eq!(b1.secondary_text.as_deref(), Some("Let's go to the concert!"));
+
+        let b2 = db
+            .upsert_bookmarked_cue(
+                None,
+                &CreateBookmarkRequest {
+                    info_hash: "hash1".into(),
+                    torrent_title: "[SubsPlease] Bocchi the Rock! - 02.mkv".into(),
+                    file_id: 1,
+                    file_name: "[SubsPlease] Bocchi the Rock! - 02.mkv".into(),
+                    episode_number: Some(2),
+                    start_ms: 45_000,
+                    end_ms: 48_000,
+                    timestamp_ms: 46_000,
+                    sentence: "ギターを練習しよう。".into(),
+                    secondary_text: None,
+                },
+            )
+            .unwrap();
+
+        let all = db
+            .list_bookmarked_cues(None, Some("bocchi the rock"), None, None)
+            .unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].id, b2.id);
+
+        let ep1 = db
+            .list_bookmarked_cues(None, None, Some("hash1"), Some(0))
+            .unwrap();
+        assert_eq!(ep1.len(), 1);
+        assert_eq!(ep1[0].sentence, "ライブに行こう！");
+
+        assert!(db.delete_bookmarked_cue(None, b1.id).unwrap());
+        assert!(!db.delete_bookmarked_cue(None, b1.id).unwrap());
+        assert_eq!(
+            db.list_bookmarked_cues(None, Some("bocchi the rock"), None, None)
                 .unwrap()
                 .len(),
             1

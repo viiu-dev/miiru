@@ -4,11 +4,11 @@ use miiru_shared::mining::{
     MiningCatalogRequest,
 };
 use miiru_shared::{
-    subtitles::SubtitleTrack, ActiveStreamInfo, AppSettings, EmbeddedSubtitlesResponse,
-    FavouriteRecord, FlareSolverrConfig, FlareSolverrManageStatus, FlareSolverrTestResponse,
-    JimakuEntry, JimakuFile, JimakuTestResponse, MinedWordRecord, PlaybackHeartbeat,
-    StartStreamRequest, SubtitleArchiveEntry, TorrentSearchResponse, UpsertFavouriteRequest,
-    WatchSessionRecord,
+    subtitles::SubtitleTrack, ActiveStreamInfo, AppSettings, BookmarkedCueRecord,
+    CreateBookmarkRequest, EmbeddedSubtitlesResponse, FavouriteRecord, FlareSolverrConfig,
+    FlareSolverrManageStatus, FlareSolverrTestResponse, JimakuEntry, JimakuFile,
+    JimakuTestResponse, MinedWordRecord, PlaybackHeartbeat, StartStreamRequest,
+    SubtitleArchiveEntry, TorrentSearchResponse, UpsertFavouriteRequest, WatchSessionRecord,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
@@ -396,4 +396,53 @@ pub async fn fetch_known_anki_words() -> Result<Vec<String>, String> {
         .await
         .map_err(|e| format!("Network error: {e}"))?;
     parse_json_response(resp).await
+}
+
+pub async fn fetch_bookmarks(
+    anime_key: Option<&str>,
+    info_hash: Option<&str>,
+    file_id: Option<usize>,
+) -> Result<Vec<BookmarkedCueRecord>, String> {
+    let mut params = Vec::new();
+    if let Some(k) = anime_key.filter(|s| !s.is_empty()) {
+        params.push(format!("anime_key={}", urlencoding::encode(k)));
+    }
+    if let Some(h) = info_hash.filter(|s| !s.is_empty()) {
+        params.push(format!("info_hash={}", urlencoding::encode(h)));
+    }
+    if let Some(fid) = file_id {
+        params.push(format!("file_id={fid}"));
+    }
+    let url = if params.is_empty() {
+        "/api/bookmarks".to_string()
+    } else {
+        format!("/api/bookmarks?{}", params.join("&"))
+    };
+    let resp = Request::get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("Network error: {e}"))?;
+    parse_json_response(resp).await
+}
+
+pub async fn save_bookmark(req: &CreateBookmarkRequest) -> Result<BookmarkedCueRecord, String> {
+    let resp = Request::post("/api/bookmarks")
+        .json(req)
+        .map_err(|e| format!("Serialize error: {e}"))?
+        .send()
+        .await
+        .map_err(|e| format!("Network error: {e}"))?;
+    parse_json_response(resp).await
+}
+
+pub async fn delete_bookmark(id: i64) -> Result<(), String> {
+    let url = format!("/api/bookmarks/{id}");
+    let resp = Request::delete(&url)
+        .send()
+        .await
+        .map_err(|e| format!("Network error: {e}"))?;
+    if !resp.ok() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    Ok(())
 }

@@ -4,7 +4,9 @@ mod pages;
 
 use icons::{IconAlertTriangle, IconPlay, IconSearch, IconSettings};
 use leptos::prelude::*;
-use miiru_shared::{AppSettings, FavouriteRecord, MinedWordRecord, WatchSessionRecord};
+use miiru_shared::{
+    AppSettings, BookmarkedCueRecord, FavouriteRecord, MinedWordRecord, WatchSessionRecord,
+};
 use pages::{
     home::{HomePage, PlayerLaunchState},
     player::PlayerPage,
@@ -27,12 +29,13 @@ fn App() -> impl IntoView {
     let sessions = RwSignal::new(Vec::<WatchSessionRecord>::new());
     let favourites = RwSignal::new(Vec::<FavouriteRecord>::new());
     let mined_words = RwSignal::new(Vec::<MinedWordRecord>::new());
+    let bookmarks = RwSignal::new(Vec::<BookmarkedCueRecord>::new());
     let launch_state = RwSignal::new(Option::<PlayerLaunchState>::None);
     let pending_route = RwSignal::new(Option::<ActiveRoute>::None);
     let modal_saving = RwSignal::new(false);
     let modal_error = RwSignal::new(Option::<String>::None);
 
-    // Load initial settings, playback sessions, favourites, and mined vocabulary
+    // Load initial settings, playback sessions, favourites, mined vocabulary, and bookmarks
     leptos::task::spawn_local(async move {
         if let Ok(loaded) = api::fetch_settings().await {
             saved_settings.set(loaded.clone());
@@ -46,6 +49,9 @@ fn App() -> impl IntoView {
         }
         if let Ok(words) = api::fetch_mined_words(None, None, None).await {
             mined_words.set(words);
+        }
+        if let Ok(bms) = api::fetch_bookmarks(None, None, None).await {
+            bookmarks.set(bms);
         }
     });
 
@@ -83,6 +89,9 @@ fn App() -> impl IntoView {
                 if let Ok(words) = api::fetch_mined_words(None, None, None).await {
                     mined_words.set(words);
                 }
+                if let Ok(bms) = api::fetch_bookmarks(None, None, None).await {
+                    bookmarks.set(bms);
+                }
             });
         }
     };
@@ -103,6 +112,9 @@ fn App() -> impl IntoView {
             }
             if let Ok(words) = api::fetch_mined_words(None, None, None).await {
                 mined_words.set(words);
+            }
+            if let Ok(bms) = api::fetch_bookmarks(None, None, None).await {
+                bookmarks.set(bms);
             }
         });
     });
@@ -160,6 +172,7 @@ fn App() -> impl IntoView {
                         sessions=sessions
                         favourites=favourites
                         mined_words=mined_words
+                        bookmarks=bookmarks
                         on_open_player=on_open_player
                     />
                 </div>
@@ -168,9 +181,11 @@ fn App() -> impl IntoView {
                     <PlayerPage
                         launch=launch_state
                         settings=settings
+                        saved_settings=saved_settings
                         sessions=sessions
                         favourites=favourites
                         mined_words=mined_words
+                        bookmarks=bookmarks
                         on_back_home=on_back_home
                     />
                 </Show>
