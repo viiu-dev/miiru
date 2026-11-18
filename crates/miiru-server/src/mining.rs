@@ -7,8 +7,8 @@ use anyhow::{Context, Result, ensure};
 use miiru_shared::{
     clean_anime_title, normalize_anime_group_key, parse_episode_number,
     mining::{
-        FieldMapping, LatestAnkiNoteResponse, MiningCaptureRequest, MiningCaptureResponse,
-        MiningCatalog, MiningCatalogRequest, MiningField, MiningSettings,
+        AnkiWord, CardKind, FieldMapping, LatestAnkiNoteResponse, MiningCaptureRequest,
+        MiningCaptureResponse, MiningCatalog, MiningCatalogRequest, MiningField, MiningSettings,
     },
     AppSettings,
 };
@@ -90,7 +90,11 @@ pub async fn update_latest(
     let mappings: Vec<_> = config
         .fields
         .iter()
-        .filter(|(_, m)| !m.field.is_empty())
+        .filter(|(kind, m)| {
+            !m.field.is_empty()
+                && (!req.refresh_leech_media
+                    || matches!(kind, MiningField::Audio | MiningField::Screenshot))
+        })
         .collect();
     ensure!(
         !mappings.is_empty(),
@@ -120,10 +124,18 @@ pub async fn update_latest(
     };
     let note = anki.note(note_id).await?;
     validate_note(&note, &config.model, &mappings)?;
+    if req.refresh_leech_media {
+        ensure!(
+            req.note_id.is_some()
+                && note.is_leech()
+                && anki.deck_note_ids(&config.deck).await?.contains(&note_id),
+            "The selected note is no longer a leech in this deck."
+        );
+    }
 
     let mut values = Vec::new();
     for &(&kind, mapping) in &mappings {
-        if !can_write(&note, mapping) {
+        if !req.refresh_leech_media && !can_write(&note, mapping) {
             continue;
         }
         let value = match kind {
@@ -152,14 +164,12 @@ pub async fn update_latest(
                 FieldValue::Text(escape_html(word))
             }
             MiningField::Source => {
-                let seconds = req.screenshot_ms / 1000;
-                let timestamp = format!(
-                    "{:02}:{:02}:{:02}",
-                    seconds / 3600,
-                    seconds / 60 % 60,
-                    seconds % 60
-                );
-                FieldValue::Text(format!("{} ({timestamp})", escape_html(&file.name)))
+                let link = streams.source_link(&stream.info_hash, req.file_id, req.screenshot_ms);
+                FieldValue::Text(format!(
+                    "<a href=\"{}\">{}</a>",
+                    escape_html(&link),
+                    escape_html(&link)
+                ))
             }
             MiningField::Sentence => continue,
         };
@@ -171,9 +181,15 @@ pub async fn update_latest(
         // Anki or Yomitan may have edited the same note while capture was running.
         let note = anki.note(note_id).await?;
         validate_note(&note, &config.model, &mappings)?;
-        let prefix = format!("miiru-{note_id}-{}-{}", stream.info_hash, req.file_id);
+        let mut prefix = format!("miiru-{note_id}-{}-{}", stream.info_hash, req.file_id);
+        if req.refresh_leech_media {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_millis();
+            prefix.push_str(&format!("-refresh-{now}"));
+        }
         for (mapping, value) in values {
-            if !can_write(&note, mapping) {
+            if !req.refresh_leech_media && !can_write(&note, mapping) {
                 continue;
             }
             let html = match value {
@@ -212,6 +228,48 @@ pub async fn update_latest(
     );
     let anime_key = normalize_anime_group_key(&stream.name);
     let anime_title = clean_anime_title(&stream.name);
+    let speaker = req
+        .speaker
+        .or_else(|| miiru_shared::subtitles::subtitle_speaker(&req.sentence))
+        .or_else(|| {
+            let saved = db
+                .get_watch_session(None, &stream.info_hash, req.file_id)
+                .ok()??;
+            let caption_time = req
+                .screenshot_ms
+                .saturating_add_signed(saved.subtitle_offset_ms);
+            saved
+                .subtitle_track_data?
+                .cues
+                .into_iter()
+                .find(|cue| {
+                    cue.text == req.sentence && (cue.start_ms..cue.end_ms).contains(&caption_time)
+                })?
+                .speaker
+        });
+    let tags: Vec<String> = [
+        ("Title", Some(anime_title.as_str())),
+        ("Character", speaker.as_deref()),
+    ]
+    .into_iter()
+    .filter_map(|(namespace, name)| {
+        let name: String = name?
+            .chars()
+            .take(120)
+            .filter(|c| !c.is_control())
+            .map(|c| if c == ':' { '_' } else { c })
+            .collect();
+        let name = name.split_whitespace().collect::<Vec<_>>().join("_");
+        (!name.is_empty()).then(|| format!("{namespace}::{name}"))
+    })
+    .collect();
+    if !tags.is_empty() {
+        anki.call::<()>(
+            "addTags",
+            json!({ "notes": [note_id], "tags": tags.join(" ") }),
+        )
+        .await?;
+    }
     let episode_number = parse_episode_number(&file.name);
     let mined_word = match db.record_mined_word(
         None,
@@ -488,54 +546,75 @@ fn is_valid_known_word(word: &str) -> bool {
         .any(|c| !c.is_whitespace() && !c.is_ascii_punctuation())
 }
 
-/// Returns unique target words already present in the configured Anki deck and local mined log,
-/// sorted longest-first so client matching can highlight longest expressions first.
-pub async fn known_words(
-    db: &Database,
-    http: &reqwest::Client,
-    settings: &AppSettings,
-) -> Result<Vec<String>> {
-    let mut words = BTreeSet::new();
-
-    if let Ok(local) = db.list_mined_words(None, None, None, None) {
-        for item in local {
-            let trimmed = item.word.trim().to_string();
-            if is_valid_known_word(&trimmed) {
-                words.insert(trimmed);
+/// Retrieve headwords from the configured deck, with card review state.
+pub async fn deck_words(http: &reqwest::Client, settings: &AppSettings) -> Result<Vec<AnkiWord>> {
+    let config = &settings.mining;
+    if config.deck.is_empty() {
+        return Ok(Vec::new());
+    }
+    let anki = AnkiConnect::new(http, &settings.general.ankiconnect_url)?;
+    let ids = anki.deck_note_ids(&config.deck).await?;
+    let mut words = Vec::new();
+    for chunk in ids.chunks(250) {
+        let notes = anki.notes_batch(chunk).await?;
+        let card_ids: Vec<_> = notes
+            .iter()
+            .flat_map(|note| note.cards.iter().copied())
+            .collect();
+        let mut cards_by_note: BTreeMap<u64, Vec<anki::Card>> = BTreeMap::new();
+        for batch in card_ids.chunks(250) {
+            let cards: Vec<anki::Card> = anki.call("cardsInfo", json!({ "cards": batch })).await?;
+            for card in cards {
+                if card.deck_name == config.deck {
+                    cards_by_note.entry(card.note).or_default().push(card);
+                }
             }
         }
-    }
+        for note in notes {
+            let Some(cards) = cards_by_note.get(&note.id) else {
+                continue;
+            };
+            let (word, _) =
+                extract_word_and_reading_from_note(None, &note.fields, config, "", note.id);
+            let word = word.trim();
+            if !is_valid_known_word(word) {
+                continue;
+            }
 
-    let config = &settings.mining;
-    if !config.deck.is_empty() {
-        if let Ok(anki) = AnkiConnect::new(http, &settings.general.ankiconnect_url) {
-            if let Ok(mut ids) = anki.deck_note_ids(&config.deck).await {
-                // Keep the most recent 2500 notes if deck is huge so fetching remains sub-second.
-                ids.sort_unstable_by(|a, b| b.cmp(a));
-                ids.truncate(2500);
-                for chunk in ids.chunks(250) {
-                    if let Ok(notes) = anki.notes_batch(chunk).await {
-                        for (idx, note) in notes.iter().enumerate() {
-                            let note_id = chunk.get(idx).copied().unwrap_or(0);
-                            let (word, _) = extract_word_and_reading_from_note(
-                                None,
-                                &note.fields,
-                                config,
-                                "",
-                                note_id,
-                            );
-                            let trimmed = word.trim().to_string();
-                            if is_valid_known_word(&trimmed) {
-                                words.insert(trimmed);
-                            }
-                        }
-                    }
+            // Sibling cards may have different intervals. Keep the strongest state per kind.
+            for kind in [
+                CardKind::Leech,
+                CardKind::Young,
+                CardKind::Mature,
+                CardKind::Other,
+            ] {
+                let lapses = cards
+                    .iter()
+                    .filter(|card| {
+                        let state = if note.is_leech() {
+                            CardKind::Leech
+                        } else if matches!(card.card_type, 2 | 3) && card.interval >= 21 {
+                            CardKind::Mature
+                        } else if matches!(card.card_type, 2 | 3) {
+                            CardKind::Young
+                        } else {
+                            CardKind::Other
+                        };
+                        state == kind
+                    })
+                    .map(|card| card.lapses)
+                    .max();
+                if let Some(lapses) = lapses {
+                    words.push(AnkiWord {
+                        word: word.into(),
+                        note_id: note.id,
+                        kind,
+                        lapses,
+                        can_refresh: note.model == config.model,
+                    });
                 }
             }
         }
     }
-
-    let mut out: Vec<String> = words.into_iter().collect();
-    out.sort_unstable_by(|a, b| b.chars().count().cmp(&a.chars().count()).then_with(|| a.cmp(b)));
-    Ok(out)
+    Ok(words)
 }

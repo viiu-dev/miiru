@@ -1,3 +1,4 @@
+mod binds;
 mod mining;
 
 use leptos::{html, prelude::*};
@@ -24,6 +25,7 @@ pub enum SettingsTab {
     Subtitles,
     General,
     Mining,
+    Binds,
     Backup,
 }
 
@@ -243,7 +245,7 @@ pub fn SettingsPage(
                             on:click=move |_| active_tab.set(SettingsTab::Subtitles)
                         >
                             <IconCaptions size=15 />
-                            <span>"Subtitles (Jimaku.cc)"</span>
+                            <span>"Subtitles"</span>
                         </button>
                         <button
                             type="button"
@@ -251,7 +253,7 @@ pub fn SettingsPage(
                             on:click=move |_| active_tab.set(SettingsTab::General)
                         >
                             <IconSliders size=15 />
-                            <span>"General & Player"</span>
+                            <span>"Player"</span>
                         </button>
                         <button
                             type="button"
@@ -260,6 +262,12 @@ pub fn SettingsPage(
                         >
                             <IconSparkles size=15 />
                             <span>"Mining & Anki"</span>
+                        </button>
+                        <button type="button"
+                            class=move || if active_tab.get() == SettingsTab::Binds { "settings-tab active" } else { "settings-tab" }
+                            on:click=move |_| active_tab.set(SettingsTab::Binds)>
+                            <IconSliders size=15 />
+                            <span>"Binds"</span>
                         </button>
                         <button
                             type="button"
@@ -837,6 +845,42 @@ pub fn SettingsPage(
                     // TAB 3: SUBTITLE PROVIDERS & STYLING
                     <Show when=move || active_tab.get() == SettingsTab::Subtitles>
                         <section class="card">
+                            <h2 class="section-title">"Anki highlights"</h2>
+                            <div class="form-grid">
+                                {[
+                                    ("Highlight Anki words in subtitles and the cue list", 0),
+                                    ("Young cards", 1),
+                                    ("Mature cards", 2),
+                                    ("Leeches", 3),
+                                    ("Other cards, including new and learning cards", 4),
+                                ].into_iter().map(|(label, index)| view! {
+                                    <label class="checkbox-label field-wide">
+                                        <input type="checkbox"
+                                            disabled=move || index != 0 && !settings.with(|s| s.anki_highlights().enabled)
+                                            prop:checked=move || settings.with(|s| {
+                                                let h = s.anki_highlights();
+                                                [h.enabled, h.young, h.mature, h.leech, h.other][index]
+                                            })
+                                            on:change=move |ev| settings.update(|s| {
+                                                let mut h = s.anki_highlights();
+                                                let checked = event_target_checked(&ev);
+                                                match index {
+                                                    0 => h.enabled = checked,
+                                                    1 => h.young = checked,
+                                                    2 => h.mature = checked,
+                                                    3 => h.leech = checked,
+                                                    _ => h.other = checked,
+                                                }
+                                                s.subtitles.anki_highlights = Some(h);
+                                                s.mining.highlight_mined_words = false;
+                                            })
+                                        />
+                                        <span>{label}</span>
+                                    </label>
+                                }).collect_view()}
+                            </div>
+                        </section>
+                        <section class="card">
                             <h2 class="section-title">"Subtitle Providers — Jimaku.cc"</h2>
                             <p class="page-subtitle">
                                 "Configure your Jimaku.cc API key (from your jimaku.cc account page) to search and load Japanese anime subtitles directly inside the player."
@@ -1231,6 +1275,41 @@ pub fn SettingsPage(
                                 </label>
 
                                 <label class="checkbox-label field-wide">
+                                    <input type="checkbox"
+                                        prop:checked=move || settings.with(|s| s.general.show_chapters)
+                                        on:change=move |ev| settings.update(|s| s.general.show_chapters = event_target_checked(&ev))
+                                    />
+                                    <span>"Show chapters on the video timeline"</span>
+                                </label>
+                                <label class="checkbox-label field-wide">
+                                    <input type="checkbox"
+                                        prop:checked=move || settings.with(|s| s.general.highlight_op_ed)
+                                        on:change=move |ev| settings.update(|s| s.general.highlight_op_ed = event_target_checked(&ev))
+                                    />
+                                    <span>"Highlight openings and endings on the video timeline"</span>
+                                </label>
+                                <label class="checkbox-label field-wide">
+                                    <input type="checkbox"
+                                        prop:checked=move || settings.with(|s| s.general.autoplay_next)
+                                        on:change=move |ev| settings.update(|s| s.general.autoplay_next = event_target_checked(&ev))
+                                    />
+                                    <span>"Play the next episode 5 seconds after this episode ends"</span>
+                                </label>
+                                <label class="checkbox-label field-wide">
+                                    <input type="checkbox"
+                                        prop:checked=move || settings.with(|s| s.general.auto_skip_opening)
+                                        on:change=move |ev| settings.update(|s| s.general.auto_skip_opening = event_target_checked(&ev))
+                                    />
+                                    <span>"Automatically skip detected openings"</span>
+                                </label>
+                                <label class="checkbox-label field-wide">
+                                    <input type="checkbox"
+                                        prop:checked=move || settings.with(|s| s.general.auto_skip_ending)
+                                        on:change=move |ev| settings.update(|s| s.general.auto_skip_ending = event_target_checked(&ev))
+                                    />
+                                    <span>"Automatically skip detected endings"</span>
+                                </label>
+                                <label class="checkbox-label field-wide">
                                     <input
                                         type="checkbox"
                                         prop:checked=move || settings.get().general.auto_hide_controls
@@ -1421,6 +1500,10 @@ pub fn SettingsPage(
                                 persist_settings(settings.get_untracked(), "Settings saved to server.");
                             })
                         />
+                    </Show>
+
+                    <Show when=move || active_tab.get() == SettingsTab::Binds>
+                        <binds::BindSettings settings=settings />
                     </Show>
 
                     // TAB 6: BACKUP & RESTORE

@@ -14,7 +14,7 @@ pub struct MiningSettings {
     pub fields: BTreeMap<MiningField, FieldMapping>,
     #[serde(default = "default_true")]
     pub auto_update_new_notes: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub highlight_mined_words: bool,
 }
 
@@ -100,6 +100,10 @@ pub struct MiningCaptureRequest {
     pub word: Option<String>,
     #[serde(default)]
     pub note_id: Option<u64>,
+    #[serde(default)]
+    pub speaker: Option<String>,
+    #[serde(default)]
+    pub refresh_leech_media: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,4 +120,44 @@ pub struct LatestAnkiNoteResponse {
     pub model_name: Option<String>,
     pub already_enriched: bool,
     pub field_texts: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AnkiHighlights {
+    pub enabled: bool,
+    pub young: bool,
+    pub mature: bool,
+    pub leech: bool,
+    pub other: bool,
+}
+
+impl Default for AnkiHighlights {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            young: true,
+            mature: true,
+            leech: true,
+            other: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CardKind {
+    Young,
+    Mature,
+    Leech,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnkiWord {
+    pub word: String,
+    pub note_id: u64,
+    pub kind: CardKind,
+    pub lapses: u32,
+    pub can_refresh: bool,
 }

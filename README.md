@@ -2,7 +2,7 @@
 
 A local-first **anime torrent streaming and Japanese vocabulary mining player** built with **Rust** (Axum + `librqbit` + SQLite) on the backend and **Leptos (WebAssembly)** in the browser.
 
-Because **Yomitan** runs inside your web browser, Miiru serves a fast local web application on `http://127.0.0.1:3000` with selectable DOM subtitle overlays (including inside fullscreen mode), HTTP Range torrent streaming without permanently downloading files, and server-side playback tracking.
+Because **Yomitan** runs inside your web browser, Miiru serves a fast local web application on `http://127.0.0.1:3000` with selectable DOM subtitle overlays (including inside fullscreen mode), HTTP Range torrent streaming with optional episode downloads, and server-side playback tracking.
 
 ---
 
@@ -18,7 +18,7 @@ crates/
 ```
 
 ### Key Design Decisions
-- **Stream, Don't Download**: Torrents are added to `librqbit` with `only_files: Some(Vec::new())` and a custom `EphemeralStreamStorage` backend. Only pieces in the active player's lookahead window (or sought range) are fetched into a bounded RAM cache (with an ephemeral temp spill file that is deleted automatically when the stream closes).
+- **On-demand streaming**: Torrents are added to `librqbit` with `only_files: Some(Vec::new())` and a custom `EphemeralStreamStorage` backend. Only pieces in the active player's lookahead window (or sought range) are fetched into a bounded RAM cache with temporary spill storage. Explicit episode downloads use a separate library and remain available after the stream closes.
 - **Browser + Yomitan First**: Subtitles (`.srt`, `.vtt`, `.ass`/`.ssa`) are parsed into clean selectable DOM text (`<div class="miiru-subtitle-overlay">`) inside the fullscreen player container so Yomitan can scan Japanese text in both windowed and fullscreen playback, with optional **auto-pause on subtitle hover**.
 - **Server-Side Playback Tracking**: The client sends playback heartbeats (`POST /api/playback/heartbeat`) so the server knows what episode, position, playback speed, and state each client is currently watching/listening to.
 - **Future-Ready Boundaries**:
@@ -50,6 +50,12 @@ Environment variables:
 
 ---
 
+## Watching and downloading
+
+- Use **Download** in the player to review the episode, size, destination, and subtitles. Miiru defaults to `~/Documents/miiru/` on the server. Downloads include embedded tracks, matching torrent subtitle files, and copies of the loaded primary and translation tracks with their timing offsets. Open a completed download from **Downloaded episodes** on the home page. Mining from a download still uses the configured AnkiConnect service.
+- **Settings → Player** controls hover pause, timeline chapter and opening/ending markers, automatic skipping, and next-episode autoplay. **Settings → Binds** changes the shortcuts shown in the player. Subtitle Picture-in-Picture uses the browser’s Document Picture-in-Picture feature.
+- **Currently Watching** shows an episode badge when AniList reports a newer aired episode for an ongoing series. Miiru checks at server startup and every six hours.
+
 ## Mining with Yomitan
 
 1. Keep Anki Desktop open and go to **Settings → Mining & Anki**. The AnkiConnect URL is relative to the Miiru server. With both apps on the same machine, use `http://127.0.0.1:8765`.
@@ -57,6 +63,11 @@ Environment variables:
 3. Play an episode with subtitles and add a card with Yomitan. By default (**Automatically enrich new Yomitan cards in Anki while watching**), Miiru detects the new Anki note automatically and attaches the screenshot, padded audio, and sentence from the matching subtitle cue (even if playback moved slightly ahead). You can still trigger manual capture anytime by pressing **U**, clicking the Update Anki button in the player, or clicking **Mine** on a cue row.
 
 Miiru updates either the newly created note (in automatic mode) or the newest note in the configured deck. The note must match the configured note type. The screenshot uses the matched playback position (or cue midpoint for transcript rows). The clip uses the first audio track and respects subtitle timing offsets and the configured padding. The optional Word mapping uses text explicitly selected from the subtitle. Without a selection, Yomitan’s word stays as entered.
+
+
+The **Source** field contains a local Miiru link to the same torrent, file, and timestamp. Miiru adds title tags and uses speaker metadata or name prefixes when available. **Settings → Subtitles** controls which Anki card states appear in the subtitle highlights. When a line contains a leech, the player can replace its screenshot and audio using the current cue.
+
+**Episode statistics** lists subtitle word frequencies and i+1 candidates with seekable timestamps. Candidates use subtitle word segmentation and exact headword matching against the configured deck, so inflected forms can appear as unfamiliar words.
 
 ---
 

@@ -378,6 +378,26 @@ impl Database {
         Ok(grouped)
     }
 
+    pub fn latest_watched_episodes(&self) -> Result<std::collections::BTreeMap<String, u32>> {
+        let conn = self.conn.lock();
+        let mut stmt =
+            conn.prepare("SELECT torrent_title, file_name FROM watch_sessions WHERE user_id = ?1")?;
+        let titles = stmt.query_map(params![DEFAULT_USER_ID], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut episodes = std::collections::BTreeMap::<String, u32>::new();
+        for result in titles {
+            let (title, filename) = result?;
+            if let Some(ep) = miiru_shared::parse_episode_number(&filename) {
+                let watched = episodes
+                    .entry(normalize_anime_group_key(&title))
+                    .or_default();
+                *watched = (*watched).max(ep);
+            }
+        }
+        Ok(episodes)
+    }
+
     /// Deletes the anime group (all episode records sharing the same `info_hash`
     /// or normalized anime title as `session_id`).
     pub fn delete_watch_session(&self, user_id: Option<&str>, session_id: i64) -> Result<()> {
@@ -971,6 +991,7 @@ mod tests {
             format: SubtitleFormat::Ass,
             segments: Vec::new(),
             cues: vec![SubtitleCue {
+                speaker: None,
                 index: 0,
                 start_ms: 1000,
                 end_ms: 3000,
@@ -985,6 +1006,7 @@ mod tests {
             format: SubtitleFormat::Srt,
             segments: Vec::new(),
             cues: vec![SubtitleCue {
+                speaker: None,
                 index: 0,
                 start_ms: 1000,
                 end_ms: 3000,
@@ -1022,6 +1044,7 @@ mod tests {
             format: SubtitleFormat::Ass,
             segments: Vec::new(),
             cues: vec![SubtitleCue {
+                speaker: None,
                 index: 0,
                 start_ms: 2000,
                 end_ms: 4000,

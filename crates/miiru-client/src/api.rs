@@ -390,7 +390,7 @@ pub async fn delete_mined_word(id: i64) -> Result<(), String> {
     Ok(())
 }
 
-pub async fn fetch_known_anki_words() -> Result<Vec<String>, String> {
+pub async fn fetch_known_anki_words() -> Result<Vec<miiru_shared::mining::AnkiWord>, String> {
     let resp = Request::get("/api/mining/known-words")
         .send()
         .await
@@ -445,4 +445,142 @@ pub async fn delete_bookmark(id: i64) -> Result<(), String> {
         return Err(format!("HTTP {}", resp.status()));
     }
     Ok(())
+}
+
+pub async fn episode_get<T: DeserializeOwned>(
+    torrent: usize,
+    file: usize,
+    resource: &str,
+) -> Result<T, String> {
+    get_json(&format!("/api/stream/{torrent}/{file}/{resource}")).await
+}
+
+pub async fn get_json<T: DeserializeOwned>(url: &str) -> Result<T, String> {
+    let resp = Request::get(url)
+        .send()
+        .await
+        .map_err(|e| format!("Network error: {e}"))?;
+    parse_json_response(resp).await
+}
+
+pub async fn download_post<T: DeserializeOwned>(
+    torrent: usize,
+    file: usize,
+    plan: bool,
+    req: &miiru_shared::episode::DownloadRequest,
+) -> Result<T, String> {
+    let suffix = if plan { "/plan" } else { "" };
+    let resp = Request::post(&format!("/api/stream/{torrent}/{file}/download{suffix}"))
+        .json(req)
+        .map_err(|e| format!("Serialize error: {e}"))?
+        .send()
+        .await
+        .map_err(|e| format!("Network error: {e}"))?;
+    parse_json_response(resp).await
+}
+
+pub async fn launch_episode(
+    stream: ActiveStreamInfo,
+    magnet_or_url: String,
+    seek: Option<f64>,
+    mut subtitles: miiru_shared::episode::EpisodeSubtitles,
+) -> crate::pages::home::PlayerLaunchState {
+    use miiru_shared::episode::EpisodeSubtitles;
+    let mut initial_seek_sec = seek;
+    if let Ok(Some(saved)) = fetch_episode_session(&stream.info_hash, stream.selected_file_id).await
+    {
+        if initial_seek_sec.is_none() && saved.position_sec > 0.0 {
+            initial_seek_sec = Some(saved.position_sec);
+        }
+        if subtitles.primary.is_none() {
+            subtitles.primary = saved.subtitle_track_data;
+            subtitles.primary_offset_ms = saved.subtitle_offset_ms;
+        }
+        if subtitles.secondary.is_none() {
+            subtitles.secondary = saved.secondary_subtitle_track_data;
+            subtitles.secondary_offset_ms = saved.secondary_subtitle_offset_ms;
+        }
+    }
+    if (subtitles.primary.is_none() || subtitles.secondary.is_none())
+        && let Ok(Some(offline)) = episode_get::<Option<EpisodeSubtitles>>(
+            stream.torrent_id,
+            stream.selected_file_id,
+            "offline-subs",
+        )
+        .await
+    {
+        if subtitles.primary.is_none() {
+            subtitles.primary = offline.primary;
+            subtitles.primary_offset_ms = offline.primary_offset_ms;
+        }
+        if subtitles.secondary.is_none() {
+            subtitles.secondary = offline.secondary;
+            subtitles.secondary_offset_ms = offline.secondary_offset_ms;
+        }
+    }
+    crate::pages::home::PlayerLaunchState {
+        stream,
+        magnet_or_url,
+        initial_seek_sec,
+        subtitle_track: subtitles.primary,
+        subtitle_offset_ms: subtitles.primary_offset_ms,
+        secondary_subtitle_track: subtitles.secondary,
+        secondary_subtitle_offset_ms: subtitles.secondary_offset_ms,
+    }
+}
+
+pub async fn start_linked_episode(
+    info_hash: &str,
+    file: usize,
+    time_ms: u64,
+) -> Result<crate::pages::home::PlayerLaunchState, String> {
+    use miiru_shared::episode::OfflineEpisode;
+    let magnet = format!("magnet:?xt=urn:btih:{info_hash}");
+    let is_downloaded = get_json::<Vec<OfflineEpisode>>("/api/downloads")
+        .await
+        .is_ok_and(|items| {
+            items
+                .iter()
+                .any(|item| item.info_hash == info_hash && item.file.file_id == file)
+        });
+    let mut locators = Vec::new();
+    if !is_downloaded {
+        if let Ok(Some(saved)) = fetch_episode_session(info_hash, file).await {
+            if !saved.magnet_or_url.is_empty() && saved.magnet_or_url != magnet {
+                locators.push(saved.magnet_or_url);
+            }
+        }
+    }
+    locators.push(magnet);
+    let mut error = String::new();
+    for locator in locators {
+        let req = StartStreamRequest {
+            magnet_or_url: locator.clone(),
+            title: None,
+            tracker_id: None,
+            page_url: None,
+            preferred_file_id: Some(file),
+        };
+        match start_stream(&req).await {
+            Ok(stream)
+                if stream.info_hash == info_hash
+                    && stream.selected_file_id == file
+                    && stream
+                        .files
+                        .iter()
+                        .any(|entry| entry.file_id == file && entry.is_video) =>
+            {
+                return Ok(launch_episode(
+                    stream,
+                    locator,
+                    Some(time_ms as f64 / 1000.0),
+                    Default::default(),
+                )
+                .await);
+            }
+            Ok(_) => error = "The exact episode linked from Anki is unavailable.".into(),
+            Err(err) => error = err,
+        }
+    }
+    Err(error)
 }

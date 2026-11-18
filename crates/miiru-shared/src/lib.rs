@@ -1,3 +1,6 @@
+pub mod binds;
+pub mod episode;
+
 pub mod mining;
 pub mod subtitles;
 pub mod theme;
@@ -137,6 +140,8 @@ pub struct SubtitleProviderConfig {
     pub outline_width_px: u32,
     #[serde(default)]
     pub blur_subtitles: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anki_highlights: Option<mining::AnkiHighlights>,
 }
 
 impl Default for SubtitleProviderConfig {
@@ -156,6 +161,7 @@ impl Default for SubtitleProviderConfig {
             outline_color: default_outline_color(),
             outline_width_px: default_outline_width(),
             blur_subtitles: false,
+            anki_highlights: None,
         }
     }
 }
@@ -221,6 +227,7 @@ fn default_op_ed_speed_rate() -> f64 {
 pub struct GeneralPreferences {
     pub stream_cache_mb: u64,
     pub default_playback_rate: f64,
+    #[serde(default = "default_true")]
     pub pause_on_subtitle_hover: bool,
     #[serde(default = "default_true")]
     pub auto_fetch_subtitles: bool,
@@ -243,6 +250,16 @@ pub struct GeneralPreferences {
     pub op_ed_speed_rate: f64,
     #[serde(default)]
     pub auto_pause_at_cue_end: bool,
+    #[serde(default = "default_true")]
+    pub show_chapters: bool,
+    #[serde(default = "default_true")]
+    pub highlight_op_ed: bool,
+    #[serde(default)]
+    pub autoplay_next: bool,
+    #[serde(default)]
+    pub auto_skip_opening: bool,
+    #[serde(default)]
+    pub auto_skip_ending: bool,
     pub ankiconnect_url: String,
     pub mining_audio_padding_ms: u64,
     pub mining_screenshot_format: String,
@@ -265,6 +282,11 @@ impl Default for GeneralPreferences {
             op_ed_speed_mode: OpEdSpeedMode::MatchSilence,
             op_ed_speed_rate: default_op_ed_speed_rate(),
             auto_pause_at_cue_end: false,
+            show_chapters: true,
+            highlight_op_ed: true,
+            autoplay_next: false,
+            auto_skip_opening: false,
+            auto_skip_ending: false,
             ankiconnect_url: "http://127.0.0.1:8765".to_string(),
             mining_audio_padding_ms: 250,
             mining_screenshot_format: "webp".to_string(),
@@ -282,6 +304,8 @@ pub struct AppSettings {
     pub general: GeneralPreferences,
     #[serde(default)]
     pub mining: mining::MiningSettings,
+    #[serde(default)]
+    pub binds: binds::Bindings,
 }
 
 impl Default for AppSettings {
@@ -293,7 +317,19 @@ impl Default for AppSettings {
             subtitles: SubtitleProviderConfig::default(),
             general: GeneralPreferences::default(),
             mining: mining::MiningSettings::default(),
+            binds: binds::Bindings::new(),
         }
+    }
+}
+
+impl AppSettings {
+    pub fn anki_highlights(&self) -> mining::AnkiHighlights {
+        self.subtitles
+            .anki_highlights
+            .unwrap_or(mining::AnkiHighlights {
+                enabled: self.mining.highlight_mined_words,
+                ..Default::default()
+            })
     }
 }
 
@@ -1971,7 +2007,8 @@ mod tests {
                 "ankiconnect_url": "http://127.0.0.1:8765",
                 "mining_audio_padding_ms": 250,
                 "mining_screenshot_format": "webp"
-            }
+            },
+            "mining": { "highlight_mined_words": true }
         }"#;
         let parsed: AppSettings = serde_json::from_str(legacy).unwrap();
         assert!(parsed.flaresolverr.auto_start);
@@ -1981,6 +2018,10 @@ mod tests {
         assert!(!parsed.general.auto_pause_at_cue_end);
         assert!(parsed.general.auto_fetch_subtitles);
         assert!(!parsed.subtitles.blur_subtitles);
+        assert!(parsed.anki_highlights().enabled);
+        assert!(parsed.general.show_chapters);
+        assert!(!parsed.general.autoplay_next);
+        assert_eq!(binds::Action::Play.keys(&parsed.binds), ["Space", "K"]);
         assert_eq!(parsed.subtitles.text_color, "#ffffff");
         assert_eq!(parsed.subtitles.background_opacity, 78);
     }
@@ -2164,18 +2205,21 @@ mod tests {
     fn fast_forwards_only_inside_long_gaps_and_stops_300ms_before_cue() {
         let cues = vec![
             subtitles::SubtitleCue {
+                speaker: None,
                 index: 0,
                 start_ms: 1_000,
                 end_ms: 2_500,
                 text: "one".into(),
             },
             subtitles::SubtitleCue {
+                speaker: None,
                 index: 1,
                 start_ms: 4_000, // 1.5s gap (< 3s)
                 end_ms: 5_000,
                 text: "two".into(),
             },
             subtitles::SubtitleCue {
+                speaker: None,
                 index: 2,
                 start_ms: 10_000, // 5.0s gap (> 3s)
                 end_ms: 12_000,
@@ -2281,12 +2325,14 @@ Dialogue: 0,0:01:55.00,0:02:00.00,Default,,0,0,0,,After 10s silence
     fn auto_pause_at_cue_end_arms_pauses_and_allows_resume() {
         let cues = vec![
             subtitles::SubtitleCue {
+                speaker: None,
                 index: 0,
                 start_ms: 1_000,
                 end_ms: 3_000,
                 text: "First line".into(),
             },
             subtitles::SubtitleCue {
+                speaker: None,
                 index: 1,
                 start_ms: 4_000,
                 end_ms: 6_000,
@@ -2319,12 +2365,14 @@ Dialogue: 0,0:01:55.00,0:02:00.00,Default,,0,0,0,,After 10s silence
     #[test]
     fn secondary_cues_match_exact_time_and_overlap_primary_cue() {
         let primary = vec![subtitles::SubtitleCue {
+            speaker: None,
             index: 0,
             start_ms: 10_000,
             end_ms: 13_500,
             text: "行くぞ！".into(),
         }];
         let secondary = vec![subtitles::SubtitleCue {
+            speaker: None,
             index: 0,
             start_ms: 9_800,
             end_ms: 13_000,

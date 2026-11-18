@@ -1,4 +1,5 @@
 mod api;
+mod binds;
 mod icons;
 mod pages;
 
@@ -34,6 +35,39 @@ fn App() -> impl IntoView {
     let pending_route = RwSignal::new(Option::<ActiveRoute>::None);
     let modal_saving = RwSignal::new(false);
     let modal_error = RwSignal::new(Option::<String>::None);
+
+    let source_error = RwSignal::new(None::<String>);
+    if let Some(window) = web_sys::window() {
+        let query = window.location().search().unwrap_or_default();
+        if let Ok(params) = web_sys::UrlSearchParams::new_with_str(&query) {
+            if let (Some(torrent), Some(file), Some(time)) =
+                (params.get("torrent"), params.get("file"), params.get("t"))
+            {
+                let valid = torrent.len() == 40 && torrent.bytes().all(|b| b.is_ascii_hexdigit());
+                if let (true, Ok(file), Ok(time)) =
+                    (valid, file.parse::<usize>(), time.parse::<u64>())
+                {
+                    leptos::task::spawn_local(async move {
+                        match api::start_linked_episode(&torrent.to_ascii_lowercase(), file, time)
+                            .await
+                        {
+                            Ok(state) => {
+                                if route.get_untracked() == ActiveRoute::Home
+                                    && launch_state.get_untracked().is_none()
+                                {
+                                    launch_state.set(Some(state));
+                                    route.set(ActiveRoute::Player);
+                                }
+                            }
+                            Err(e) => {
+                                source_error.set(Some(format!("Could not open Anki source: {e}")))
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    }
 
     // Load initial settings, playback sessions, favourites, mined vocabulary, and bookmarks
     leptos::task::spawn_local(async move {
@@ -166,6 +200,9 @@ fn App() -> impl IntoView {
             </header>
 
             <main class="main-shell">
+                <Show when=move || source_error.get().is_some()>
+                    <div class="alert alert-danger" role="alert">{move || source_error.get().unwrap_or_default()}</div>
+                </Show>
                 <div style:display=move || if route.get() == ActiveRoute::Home { "block" } else { "none" }>
                     <HomePage
                         settings=settings
@@ -174,6 +211,7 @@ fn App() -> impl IntoView {
                         mined_words=mined_words
                         bookmarks=bookmarks
                         on_open_player=on_open_player
+                        is_active=Signal::derive(move || route.get() == ActiveRoute::Home)
                     />
                 </div>
 
