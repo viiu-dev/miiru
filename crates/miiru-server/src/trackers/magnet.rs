@@ -75,3 +75,18 @@ pub fn search_magnet(tracker: &TrackerConfig, query: &str) -> Vec<TorrentSearchR
 
     Vec::new()
 }
+
+/// Builds a `magnet:?` URI from an `info_hash`, display name, and optional `MIIRU_ANNOUNCE_TRACKERS`.
+pub fn build_magnet(info_hash: &str, title: &str) -> String {
+    let mut uri = format!(
+        "magnet:?xt=urn:btih:{info_hash}&dn={}",
+        urlencoding::encode(title.trim())
+    );
+    if let Ok(extra) = std::env::var("MIIRU_ANNOUNCE_TRACKERS") {
+        for tr in extra.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            uri.push_str("&tr=");
+            uri.push_str(&urlencoding::encode(tr));
+        }
+    }
+    uri
+}

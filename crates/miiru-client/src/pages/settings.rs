@@ -392,7 +392,7 @@ pub fn SettingsPage(
                                             settings.get().trackers.get(idx).cloned()
                                         });
                                         let is_magnet = tracker_memo.get_untracked().map(|t| t.kind == TrackerKind::Magnet).unwrap_or(false);
-                                        let is_torznab = tracker_memo.get_untracked().map(|t| t.kind == TrackerKind::CustomTorznab).unwrap_or(false);
+                                        let is_torznab = Signal::derive(move || tracker_memo.get().map(|t| t.kind == TrackerKind::CustomTorznab).unwrap_or(false));
                                         let is_builtin = tracker_memo.get_untracked().map(|t| t.is_builtin).unwrap_or(true);
 
                                         view! {
@@ -459,6 +459,43 @@ pub fn SettingsPage(
                                                 <Show when=move || !is_magnet>
                                                     <div class="form-grid">
                                                         <label class="field">
+                                                            <span class="field-label">"Tracker Type"</span>
+                                                            <select
+                                                                class="select"
+                                                                prop:value=move || {
+                                                                    tracker_memo
+                                                                        .get()
+                                                                        .map(|t| match t.kind {
+                                                                            TrackerKind::RssIndexer => "rss_indexer",
+                                                                            TrackerKind::HtmlIndexer => "html_indexer",
+                                                                            TrackerKind::CustomTorznab => "custom_torznab",
+                                                                            TrackerKind::CustomRss => "custom_rss",
+                                                                            TrackerKind::Magnet => "magnet",
+                                                                        })
+                                                                        .unwrap_or("custom_rss")
+                                                                }
+                                                                on:change=move |ev| {
+                                                                    let next_kind = match event_target_value(&ev).as_str() {
+                                                                        "rss_indexer" => TrackerKind::RssIndexer,
+                                                                        "html_indexer" => TrackerKind::HtmlIndexer,
+                                                                        "custom_torznab" => TrackerKind::CustomTorznab,
+                                                                        _ => TrackerKind::CustomRss,
+                                                                    };
+                                                                    settings.update(|s| {
+                                                                        if let Some(t) = s.trackers.get_mut(idx) {
+                                                                            t.kind = next_kind;
+                                                                        }
+                                                                    });
+                                                                }
+                                                            >
+                                                                <option value="custom_rss">"Custom RSS Feed"</option>
+                                                                <option value="rss_indexer">"RSS Indexer"</option>
+                                                                <option value="html_indexer">"HTML Indexer"</option>
+                                                                <option value="custom_torznab">"Custom Torznab API"</option>
+                                                            </select>
+                                                        </label>
+
+                                                        <label class="field">
                                                             <span class="field-label">"Base URL"</span>
                                                             <input
                                                                 class="input"
@@ -493,7 +530,7 @@ pub fn SettingsPage(
                                                             />
                                                         </label>
 
-                                                        <Show when=move || is_torznab>
+                                                        <Show when=move || is_torznab.get()>
                                                             <label class="field">
                                                                 <span class="field-label">"API Key (Torznab)"</span>
                                                                 <input

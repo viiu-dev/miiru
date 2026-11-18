@@ -40,7 +40,31 @@ pub async fn search_custom(
     };
 
     let xml = fetch_with_fallback(http, flare, flare_cfg, tracker, &url).await?;
-    parse_generic_rss_or_torznab(tracker, &xml, query)
+    let is_plain_custom_rss = tracker.kind != TrackerKind::CustomTorznab
+        && !tracker.base_url.contains("{query}")
+        && !tracker.base_url.contains("page=rss");
+    if is_plain_custom_rss && looks_like_html(&xml) {
+        return super::rss_indexer::search_rss_indexer(http, flare, flare_cfg, tracker, query).await;
+    }
+
+    match parse_generic_rss_or_torznab(tracker, &xml, query) {
+        Ok(items) => Ok(items),
+        Err(err) if is_plain_custom_rss => {
+            if let Ok(items) =
+                super::rss_indexer::search_rss_indexer(http, flare, flare_cfg, tracker, query).await
+            {
+                Ok(items)
+            } else {
+                Err(err)
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+pub fn looks_like_html(body: &str) -> bool {
+    let trimmed = body.trim_start().to_ascii_lowercase();
+    trimmed.starts_with("<!doctype html") || trimmed.starts_with("<html")
 }
 
 pub fn parse_generic_rss_or_torznab(
@@ -220,5 +244,45 @@ fn handle_torznab_attrs(
         "magneturl" => *magnet_url = value,
         "size" => *size_bytes = value.parse().ok(),
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_html_and_parses_custom_torznab_xml() {
+        assert!(looks_like_html("<!DOCTYPE html><html><head></head></html>"));
+        assert!(!looks_like_html(r#"<?xml version="1.0"?><rss></rss>"#));
+
+        let tracker = TrackerConfig {
+            id: "custom-torz".into(),
+            name: "Local Torznab".into(),
+            kind: TrackerKind::CustomTorznab,
+            base_url: "http://127.0.0.1:9117/api/v2.0/indexers/all/results/torznab".into(),
+            enabled: true,
+            use_flaresolverr: false,
+            api_key: None,
+            categories: None,
+            is_builtin: false,
+        };
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <item>
+      <title>[Studio] Sample Series - 01.mkv</title>
+      <enclosure url="magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&amp;dn=Sample" length="1073741824" type="application/x-bittorrent" />
+      <torznab:attr name="seeders" value="18" />
+      <torznab:attr name="peers" value="22" />
+    </item>
+  </channel>
+</rss>"#;
+        let items = parse_generic_rss_or_torznab(&tracker, xml, "sample").unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "[Studio] Sample Series - 01.mkv");
+        assert_eq!(items[0].seeders, Some(18));
+        assert_eq!(items[0].leechers, Some(22));
+        assert_eq!(items[0].size_formatted, "1.00 GiB");
     }
 }

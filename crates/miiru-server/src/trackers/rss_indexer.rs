@@ -2,7 +2,7 @@ use anyhow::Result;
 use miiru_shared::{FlareSolverrConfig, TorrentSearchResult, TrackerConfig};
 use quick_xml::{events::Event, Reader};
 
-use super::{fetch_with_fallback, flaresolverr::FlareSolverrClient};
+use super::{fetch_with_fallback, flaresolverr::FlareSolverrClient, magnet::build_magnet};
 
 pub async fn search_rss_indexer(
     http: &reqwest::Client,
@@ -147,20 +147,6 @@ pub fn parse_indexer_rss(tracker: &TrackerConfig, xml: &str) -> Result<Vec<Torre
     }
 
     Ok(results)
-}
-
-fn build_magnet(info_hash: &str, title: &str) -> String {
-    let mut uri = format!(
-        "magnet:?xt=urn:btih:{info_hash}&dn={}",
-        urlencoding::encode(title.trim())
-    );
-    if let Ok(extra) = std::env::var("MIIRU_ANNOUNCE_TRACKERS") {
-        for tr in extra.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-            uri.push_str("&tr=");
-            uri.push_str(&urlencoding::encode(tr));
-        }
-    }
-    uri
 }
 
 fn shorten_pubdate(raw: &str) -> String {
