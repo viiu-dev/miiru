@@ -133,6 +133,17 @@ impl<'a> AnkiConnect<'a> {
         .await
     }
 
+    pub async fn retrieve_media(&self, filename: &str) -> Result<Option<String>> {
+        let val: serde_json::Value = self
+            .call("retrieveMediaFile", json!({ "filename": filename }))
+            .await?;
+        Ok(val
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string))
+    }
+
     pub async fn update_fields(&self, id: u64, fields: BTreeMap<String, String>) -> Result<()> {
         self.call(
             "updateNoteFields",

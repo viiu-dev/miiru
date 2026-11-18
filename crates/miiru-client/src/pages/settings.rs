@@ -3,8 +3,8 @@ mod mining;
 
 use leptos::{html, prelude::*};
 use miiru_shared::{
-    theme::ThemeId, AppSettings, FlareSolverrManageStatus, OpEdSpeedMode, TrackerConfig,
-    TrackerKind,
+    theme::ThemeId, AppSettings, DiscordActivityType, DiscordStatusResponse,
+    FlareSolverrManageStatus, OpEdSpeedMode, TrackerConfig, TrackerKind,
 };
 use wasm_bindgen::{closure::Closure, JsCast};
 use web_sys::{Blob, BlobPropertyBag, FileReader, HtmlAnchorElement, HtmlInputElement, Url};
@@ -26,6 +26,7 @@ pub enum SettingsTab {
     General,
     Mining,
     Atsumaru,
+    Discord,
     Binds,
     Backup,
 }
@@ -64,9 +65,12 @@ pub fn SettingsPage(
     let atsumaru_testing = RwSignal::new(false);
     let show_atsumaru_key = RwSignal::new(false);
 
+    let discord_status = RwSignal::new(Option::<DiscordStatusResponse>::None);
+    let discord_testing = RwSignal::new(false);
+
     let has_unsaved = Memo::new(move |_| settings.get() != saved_settings.get());
 
-    // Refresh local FlareSolverr status when entering Settings
+    // Refresh local FlareSolverr & Discord RPC status when entering Settings
     Effect::new(move |_| {
         if !is_active.get() {
             return;
@@ -74,6 +78,9 @@ pub fn SettingsPage(
         leptos::task::spawn_local(async move {
             if let Ok(st) = api::fetch_flaresolverr_status().await {
                 flare_manage_status.try_set(Some(st));
+            }
+            if let Ok(ds) = api::fetch_discord_status().await {
+                discord_status.try_set(Some(ds));
             }
         });
     });
@@ -277,6 +284,21 @@ pub fn SettingsPage(
                         >
                             <IconUsers size=15 />
                             <span>"Atsumaru"</span>
+                        </button>
+                        <button
+                            type="button"
+                            class=move || if active_tab.get() == SettingsTab::Discord { "settings-tab active" } else { "settings-tab" }
+                            on:click=move |_| {
+                                active_tab.set(SettingsTab::Discord);
+                                leptos::task::spawn_local(async move {
+                                    if let Ok(ds) = api::fetch_discord_status().await {
+                                        discord_status.try_set(Some(ds));
+                                    }
+                                });
+                            }
+                        >
+                            <IconRadio size=15 />
+                            <span>"Discord"</span>
                         </button>
                         <button type="button"
                             class=move || if active_tab.get() == SettingsTab::Binds { "settings-tab active" } else { "settings-tab" }
@@ -899,7 +921,26 @@ pub fn SettingsPage(
                     // TAB 3: SUBTITLE PROVIDERS & STYLING
                     <Show when=move || active_tab.get() == SettingsTab::Subtitles>
                         <section class="card">
-                            <h2 class="section-title">"Anki highlights"</h2>
+                            <div class="section-header-row">
+                                <h2 class="section-title">"Anki highlights"</h2>
+                                <button
+                                    type="button"
+                                    class="btn btn-ghost btn-sm"
+                                    on:click=move |_| {
+                                        let defaults = miiru_shared::mining::AnkiHighlights::default();
+                                        settings.update(|s| {
+                                            let mut h = s.anki_highlights();
+                                            h.young_color = defaults.young_color;
+                                            h.mature_color = defaults.mature_color;
+                                            h.leech_color = defaults.leech_color;
+                                            h.other_color = defaults.other_color;
+                                            s.subtitles.anki_highlights = Some(h);
+                                        });
+                                    }
+                                >
+                                    "Reset colors"
+                                </button>
+                            </div>
                             <div class="form-grid">
                                 {[
                                     ("Highlight Anki words in subtitles and the cue list", 0),
@@ -908,29 +949,61 @@ pub fn SettingsPage(
                                     ("Leeches", 3),
                                     ("Other cards, including new and learning cards", 4),
                                 ].into_iter().map(|(label, index)| view! {
-                                    <label class="checkbox-label field-wide">
-                                        <input type="checkbox"
-                                            disabled=move || index != 0 && !settings.with(|s| s.anki_highlights().enabled)
-                                            prop:checked=move || settings.with(|s| {
-                                                let h = s.anki_highlights();
-                                                [h.enabled, h.young, h.mature, h.leech, h.other][index]
-                                            })
-                                            on:change=move |ev| settings.update(|s| {
-                                                let mut h = s.anki_highlights();
-                                                let checked = event_target_checked(&ev);
-                                                match index {
-                                                    0 => h.enabled = checked,
-                                                    1 => h.young = checked,
-                                                    2 => h.mature = checked,
-                                                    3 => h.leech = checked,
-                                                    _ => h.other = checked,
-                                                }
-                                                s.subtitles.anki_highlights = Some(h);
-                                                s.mining.highlight_mined_words = false;
-                                            })
-                                        />
-                                        <span>{label}</span>
-                                    </label>
+                                    <div class="highlight-setting-row field-wide">
+                                        <label class="checkbox-label">
+                                            <input type="checkbox"
+                                                disabled=move || index != 0 && !settings.with(|s| s.anki_highlights().enabled)
+                                                prop:checked=move || settings.with(|s| {
+                                                    let h = s.anki_highlights();
+                                                    [h.enabled, h.young, h.mature, h.leech, h.other][index]
+                                                })
+                                                on:change=move |ev| settings.update(|s| {
+                                                    let mut h = s.anki_highlights();
+                                                    let checked = event_target_checked(&ev);
+                                                    match index {
+                                                        0 => h.enabled = checked,
+                                                        1 => h.young = checked,
+                                                        2 => h.mature = checked,
+                                                        3 => h.leech = checked,
+                                                        _ => h.other = checked,
+                                                    }
+                                                    s.subtitles.anki_highlights = Some(h);
+                                                    s.mining.highlight_mined_words = false;
+                                                })
+                                            />
+                                            <span>{label}</span>
+                                        </label>
+                                        {(index > 0).then(|| view! {
+                                            <label class="highlight-color-picker">
+                                                <input
+                                                    type="color"
+                                                    disabled=move || !settings.with(|s| s.anki_highlights().enabled)
+                                                    prop:value=move || settings.with(|s| {
+                                                        let h = s.anki_highlights();
+                                                        match index {
+                                                            1 => h.young_color,
+                                                            2 => h.mature_color,
+                                                            3 => h.leech_color,
+                                                            _ => h.other_color,
+                                                        }
+                                                    })
+                                                    on:input=move |ev| {
+                                                        let col = event_target_value(&ev);
+                                                        settings.update(|s| {
+                                                            let mut h = s.anki_highlights();
+                                                            match index {
+                                                                1 => h.young_color = col,
+                                                                2 => h.mature_color = col,
+                                                                3 => h.leech_color = col,
+                                                                _ => h.other_color = col,
+                                                            }
+                                                            s.subtitles.anki_highlights = Some(h);
+                                                        });
+                                                    }
+                                                />
+                                            </label>
+                                        })}
+                                    </div>
                                 }).collect_view()}
                             </div>
                         </section>
@@ -1661,6 +1734,351 @@ pub fn SettingsPage(
                                     </div>
                                 })}
                             </Show>
+                        </section>
+                    </Show>
+
+                    <Show when=move || active_tab.get() == SettingsTab::Discord>
+                        <section class="card">
+                            <div class="section-header-row">
+                                <div>
+                                    <h2 class="section-title">"Discord Rich Presence"</h2>
+                                    <p class="page-subtitle">
+                                        "Broadcast your current study media, episode progress, mined word count, and latest mined word to Discord over local IPC (Linux/Flatpak/Vesktop/Snap supported)."
+                                    </p>
+                                </div>
+                                <button
+                                    type="button"
+                                    class="btn btn-ghost btn-sm"
+                                    on:click=move |_| {
+                                        settings.update(|s| {
+                                            s.discord = miiru_shared::DiscordRpcConfig::default();
+                                        });
+                                    }
+                                >
+                                    "Reset defaults"
+                                </button>
+                            </div>
+
+                            {move || discord_status.get().map(|st| {
+                                let badge_cls = if !st.enabled {
+                                    "badge badge-surface"
+                                } else if st.connected {
+                                    "badge badge-success"
+                                } else {
+                                    "badge badge-danger"
+                                };
+                                let badge_label = if !st.enabled {
+                                    "Disabled"
+                                } else if st.connected {
+                                    "Connected"
+                                } else {
+                                    "Disconnected"
+                                };
+                                view! {
+                                    <div class="card card-muted" style="margin-bottom: 1rem;">
+                                        <div class="wt-status-row">
+                                            <span class=badge_cls>{badge_label}</span>
+                                            <span class="text-sub">{format!("App ID: {}", st.client_id)}</span>
+                                            {st.socket_path.clone().map(|p| view! {
+                                                <span class="text-sub">{format!("Socket: {p}")}</span>
+                                            })}
+                                        </div>
+                                        {st.last_error.clone().map(|err| view! {
+                                            <div class="alert alert-danger" style="margin-top: 0.5rem;">
+                                                {err}
+                                            </div>
+                                        })}
+                                        {(st.current_details.is_some() || st.current_state.is_some()).then(|| view! {
+                                            <div class="text-sub" style="margin-top: 0.45rem; font-size: 0.85rem;">
+                                                <strong>"Preview: "</strong>
+                                                {st.current_details.clone().unwrap_or_default()}
+                                                {" · "}
+                                                {st.current_state.clone().unwrap_or_default()}
+                                            </div>
+                                        })}
+                                    </div>
+                                }
+                            })}
+
+                            <div class="form-grid">
+                                <label class="checkbox-label field-wide">
+                                    <input
+                                        type="checkbox"
+                                        prop:checked=move || settings.get().discord.enabled
+                                        on:change=move |ev| {
+                                            let c = event_target_checked(&ev);
+                                            settings.update(|s| s.discord.enabled = c);
+                                        }
+                                    />
+                                    <span>"Enable Discord Rich Presence"</span>
+                                </label>
+
+                                <label class="field">
+                                    <span class="field-label">"Activity Type"</span>
+                                    <select
+                                        class="input"
+                                        prop:value=move || match settings.get().discord.activity_type {
+                                            DiscordActivityType::Watching => "watching",
+                                            DiscordActivityType::Playing => "playing",
+                                            DiscordActivityType::Listening => "listening",
+                                            DiscordActivityType::Competing => "competing",
+                                        }
+                                        on:change=move |ev| {
+                                            let v = event_target_value(&ev);
+                                            let kind = match v.as_str() {
+                                                "playing" => DiscordActivityType::Playing,
+                                                "listening" => DiscordActivityType::Listening,
+                                                "competing" => DiscordActivityType::Competing,
+                                                _ => DiscordActivityType::Watching,
+                                            };
+                                            settings.update(|s| s.discord.activity_type = kind);
+                                        }
+                                    >
+                                        <option value="watching">"Watching"</option>
+                                        <option value="playing">"Playing"</option>
+                                        <option value="listening">"Listening"</option>
+                                        <option value="competing">"Competing"</option>
+                                    </select>
+                                </label>
+
+                                <label class="field">
+                                    <span class="field-label">"Discord Application Client ID (optional override)"</span>
+                                    <input
+                                        class="input"
+                                        type="text"
+                                        placeholder="Leave blank for built-in default (or paste your Discord App ID)"
+                                        prop:value=move || settings.get().discord.client_id
+                                        on:input=move |ev| {
+                                            let v = event_target_value(&ev);
+                                            settings.update(|s| s.discord.client_id = v);
+                                        }
+                                    />
+                                </label>
+
+                                <label class="checkbox-label">
+                                    <input
+                                        type="checkbox"
+                                        prop:checked=move || settings.get().discord.show_title
+                                        on:change=move |ev| {
+                                            let c = event_target_checked(&ev);
+                                            settings.update(|s| s.discord.show_title = c);
+                                        }
+                                    />
+                                    <span>"Show media title"</span>
+                                </label>
+
+                                <label class="checkbox-label">
+                                    <input
+                                        type="checkbox"
+                                        prop:checked=move || settings.get().discord.show_episode
+                                        on:change=move |ev| {
+                                            let c = event_target_checked(&ev);
+                                            settings.update(|s| s.discord.show_episode = c);
+                                        }
+                                    />
+                                    <span>"Show episode number"</span>
+                                </label>
+
+                                <label class="checkbox-label">
+                                    <input
+                                        type="checkbox"
+                                        prop:checked=move || settings.get().discord.show_words_mined
+                                        on:change=move |ev| {
+                                            let c = event_target_checked(&ev);
+                                            settings.update(|s| s.discord.show_words_mined = c);
+                                        }
+                                    />
+                                    <span>"Show total words mined"</span>
+                                </label>
+
+                                <label class="checkbox-label">
+                                    <input
+                                        type="checkbox"
+                                        prop:checked=move || settings.get().discord.show_latest_word
+                                        on:change=move |ev| {
+                                            let c = event_target_checked(&ev);
+                                            settings.update(|s| s.discord.show_latest_word = c);
+                                        }
+                                    />
+                                    <span>"Show latest mined word"</span>
+                                </label>
+
+                                <label class="checkbox-label">
+                                    <input
+                                        type="checkbox"
+                                        prop:checked=move || settings.get().discord.show_elapsed_time
+                                        on:change=move |ev| {
+                                            let c = event_target_checked(&ev);
+                                            settings.update(|s| s.discord.show_elapsed_time = c);
+                                        }
+                                    />
+                                    <span>"Show elapsed timer"</span>
+                                </label>
+
+                                <label class="checkbox-label">
+                                    <input
+                                        type="checkbox"
+                                        prop:checked=move || settings.get().discord.show_pause_indicator
+                                        on:change=move |ev| {
+                                            let c = event_target_checked(&ev);
+                                            settings.update(|s| s.discord.show_pause_indicator = c);
+                                        }
+                                    />
+                                    <span>"Show (Paused) when paused"</span>
+                                </label>
+
+                                <label class="checkbox-label field-wide">
+                                    <input
+                                        type="checkbox"
+                                        prop:checked=move || settings.get().discord.show_when_idle
+                                        on:change=move |ev| {
+                                            let c = event_target_checked(&ev);
+                                            settings.update(|s| s.discord.show_when_idle = c);
+                                        }
+                                    />
+                                    <span>"Show Rich Presence while idle in library"</span>
+                                </label>
+
+                                <label class="field">
+                                    <span class="field-label">"Details Template ({title}, {episode}, {paused})"</span>
+                                    <input
+                                        class="input"
+                                        type="text"
+                                        placeholder="{title}{episode}"
+                                        prop:value=move || settings.get().discord.details_template
+                                        on:input=move |ev| {
+                                            let v = event_target_value(&ev);
+                                            settings.update(|s| s.discord.details_template = v);
+                                        }
+                                    />
+                                </label>
+
+                                <label class="field">
+                                    <span class="field-label">"State Template ({count}, {latest})"</span>
+                                    <input
+                                        class="input"
+                                        type="text"
+                                        placeholder="Words mined: {count} · Latest: {latest}"
+                                        prop:value=move || settings.get().discord.state_template
+                                        on:input=move |ev| {
+                                            let v = event_target_value(&ev);
+                                            settings.update(|s| s.discord.state_template = v);
+                                        }
+                                    />
+                                </label>
+
+                                <label class="field">
+                                    <span class="field-label">"Idle Details Text"</span>
+                                    <input
+                                        class="input"
+                                        type="text"
+                                        placeholder="Idle in library"
+                                        prop:value=move || settings.get().discord.idle_details
+                                        on:input=move |ev| {
+                                            let v = event_target_value(&ev);
+                                            settings.update(|s| s.discord.idle_details = v);
+                                        }
+                                    />
+                                </label>
+
+                                <label class="field">
+                                    <span class="field-label">"Idle State Text"</span>
+                                    <input
+                                        class="input"
+                                        type="text"
+                                        placeholder="Words mined: {count} · Latest: {latest}"
+                                        prop:value=move || settings.get().discord.idle_state
+                                        on:input=move |ev| {
+                                            let v = event_target_value(&ev);
+                                            settings.update(|s| s.discord.idle_state = v);
+                                        }
+                                    />
+                                </label>
+
+                                <label class="field">
+                                    <span class="field-label">"Large Image Asset Key (optional)"</span>
+                                    <input
+                                        class="input"
+                                        type="text"
+                                        placeholder="e.g. miiru_logo"
+                                        prop:value=move || settings.get().discord.large_image_key
+                                        on:input=move |ev| {
+                                            let v = event_target_value(&ev);
+                                            settings.update(|s| s.discord.large_image_key = v);
+                                        }
+                                    />
+                                </label>
+
+                                <label class="field">
+                                    <span class="field-label">"Large Image Tooltip"</span>
+                                    <input
+                                        class="input"
+                                        type="text"
+                                        placeholder="Miiru"
+                                        prop:value=move || settings.get().discord.large_image_text
+                                        on:input=move |ev| {
+                                            let v = event_target_value(&ev);
+                                            settings.update(|s| s.discord.large_image_text = v);
+                                        }
+                                    />
+                                </label>
+
+                                <label class="field">
+                                    <span class="field-label">"Small Image Asset Key (optional)"</span>
+                                    <input
+                                        class="input"
+                                        type="text"
+                                        placeholder="e.g. play_icon"
+                                        prop:value=move || settings.get().discord.small_image_key
+                                        on:input=move |ev| {
+                                            let v = event_target_value(&ev);
+                                            settings.update(|s| s.discord.small_image_key = v);
+                                        }
+                                    />
+                                </label>
+
+                                <label class="field">
+                                    <span class="field-label">"Small Image Tooltip"</span>
+                                    <input
+                                        class="input"
+                                        type="text"
+                                        placeholder="Language Learning"
+                                        prop:value=move || settings.get().discord.small_image_text
+                                        on:input=move |ev| {
+                                            let v = event_target_value(&ev);
+                                            settings.update(|s| s.discord.small_image_text = v);
+                                        }
+                                    />
+                                </label>
+                            </div>
+
+                            <div class="action-row">
+                                <button
+                                    type="button"
+                                    class="btn btn-secondary"
+                                    disabled=move || discord_testing.get()
+                                    on:click=move |_| {
+                                        discord_testing.set(true);
+                                        let current = settings.get_untracked();
+                                        leptos::task::spawn_local(async move {
+                                            if let Ok(saved) = api::save_settings(&current).await {
+                                                saved_settings.try_set(saved.clone());
+                                                settings.try_set(saved);
+                                            }
+                                            if let Ok(st) = api::test_discord_connection().await {
+                                                discord_status.try_set(Some(st));
+                                            }
+                                            discord_testing.try_set(false);
+                                        });
+                                    }
+                                >
+                                    <span>{move || if discord_testing.get() { "Testing IPC..." } else { "Save & Test Discord IPC" }}</span>
+                                </button>
+                                <button type="button" class="btn btn-primary" on:click=save_current>
+                                    <IconCheck size=15 />
+                                    <span>"Save Discord Settings"</span>
+                                </button>
+                            </div>
                         </section>
                     </Show>
 

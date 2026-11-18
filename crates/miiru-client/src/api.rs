@@ -6,12 +6,13 @@ use miiru_shared::mining::{
 use miiru_shared::{
     subtitles::SubtitleTrack, ActiveStreamInfo, AppSettings, AtsumaruConfig, AtsumaruRoomSummary,
     AtsumaruTestResponse, BookmarkedCueRecord, CreateAtsumaruRoomRequest,
-    CreateAtsumaruRoomResponse, CreateBookmarkRequest, EmbeddedSubtitlesResponse, FavouriteRecord,
-    FlareSolverrConfig, FlareSolverrManageStatus, FlareSolverrTestResponse, JimakuEntry,
-    JimakuFile, JimakuTestResponse, JoinAtsumaruRoomRequest, JoinAtsumaruRoomResponse,
-    MinedWordRecord, PlaybackHeartbeat, ShareMinedWordRequest, SharedMinedWordEvent,
-    StartStreamRequest, SubtitleArchiveEntry, SyncAtsumaruRoomRequest, SyncAtsumaruRoomResponse,
-    TorrentSearchResponse, UpsertFavouriteRequest, WatchSessionRecord,
+    CreateAtsumaruRoomResponse, CreateBookmarkRequest, DiscordStatusResponse,
+    EmbeddedSubtitlesResponse, FavouriteRecord, FlareSolverrConfig, FlareSolverrManageStatus,
+    FlareSolverrTestResponse, JimakuEntry, JimakuFile, JimakuTestResponse,
+    JoinAtsumaruRoomRequest, JoinAtsumaruRoomResponse, MinedWordRecord, PlaybackHeartbeat,
+    ShareMinedWordRequest, SharedMinedWordEvent, StartStreamRequest, SubtitleArchiveEntry,
+    SyncAtsumaruRoomRequest, SyncAtsumaruRoomResponse, TorrentSearchResponse,
+    UpsertFavouriteRequest, WatchSessionRecord,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
@@ -699,4 +700,42 @@ pub async fn leave_atsumaru_room(room_id: &str, client_id: Option<&str>) -> Resu
         return Err(format!("HTTP {}", resp.status()));
     }
     Ok(())
+}
+
+pub fn effective_atsumaru_client_id(configured: &str) -> String {
+    let base = configured.trim();
+    if !base.is_empty() {
+        return base.to_string();
+    }
+    web_sys::window()
+        .and_then(|w| w.local_storage().ok().flatten())
+        .and_then(|storage| {
+            if let Ok(Some(existing)) = storage.get_item("miiru_wt_client_id") {
+                if !existing.trim().is_empty() {
+                    return Some(existing);
+                }
+            }
+            let r1 = (js_sys::Math::random() * (u32::MAX as f64)) as u32;
+            let r2 = (js_sys::Math::random() * (u32::MAX as f64)) as u32;
+            let generated = format!("miiru-{r1:08x}{r2:08x}");
+            let _ = storage.set_item("miiru_wt_client_id", &generated);
+            Some(generated)
+        })
+        .unwrap_or_else(|| "miiru-client".to_string())
+}
+
+pub async fn fetch_discord_status() -> Result<DiscordStatusResponse, String> {
+    let resp = Request::get("/api/discord/status")
+        .send()
+        .await
+        .map_err(|e| format!("Network error: {e}"))?;
+    parse_json_response(resp).await
+}
+
+pub async fn test_discord_connection() -> Result<DiscordStatusResponse, String> {
+    let resp = Request::post("/api/discord/test")
+        .send()
+        .await
+        .map_err(|e| format!("Network error: {e}"))?;
+    parse_json_response(resp).await
 }

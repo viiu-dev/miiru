@@ -126,6 +126,7 @@ async fn main() -> anyhow::Result<()> {
 
     let initial_mined = db.list_mined_words(None, None, None, None).unwrap_or_default();
     let discord = DiscordRpc::start(
+        initial_settings.discord.clone(),
         initial_mined.len(),
         initial_mined.first().map(|w| w.word.clone()),
     );
@@ -225,7 +226,10 @@ async fn main() -> anyhow::Result<()> {
                 .route("/api/mining/catalog", post(mining_catalog))
                 .route("/api/mining/latest", get(mining_latest_note))
                 .route("/api/mining/capture", post(mining_capture))
-                .route("/api/mining/steal", post(mining_steal))
+                .route(
+                    "/api/mining/steal",
+                    post(mining_steal).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
+                )
                 .route("/api/mining/words", get(get_mined_words))
                 .route("/api/mining/words/{id}", delete(delete_mined_word))
                 .route("/api/mining/known-words", get(get_known_anki_words))
@@ -238,9 +242,11 @@ async fn main() -> anyhow::Result<()> {
                 )
                 .route("/api/atsumaru/rooms/{room_id}/join", post(atsumaru_join_room))
                 .route("/api/atsumaru/rooms/{room_id}/sync", post(atsumaru_sync_room))
+                .route("/api/discord/status", get(get_discord_status))
+                .route("/api/discord/test", post(test_discord_connection))
                 .route(
                     "/api/atsumaru/rooms/{room_id}/mined",
-                    post(atsumaru_share_mined),
+                    post(atsumaru_share_mined).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
                 )
                 .route("/api/atsumaru/rooms/{room_id}", delete(atsumaru_leave_room))
                 .route_layer(middleware::from_fn(local_origin)),
@@ -304,9 +310,21 @@ async fn put_settings(
         .streams
         .update_cache_mb(payload.general.stream_cache_mb);
     match state.db.save_settings(None, payload) {
-        Ok(saved) => Json(saved).into_response(),
+        Ok(saved) => {
+            state.discord.update_config(saved.discord.clone());
+            Json(saved).into_response()
+        }
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
+}
+
+async fn get_discord_status(State(state): State<AppState>) -> Response {
+    Json(state.discord.status()).into_response()
+}
+
+async fn test_discord_connection(State(state): State<AppState>) -> Response {
+    let status = state.discord.test_connection().await;
+    Json(status).into_response()
 }
 
 #[derive(Deserialize)]
@@ -429,22 +447,42 @@ async fn start_stream(
         }
     }
 
-    if stream::youtube::is_youtube_url(raw) {
-        match stream::youtube::download_youtube_video(&state.http, &state.data_dir, raw).await {
-            Ok((video_id, video_path, yt_title)) => {
+    if let Some(video_id) = stream::youtube::extract_youtube_video_id(raw) {
+        if let Some((cached_path, cached_title)) =
+            stream::youtube::cached_local_youtube_path(&state.data_dir, &video_id)
+        {
+            let title = req
+                .title
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or(cached_title);
+            return match state.streams.register_local_file(
+                cached_path,
+                Some(format!("yt-{video_id}")),
+                Some(title),
+                "YouTube",
+            ) {
+                Ok(info) => Json(info).into_response(),
+                Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
+            };
+        }
+
+        match stream::youtube::resolve_youtube_stream(&state.http, &state.data_dir, raw).await {
+            Ok(resolved) => {
                 let title = req
                     .title
                     .filter(|t| !t.trim().is_empty())
-                    .unwrap_or(yt_title);
-                return match state.streams.register_local_file(
-                    video_path,
-                    Some(format!("yt-{video_id}")),
-                    Some(title),
+                    .unwrap_or_else(|| resolved.title.clone());
+                let file_name = format!("{}.{}", resolved.video_id, resolved.file_ext);
+                let canonical_url = format!("https://www.youtube.com/watch?v={video_id}");
+                let info = state.streams.register_remote_stream(
+                    format!("yt-{video_id}"),
+                    canonical_url,
+                    title,
+                    file_name,
+                    resolved,
                     "YouTube",
-                ) {
-                    Ok(info) => Json(info).into_response(),
-                    Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
-                };
+                );
+                return Json(info).into_response();
             }
             Err(e) => return json_error(StatusCode::BAD_GATEWAY, format!("{e:#}")),
         }
@@ -598,7 +636,7 @@ async fn stream_video(
 ) -> Response {
     match state
         .streams
-        .serve_http_range(torrent_id, file_id, &headers)
+        .serve_http_range(torrent_id, file_id, &headers, &state.http, &state.data_dir)
         .await
     {
         Ok(resp) => resp,
@@ -641,7 +679,10 @@ async fn post_playback_heartbeat(
     } else {
         display
     };
-    state.discord.set_watching(Some(title));
+    let episode_num = miiru_shared::parse_episode_number(&hb.file_name);
+    state
+        .discord
+        .set_watching_state(Some(title), episode_num, !hb.is_playing);
     match state.db.upsert_playback_heartbeat(&hb) {
         Ok(rec) => Json(rec).into_response(),
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
