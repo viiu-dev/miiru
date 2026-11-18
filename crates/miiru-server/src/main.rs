@@ -1,6 +1,8 @@
 mod db;
+mod episode;
 mod jimaku;
 mod mining;
+mod releases;
 mod stream;
 mod trackers;
 
@@ -39,6 +41,11 @@ struct AppState {
     streams: Arc<StreamManager>,
     mining_job: Arc<tokio::sync::Mutex<()>>,
     assets_dir: PathBuf,
+    releases: Arc<
+        parking_lot::RwLock<
+            std::collections::BTreeMap<String, miiru_shared::episode::EpisodeRelease>,
+        >,
+    >,
 }
 
 #[derive(Serialize)]
@@ -81,14 +88,20 @@ async fn main() -> anyhow::Result<()> {
         .timeout(std::time::Duration::from_secs(60))
         .build()?;
 
-    let streams = Arc::new(StreamManager::new(initial_settings.general.stream_cache_mb).await?);
-    streams.set_server_port(port);
-
     let data_dir = db_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .map(|p| p.join(".miiru-data"))
         .unwrap_or_else(|| PathBuf::from(".miiru-data"));
+    let streams = Arc::new(
+        StreamManager::new(
+            initial_settings.general.stream_cache_mb,
+            data_dir.join("downloads"),
+        )
+        .await?,
+    );
+    streams.set_server_port(port);
+
     let flaresolverr_mgr = FlareSolverrProcessManager::new(data_dir.clone());
 
     if initial_settings.flaresolverr.enabled
@@ -113,7 +126,10 @@ async fn main() -> anyhow::Result<()> {
         streams,
         mining_job: Arc::new(tokio::sync::Mutex::new(())),
         assets_dir: assets_dir.clone(),
+        releases: Default::default(),
     };
+
+    tokio::spawn(releases::monitor(state.clone()));
 
     let pkg_dir = assets_dir.join("pkg");
 
@@ -168,6 +184,24 @@ async fn main() -> anyhow::Result<()> {
         // Local settings and Anki operations are used by the same-origin UI.
         .merge(
             Router::new()
+                .route("/api/downloads", get(episode::list))
+                .route("/api/releases", get(episode::releases))
+                .route(
+                    "/api/stream/{torrent}/{file}/download/plan",
+                    post(episode::plan),
+                )
+                .route(
+                    "/api/stream/{torrent}/{file}/download",
+                    get(episode::progress).post(episode::download),
+                )
+                .route(
+                    "/api/stream/{torrent}/{file}/offline-subs",
+                    get(episode::subtitles),
+                )
+                .route(
+                    "/api/stream/{torrent}/{file}/chapters",
+                    get(episode::chapters),
+                )
                 .route("/api/settings", get(get_settings).put(put_settings))
                 .route("/api/mining/catalog", post(mining_catalog))
                 .route("/api/mining/latest", get(mining_latest_note))
@@ -326,6 +360,13 @@ async fn start_stream(
     State(state): State<AppState>,
     Json(req): Json<StartStreamRequest>,
 ) -> Response {
+    if req.preferred_file_id.is_some()
+        && let Some(hash) = trackers::magnet::extract_info_hash(&req.magnet_or_url)
+    {
+        if let Some(info) = state.streams.downloads.stream(&hash, req.preferred_file_id) {
+            return Json(info).into_response();
+        }
+    }
     let settings = match state.db.get_settings(None) {
         Ok(s) => s,
         Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
@@ -836,7 +877,7 @@ async fn get_known_anki_words(State(state): State<AppState>) -> Response {
         Ok(settings) => settings,
         Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
-    match mining::known_words(&state.db, &state.http, &settings).await {
+    match mining::deck_words(&state.http, &settings).await {
         Ok(words) => Json(words).into_response(),
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
     }

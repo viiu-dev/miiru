@@ -7,6 +7,8 @@ pub struct SubtitleCue {
     pub start_ms: u64,
     pub end_ms: u64,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<String>,
 }
 
 /// Supported subtitle file formats.
@@ -130,6 +132,12 @@ fn parse_srt_or_vtt(content: &str, strip_tags: bool) -> Vec<SubtitleCue> {
             index: cues.len(),
             start_ms,
             end_ms,
+            speaker: raw_text
+                .trim_start()
+                .strip_prefix("<v ")
+                .and_then(|voice| voice.split_once('>'))
+                .and_then(|(name, _)| valid_speaker(name))
+                .or_else(|| subtitle_speaker(&text)),
             text,
         });
     }
@@ -139,6 +147,31 @@ fn parse_srt_or_vtt(content: &str, strip_tags: bool) -> Vec<SubtitleCue> {
         cue.index = idx;
     }
     cues
+}
+
+pub fn subtitle_speaker(line: &str) -> Option<String> {
+    let line = line.trim_start();
+    if let Some(rest) = line.strip_prefix('（') {
+        let (name, dialogue) = rest.split_once('）')?;
+        return (!dialogue.trim().is_empty())
+            .then(|| valid_speaker(name))
+            .flatten();
+    }
+    let (name, dialogue) = line.split_once([':', '：'])?;
+    (!dialogue.trim().is_empty())
+        .then(|| valid_speaker(name.trim_matches(['[', ']'])))
+        .flatten()
+}
+
+fn valid_speaker(name: &str) -> Option<String> {
+    let name = name.trim();
+    (!name.is_empty()
+        && name.chars().count() <= 24
+        && name.chars().any(char::is_alphabetic)
+        && name
+            .chars()
+            .all(|c| c.is_alphabetic() || matches!(c, ' ' | '-' | '\'' | '・')))
+    .then(|| name.to_owned())
 }
 
 fn classify_ass_style_skip(style: &str) -> Option<SkipKind> {
@@ -249,7 +282,13 @@ fn parse_ass(content: &str, strip_tags: bool) -> (Vec<SubtitleCue>, Vec<SkipSegm
             continue;
         }
 
+        let speaker = format_fields
+            .iter()
+            .position(|f| f.eq_ignore_ascii_case("Name") || f.eq_ignore_ascii_case("Actor"))
+            .and_then(|idx| valid_speaker(parts[idx]))
+            .or_else(|| subtitle_speaker(&text));
         cues.push(SubtitleCue {
+            speaker,
             index: cues.len(),
             start_ms,
             end_ms,
@@ -431,7 +470,7 @@ mod tests {
 WEBVTT
 
 00:10.500 --> 00:13.000 align:start
-言葉を探す
+<v 花>言葉を探す</v>
 ";
         let track = parse_subtitle_content("2", "Test VTT", None, "ep1.vtt", vtt, true);
         assert_eq!(track.format, SubtitleFormat::Vtt);
@@ -439,6 +478,7 @@ WEBVTT
         assert_eq!(track.cues[0].start_ms, 10_500);
         assert_eq!(track.cues[0].end_ms, 13_000);
         assert_eq!(track.cues[0].text, "言葉を探す");
+        assert_eq!(track.cues[0].speaker.as_deref(), Some("花"));
     }
 
     #[test]
@@ -449,7 +489,7 @@ Title: Test
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
-Dialogue: 0,0:01:02.34,0:01:05.78,Default,,0,0,0,,{\\pos(320,240)\\fad(100,100)}こんにちは\\N世界
+Dialogue: 0,0:01:02.34,0:01:05.78,Default,花,0,0,0,,{\\pos(320,240)\\fad(100,100)}こんにちは\\N世界
 ";
         let track = parse_subtitle_content("3", "Test ASS", Some("ja".into()), "ep1.ass", ass, true);
         assert_eq!(track.format, SubtitleFormat::Ass);
@@ -457,5 +497,6 @@ Dialogue: 0,0:01:02.34,0:01:05.78,Default,,0,0,0,,{\\pos(320,240)\\fad(100,100)}
         assert_eq!(track.cues[0].start_ms, 62_340);
         assert_eq!(track.cues[0].end_ms, 65_780);
         assert_eq!(track.cues[0].text, "こんにちは\n世界");
+        assert_eq!(track.cues[0].speaker.as_deref(), Some("花"));
     }
 }

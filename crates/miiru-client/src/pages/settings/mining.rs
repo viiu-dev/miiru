@@ -46,7 +46,7 @@ pub(super) fn MiningSettingsPanel(
         <section class="card">
             <h2 class="section-title">"Mining"</h2>
             <p class="page-subtitle">
-                "Use the same deck and note type as Yomitan. After adding a card there, press U in the player to attach the current subtitle and media."
+                "Use the same deck and note type as Yomitan. After adding a card there, use Update Anki in the player to attach the current subtitle and media."
             </p>
             <div class="form-grid">
                 <label class="field">
@@ -143,18 +143,7 @@ pub(super) fn MiningSettingsPanel(
                             settings.update(|s| s.mining.auto_update_new_notes = checked);
                         }
                     />
-                    <span>"Automatically enrich new Yomitan cards in Anki while watching (no need to press U)"</span>
-                </label>
-                <label class="checkbox-label field-wide">
-                    <input
-                        type="checkbox"
-                        prop:checked=move || settings.with(|s| s.mining.highlight_mined_words)
-                        on:change=move |ev| {
-                            let checked = event_target_checked(&ev);
-                            settings.update(|s| s.mining.highlight_mined_words = checked);
-                        }
-                    />
-                    <span>"Highlight already-mined words from your Anki deck in subtitles and cue list"</span>
+                    <span>"Automatically enrich new Yomitan cards in Anki while watching"</span>
                 </label>
             </div>
 
