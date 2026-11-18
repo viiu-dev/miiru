@@ -135,6 +135,8 @@ pub struct SubtitleProviderConfig {
     pub outline_color: String,
     #[serde(default = "default_outline_width")]
     pub outline_width_px: u32,
+    #[serde(default)]
+    pub blur_subtitles: bool,
 }
 
 impl Default for SubtitleProviderConfig {
@@ -153,6 +155,7 @@ impl Default for SubtitleProviderConfig {
             background_opacity: default_bg_opacity(),
             outline_color: default_outline_color(),
             outline_width_px: default_outline_width(),
+            blur_subtitles: false,
         }
     }
 }
@@ -238,6 +241,8 @@ pub struct GeneralPreferences {
     pub op_ed_speed_mode: OpEdSpeedMode,
     #[serde(default = "default_op_ed_speed_rate")]
     pub op_ed_speed_rate: f64,
+    #[serde(default)]
+    pub auto_pause_at_cue_end: bool,
     pub ankiconnect_url: String,
     pub mining_audio_padding_ms: u64,
     pub mining_screenshot_format: String,
@@ -259,6 +264,7 @@ impl Default for GeneralPreferences {
             fast_forward_min_gap_ms: default_silence_min_gap_ms(),
             op_ed_speed_mode: OpEdSpeedMode::MatchSilence,
             op_ed_speed_rate: default_op_ed_speed_rate(),
+            auto_pause_at_cue_end: false,
             ankiconnect_url: "http://127.0.0.1:8765".to_string(),
             mining_audio_padding_ms: 250,
             mining_screenshot_format: "webp".to_string(),
@@ -388,6 +394,12 @@ pub struct PlaybackHeartbeat {
     pub subtitle_track_data: Option<SubtitleTrack>,
     #[serde(default)]
     pub subtitle_offset_ms: i64,
+    #[serde(default)]
+    pub secondary_subtitle_track: Option<String>,
+    #[serde(default)]
+    pub secondary_subtitle_track_data: Option<SubtitleTrack>,
+    #[serde(default)]
+    pub secondary_subtitle_offset_ms: i64,
 }
 
 /// Persisted record of a client playback session stored in SQLite.
@@ -409,6 +421,12 @@ pub struct WatchSessionRecord {
     pub subtitle_track_data: Option<SubtitleTrack>,
     #[serde(default)]
     pub subtitle_offset_ms: i64,
+    #[serde(default)]
+    pub secondary_subtitle_track: Option<String>,
+    #[serde(default)]
+    pub secondary_subtitle_track_data: Option<SubtitleTrack>,
+    #[serde(default)]
+    pub secondary_subtitle_offset_ms: i64,
     #[serde(default)]
     pub anime_title: Option<String>,
     #[serde(default)]
@@ -459,6 +477,40 @@ pub struct MinedWordRecord {
     pub sentence: String,
     pub timestamp_ms: u64,
     pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BookmarkedCueRecord {
+    pub id: i64,
+    pub anime_key: String,
+    pub anime_title: String,
+    pub info_hash: String,
+    pub torrent_title: String,
+    pub file_id: usize,
+    pub file_name: String,
+    pub episode_number: Option<u32>,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub timestamp_ms: u64,
+    pub sentence: String,
+    #[serde(default)]
+    pub secondary_text: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateBookmarkRequest {
+    pub info_hash: String,
+    pub torrent_title: String,
+    pub file_id: usize,
+    pub file_name: String,
+    pub episode_number: Option<u32>,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub timestamp_ms: u64,
+    pub sentence: String,
+    #[serde(default)]
+    pub secondary_text: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1198,7 +1250,15 @@ pub fn rank_jimaku_files_with_season(
             }
         }
         for source in [
-            "bd", "bdrip", "bluray", "webrip", "web-dl", "web", "hdtv", "dvdrip", "remux",
+            "bd",
+            "bdrip",
+            "bluray",
+            "webrip",
+            "web-dl",
+            "web",
+            "hdtv",
+            "dvdrip",
+            "remux",
         ] {
             if has_token(&ctx_lower, source) && has_token(name_lower, source) {
                 score += 15;
@@ -1278,7 +1338,15 @@ pub fn rank_subtitle_archive_entries<'a>(
                 }
             }
             for source in [
-                "bd", "bdrip", "bluray", "webrip", "web-dl", "web", "hdtv", "dvdrip", "remux",
+                "bd",
+                "bdrip",
+                "bluray",
+                "webrip",
+                "web-dl",
+                "web",
+                "hdtv",
+                "dvdrip",
+                "remux",
             ] {
                 if has_token(&ctx_lower, source) && has_token(&lower, source) {
                     score += 10;
@@ -1664,6 +1732,121 @@ pub fn compute_auto_playback_rate(
     }
 }
 
+/// Tracks state for the "auto-pause at end of each subtitle cue" training mode.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AutoPauseCueState {
+    pub armed_cue_bounds: Option<(u64, u64)>,
+    pub last_paused_end_ms: Option<u64>,
+}
+
+/// Advances auto-pause-at-cue-end detection for `cur_media_ms`.
+/// When playback reaches the end of an armed subtitle cue (within a 45ms lead window or up to
+/// 800ms overshoot on tick), returns `Some(hold_media_ms)` just before `end_ms` so the player
+/// can pause with the cue still visible on screen.
+pub fn step_auto_pause_at_cue_end(
+    cues: &[subtitles::SubtitleCue],
+    cur_media_ms: u64,
+    offset_ms: i64,
+    state: &mut AutoPauseCueState,
+) -> Option<u64> {
+    if cues.is_empty() {
+        state.armed_cue_bounds = None;
+        return None;
+    }
+
+    if let Some((armed_start, armed_end)) = state.armed_cue_bounds {
+        if cur_media_ms + 45 >= armed_end && cur_media_ms <= armed_end.saturating_add(800) {
+            state.armed_cue_bounds = None;
+            state.last_paused_end_ms = Some(armed_end);
+            return Some(armed_end.saturating_sub(15).max(armed_start));
+        }
+        if cur_media_ms > armed_end.saturating_add(800) || cur_media_ms + 150 < armed_start {
+            state.armed_cue_bounds = None;
+        }
+    }
+
+    let mut candidate: Option<(u64, u64)> = None;
+    for cue in cues {
+        let start_m = (cue.start_ms as i64 - offset_ms).max(0) as u64;
+        let end_m = (cue.end_ms as i64 - offset_ms).max(0) as u64;
+        if end_m <= start_m {
+            continue;
+        }
+        if cur_media_ms >= start_m && cur_media_ms <= end_m {
+            let already_paused = state
+                .last_paused_end_ms
+                .is_some_and(|prev| prev.abs_diff(end_m) <= 50);
+            if !already_paused && candidate.is_none_or(|(_, best_end)| end_m < best_end) {
+                candidate = Some((start_m, end_m));
+            }
+        }
+    }
+
+    if let Some((start_m, end_m)) = candidate {
+        if cur_media_ms + 45 >= end_m {
+            state.armed_cue_bounds = None;
+            state.last_paused_end_ms = Some(end_m);
+            return Some(end_m.saturating_sub(15).max(start_m));
+        }
+        state.armed_cue_bounds = Some((start_m, end_m));
+    }
+
+    None
+}
+
+/// Resolves active secondary (translation) subtitle cues for `cur_media_ms`.
+/// Falls back to secondary cues overlapping the currently displayed primary cue(s) when
+/// exact timestamps differ slightly (for example while paused at the end of a primary cue).
+pub fn active_secondary_cues_for_time(
+    secondary_cues: &[subtitles::SubtitleCue],
+    cur_media_ms: u64,
+    secondary_offset_ms: i64,
+    primary_active: &[subtitles::SubtitleCue],
+    primary_offset_ms: i64,
+) -> Vec<subtitles::SubtitleCue> {
+    if secondary_cues.is_empty() {
+        return Vec::new();
+    }
+
+    let sec_t_i64 = (cur_media_ms as i64).saturating_add(secondary_offset_ms);
+    if sec_t_i64 >= 0 {
+        let sec_t = sec_t_i64 as u64;
+        let exact: Vec<subtitles::SubtitleCue> = secondary_cues
+            .iter()
+            .filter(|c| c.start_ms <= sec_t && sec_t <= c.end_ms)
+            .cloned()
+            .collect();
+        if !exact.is_empty() {
+            return exact;
+        }
+    }
+
+    if primary_active.is_empty() {
+        return Vec::new();
+    }
+
+    let min_p_start = primary_active
+        .iter()
+        .map(|c| (c.start_ms as i64 - primary_offset_ms).max(0) as u64)
+        .min()
+        .unwrap_or(cur_media_ms);
+    let max_p_end = primary_active
+        .iter()
+        .map(|c| (c.end_ms as i64 - primary_offset_ms).max(0) as u64)
+        .max()
+        .unwrap_or(cur_media_ms);
+
+    secondary_cues
+        .iter()
+        .filter(|c| {
+            let s_start = (c.start_ms as i64 - secondary_offset_ms).max(0) as u64;
+            let s_end = (c.end_ms as i64 - secondary_offset_ms).max(0) as u64;
+            s_start <= max_p_end && s_end >= min_p_start
+        })
+        .cloned()
+        .collect()
+}
+
 /// Extracts a clean human-readable anime title from a torrent or filename.
 pub fn clean_anime_title(raw: &str) -> String {
     extract_anime_title_candidates(raw)
@@ -1703,7 +1886,7 @@ mod tests {
     #[test]
     fn parses_common_anime_episode_formats() {
         assert_eq!(
-            parse_episode_number("[Studio] Sample the Rock! - 01 (1080p) [ABCDEF12].mkv"),
+            parse_episode_number("[GroupA] Sample Series - 01 (1080p) [ABCDEF12].mkv"),
             Some(1)
         );
         assert_eq!(
@@ -1729,28 +1912,28 @@ mod tests {
         let files = vec![
             StreamFileEntry {
                 file_id: 0,
-                name: "[Studio] Sample the Rock! - NCOP (1080p).mkv".into(),
+                name: "[Studio] Sample Series - NCOP (1080p).mkv".into(),
                 length: 120_000_000,
                 is_video: true,
                 is_subtitle: false,
             },
             StreamFileEntry {
                 file_id: 1,
-                name: "[Studio] Sample the Rock! - 03 (1080p).mkv".into(),
+                name: "[Studio] Sample Series - 03 (1080p).mkv".into(),
                 length: 1_900_000_000,
                 is_video: true,
                 is_subtitle: false,
             },
             StreamFileEntry {
                 file_id: 2,
-                name: "[Studio] Sample the Rock! - 02 (1080p).mkv".into(),
+                name: "[Studio] Sample Series - 02 (1080p).mkv".into(),
                 length: 1_400_000_000,
                 is_video: true,
                 is_subtitle: false,
             },
             StreamFileEntry {
                 file_id: 3,
-                name: "[Studio] Sample the Rock! - 01 (1080p).mkv".into(),
+                name: "[Studio] Sample Series - 01 (1080p).mkv".into(),
                 length: 1_300_000_000,
                 is_video: true,
                 is_subtitle: false,
@@ -1806,7 +1989,9 @@ mod tests {
         assert!(parsed.general.auto_hide_controls);
         assert_eq!(parsed.general.controls_hide_timeout_sec, 5);
         assert!(!parsed.general.show_seek_buttons);
+        assert!(!parsed.general.auto_pause_at_cue_end);
         assert!(parsed.general.auto_fetch_subtitles);
+        assert!(!parsed.subtitles.blur_subtitles);
         assert_eq!(parsed.subtitles.text_color, "#ffffff");
         assert_eq!(parsed.subtitles.background_opacity, 78);
     }
@@ -1824,8 +2009,8 @@ mod tests {
             mk("Sample Series - S01E01 - Episode One HDTV-1080p.ja.srt"),
             mk("S1 E01 (OP & ED Lyrics).ass"),
             mk("[ArchiveGroup] Sample Series - S01E01 (BD 1080p HEVC Opus) [66C118C2].srt"),
-            mk("[Studio] Sample the Rock! - 01 (1080p) [E04F4EFB][JPN].srt"),
-            mk("[Studio] Sample the Rock! - 01v2 (1080p) [ABDDAE16][JPN, ENG].ass"),
+            mk("[WebGroup] Sample Series - 01 (1080p) [E04F4EFB][JPN].srt"),
+            mk("[WebGroup] Sample Series - 01v2 (1080p) [ABDDAE16][JPN, ENG].ass"),
             mk("[RawGroup] SAMPLE SERIES [01][Ma10p_1080p][x265_flac].AT-X.ja.ass"),
             mk("サンプル番組_.S01E01.第一話.WEBRip.StreamA.ja[cc].srt"),
             mk("サンプル番組！.S01E01.#1.第一話.WEBRip.StreamB.ja-jp[sdh].srt"),
@@ -1848,7 +2033,7 @@ mod tests {
             .unwrap();
         let web_pos = names
             .iter()
-            .position(|&n| n == "[Studio] Sample the Rock! - 01 (1080p) [E04F4EFB][JPN].srt")
+            .position(|&n| n == "[WebGroup] Sample Series - 01 (1080p) [E04F4EFB][JPN].srt")
             .unwrap();
         let atx_pos = names
             .iter()
@@ -1860,12 +2045,12 @@ mod tests {
 
     #[test]
     fn cleans_and_groups_anime_titles_across_releases() {
-        let ep1 = "[Studio] Sample the Rock! - 01 (1080p) [E04F4EFB].mkv";
-        let ep2 = "[Studio] Sample the Rock! - 02v2 (1080p).mkv";
-        let batch = "[EncGroup] Sample Series (Season 01) [BD 1080p][HEVC x265 10bit][Multi-Sub]";
-        assert_eq!(clean_anime_title(ep1), "Sample Series");
-        assert_eq!(clean_anime_title(ep2), "Sample Series");
-        assert_eq!(clean_anime_title(batch), "Sample Series");
+        let ep1 = "[WebGroup] Sample Series! - 01 (1080p) [E04F4EFB].mkv";
+        let ep2 = "[WebGroup] Sample Series! - 02v2 (1080p).mkv";
+        let batch = "[EncGroup] Sample Series! (Season 01) [BD 1080p][HEVC x265 10bit][Multi-Sub]";
+        assert_eq!(clean_anime_title(ep1), "Sample Series!");
+        assert_eq!(clean_anime_title(ep2), "Sample Series!");
+        assert_eq!(clean_anime_title(batch), "Sample Series!");
         assert_eq!(normalize_anime_group_key(ep1), "sample series");
         assert_eq!(normalize_anime_group_key(ep2), "sample series");
         assert_eq!(normalize_anime_group_key(batch), "sample series");
@@ -2101,5 +2286,74 @@ Dialogue: 0,0:01:55.00,0:02:00.00,Default,,0,0,0,,After 10s silence
             compute_auto_playback_rate(&track, &segs, 99_800, 0, 24 * 60 * 1000, &prefs),
             None
         );
+    }
+
+    #[test]
+    fn auto_pause_at_cue_end_arms_pauses_and_allows_resume() {
+        let cues = vec![
+            subtitles::SubtitleCue {
+                index: 0,
+                start_ms: 1_000,
+                end_ms: 3_000,
+                text: "First line".into(),
+            },
+            subtitles::SubtitleCue {
+                index: 1,
+                start_ms: 4_000,
+                end_ms: 6_000,
+                text: "Second line".into(),
+            },
+        ];
+        let mut state = AutoPauseCueState::default();
+
+        // Before first cue
+        assert_eq!(step_auto_pause_at_cue_end(&cues, 500, 0, &mut state), None);
+        // Inside first cue: arms it without pausing
+        assert_eq!(step_auto_pause_at_cue_end(&cues, 1_500, 0, &mut state), None);
+        assert_eq!(state.armed_cue_bounds, Some((1_000, 3_000)));
+        // Near end of first cue: pauses at 2985ms so cue remains visible
+        assert_eq!(
+            step_auto_pause_at_cue_end(&cues, 2_965, 0, &mut state),
+            Some(2_985)
+        );
+        // Resuming from 2985ms does not immediately re-pause on the same cue
+        assert_eq!(step_auto_pause_at_cue_end(&cues, 2_985, 0, &mut state), None);
+        assert_eq!(step_auto_pause_at_cue_end(&cues, 2_995, 0, &mut state), None);
+        // Second cue arms and triggers even with small tick overshoot
+        assert_eq!(step_auto_pause_at_cue_end(&cues, 4_500, 0, &mut state), None);
+        assert_eq!(
+            step_auto_pause_at_cue_end(&cues, 6_050, 0, &mut state),
+            Some(5_985)
+        );
+    }
+
+    #[test]
+    fn secondary_cues_match_exact_time_and_overlap_primary_cue() {
+        let primary = vec![subtitles::SubtitleCue {
+            index: 0,
+            start_ms: 10_000,
+            end_ms: 13_500,
+            text: "行くぞ！".into(),
+        }];
+        let secondary = vec![subtitles::SubtitleCue {
+            index: 0,
+            start_ms: 9_800,
+            end_ms: 13_000,
+            text: "Let's go!".into(),
+        }];
+
+        // Exact match during shared interval
+        let exact = active_secondary_cues_for_time(&secondary, 11_000, 0, &primary, 0);
+        assert_eq!(exact.len(), 1);
+        assert_eq!(exact[0].text, "Let's go!");
+
+        // Near end of Japanese cue after secondary ended 400ms early: falls back to overlap
+        let overlap = active_secondary_cues_for_time(&secondary, 13_400, 0, &primary, 0);
+        assert_eq!(overlap.len(), 1);
+        assert_eq!(overlap[0].text, "Let's go!");
+
+        // Outside both primary and secondary cues
+        let none = active_secondary_cues_for_time(&secondary, 14_000, 0, &[], 0);
+        assert!(none.is_empty());
     }
 }

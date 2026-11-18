@@ -5,3 +5,4 @@
 /tmp-stream-cache
 /crates/miiru-server/assets/pkg/
 /.miiru-data/
+/.miiru-trackers.json

@@ -2,7 +2,7 @@
 
 A local-first **language-learning media player and Japanese vocabulary mining tool** built with **Rust** (Axum + `librqbit` + SQLite) on the backend and **Leptos (WebAssembly)** in the browser.
 
-Because **Yomitan** runs inside your web browser, Miiru serves a fast local web application on `http://127.0.0.1:3000` with selectable DOM subtitle overlays (including inside fullscreen mode), HTTP Range torrent streaming without permanently downloading files, and server-side playback tracking.
+Miiru is designed as a neutral study tool for playing user-owned media files and user-configured sources alongside selectable DOM subtitles compatible with browser dictionaries such as **Yomitan**, plus automated **Anki** flashcard enrichment. Because Yomitan runs inside your web browser, Miiru serves a fast local web application on `http://127.0.0.1:3000` with selectable subtitle overlays (including inside fullscreen mode), ephemeral HTTP Range streaming, and server-side playback tracking.
 
 ---
 
@@ -20,16 +20,16 @@ Miiru is structured as a three-crate Cargo workspace so the client, server, and 
 crates/
 ├── miiru-shared/   # Shared domain types, Catppuccin/Rosé Pine palettes, SRT/VTT/ASS subtitle parser
 ├── miiru-client/   # Leptos 0.8 CSR WebAssembly SPA (Search, Player + Yomitan DOM overlay, Settings)
-└── miiru-server/   # Axum HTTP API, librqbit ephemeral torrent streaming, trackers, FlareSolverr, Jimaku.cc, SQLite
+└── miiru-server/   # Axum HTTP API, librqbit ephemeral HTTP Range streaming, user-configured indexers, FlareSolverr, Jimaku.cc, SQLite
 ```
 
 ### Key Design Decisions
-- **Stream, Don't Download**: Torrents are added to `librqbit` with `only_files: Some(Vec::new())` and a custom `EphemeralStreamStorage` backend. Only pieces in the active player's lookahead window (or sought range) are fetched into a bounded RAM cache (with an ephemeral temp spill file that is deleted automatically when the stream closes).
-- **Browser + Yomitan First**: Subtitles (`.srt`, `.vtt`, `.ass`/`.ssa`) are parsed into clean selectable DOM text (`<div class="miiru-subtitle-overlay">`) inside the fullscreen player container so Yomitan can scan Japanese text in both windowed and fullscreen playback, with optional **auto-pause on subtitle hover**.
-- **Server-Side Playback Tracking**: The client sends playback heartbeats (`POST /api/playback/heartbeat`) so the server knows what episode, position, playback speed, and state each client is currently watching/listening to.
+- **Stream, Don't Permanently Store**: When streaming user-provided magnet/torrent sources via `librqbit` (`only_files: Some(Vec::new())`) with a custom `EphemeralStreamStorage` backend, only pieces in the active player's lookahead window (or sought range) are fetched into a bounded RAM cache (with an ephemeral temp spill file that is deleted automatically when the stream closes).
+- **Browser + Yomitan First**: Subtitles (`.srt`, `.vtt`, `.ass`/`.ssa`) are parsed into clean selectable DOM text (`<div class="miiru-subtitle-overlay">`) inside the fullscreen player container so Yomitan can scan Japanese text in both windowed and fullscreen playback, with optional **auto-pause on subtitle hover**, **blur-while-playing audio training**, and **auto-pause at cue end**.
+- **Server-Side Playback Tracking**: The client sends playback heartbeats (`POST /api/playback/heartbeat`) so the server knows what episode, position, playback speed, and state each client is currently studying.
 - **Future-Ready Boundaries**:
   - SQLite tables (`users`, `user_settings`, `watch_sessions`) are already scoped by `user_id` (`local-default` today) so authentication and multi-user accounts can be layered on without rewriting schemas.
-- **Server-Side Mining**: FFmpeg reads the episode through its own torrent range requests and AnkiConnect updates the selected note while the browser continues playback.
+- **Server-Side Mining**: FFmpeg extracts audio clips and screenshots from the active stream via HTTP Range requests, and AnkiConnect updates the selected note while the browser continues playback.
 
 ---
 
@@ -39,7 +39,7 @@ crates/
 - Rust toolchain with `wasm32-unknown-unknown` target (`rustup target add wasm32-unknown-unknown`)
 - `ffmpeg` on `PATH` for mining audio and screenshots. Embedded MKV subtitle extraction also uses `ffprobe`.
 - For mining, Anki Desktop with the [AnkiConnect add-on](https://ankiweb.net/shared/info/2055492159), and Yomitan configured to add notes to Anki.
-- Optional: [FlareSolverr](https://github.com/FlareSolverr/FlareSolverr) running locally (default `http://localhost:8191/v1`) for user-configured sources protected by Cloudflare
+- Optional: [FlareSolverr](https://github.com/FlareSolverr/FlareSolverr) running locally (default `http://localhost:8191/v1`) for user-configured sources protected by Cloudflare.
 
 ### Start the Server
 `miiru-server`'s `build.rs` compiles `miiru-client` to WebAssembly and generates `wasm-bindgen` bindings automatically during `cargo build` / `cargo run`:
@@ -53,6 +53,8 @@ Then open **http://127.0.0.1:3000** in your browser (where Yomitan is installed)
 Environment variables:
 - `MIIRU_PORT` — HTTP port (default: `3000`)
 - `MIIRU_DB_PATH` — SQLite database path (default: `miiru.db`)
+- `MIIRU_TRACKERS_FILE` — Optional path to a local JSON array of `TrackerConfig` objects loaded on startup (default: `.miiru-trackers.json`, gitignored)
+- `MIIRU_ANNOUNCE_TRACKERS` — Optional comma-separated list of announce URLs appended to synthesized magnet URIs when an indexer item provides an info hash
 
 ---
 
@@ -60,7 +62,7 @@ Environment variables:
 
 1. Keep Anki Desktop open and go to **Settings → Mining & Anki**. The AnkiConnect URL is relative to the Miiru server. With both apps on the same machine, use `http://127.0.0.1:8765`.
 2. Choose the same **Deck** and **Note type** as in Yomitan. Map the screenshot, sentence audio, sentence, word, or source to individual Anki fields, then click **Save Mining Settings**. Overwrite is on by default for mapped fields. Turn it off to fill only an empty field. Leave Yomitan’s definition field unmapped.
-3. Play an episode with subtitles and add a card with Yomitan. By default (**Automatically enrich new Yomitan cards in Anki while watching**), Miiru detects the new Anki note automatically and attaches the screenshot, padded audio, and sentence from the matching subtitle cue (even if playback moved slightly ahead). You can still trigger manual capture anytime by pressing **U**, clicking the Update Anki button in the player, or clicking **Mine** on a cue row.
+3. Play media with subtitles and add a card with Yomitan. By default (**Automatically enrich new Yomitan cards in Anki while watching**), Miiru detects the new Anki note automatically and attaches the screenshot, padded audio, and sentence from the matching subtitle cue (even if playback moved slightly ahead). You can still trigger manual capture anytime by pressing **U**, clicking the Update Anki button in the player, or clicking **Mine** on a cue row.
 
 Miiru updates either the newly created note (in automatic mode) or the newest note in the configured deck. The note must match the configured note type. The screenshot uses the matched playback position (or cue midpoint for transcript rows). The clip uses the first audio track and respects subtitle timing offsets and the configured padding. The optional Word mapping uses text explicitly selected from the subtitle. Without a selection, Yomitan’s word stays as entered.
 
@@ -68,29 +70,29 @@ Miiru updates either the newly created note (in automatic mode) or the newest no
 
 ## Roadmap
 
-### Phase 1 — Core Streaming, Trackers, Subtitles & Settings (`v0.1`)
+### Phase 1 — Core Player, Sources, Subtitles & Settings (`v0.1`)
 - [x] Cargo workspace (`miiru-shared`, `miiru-client`, `miiru-server`) with automated WASM build via `build.rs`
-- [x] Main Page: Unified search bar for user-configured sources, direct Magnet / `.torrent` quick-play, series-grouped **Currently Watching** resume cards with fetched media cover posters, and **Favourites / Save for Later** cards
-- [x] Ephemeral Torrent Streaming: `librqbit` HTTP Range (`206 Partial Content`) video streaming with bounded RAM/spill piece cache (no permanent download) and natural episode ordering starting at Episode 1
-- [x] YouTube-Style Video Player: Single-row icon-only Lucide controls with hotkey tooltips, **Previous/Next Episode (`P` / `N`)** controls, auto-hiding controls after inactivity (with subtitles moving cleanly above/below), global keyboard shortcuts, fullscreen `Esc` state sync, speed selector (`0.25x`–`2.0x`), multi-file episode switcher, auto-scrolling cue sidebar, Favourite toggle, and persisted subtitle/timestamp state across navigation
-- [x] Yomitan-Compatible Subtitles: Selectable DOM subtitle overlay (including in fullscreen), always-visible subtitle picker & timing offset below the player, automatic episode subtitle fetching (Jimaku.cc / embedded MKV, enabled by default), release/duration-aware ranking, ASS tag stripping, and local `.srt`/`.ass`/`.vtt` loader
+- [x] Main Page: Unified search bar for user-configured sources, direct Magnet / `.torrent` quick-play, series-grouped **Currently Watching** resume cards, and **Favourites / Save for Later** cards
+- [x] Ephemeral Range Streaming: `librqbit` HTTP Range (`206 Partial Content`) video streaming with bounded RAM/spill piece cache (no permanent download) and natural episode ordering starting at Episode 1
+- [x] YouTube-Style Video Player: Single-row icon-only Lucide controls with hotkey tooltips, **Previous/Next Episode (`P` / `N`)** controls, auto-hiding controls after inactivity (with subtitles moving cleanly above/below), global keyboard shortcuts, fullscreen `Esc` state sync, speed selector (`0.25x`–`2.0x`), multi-file switcher, auto-scrolling cue sidebar, Favourite toggle, and persisted subtitle/timestamp state across navigation
+- [x] Yomitan-Compatible Subtitles: Selectable DOM subtitle overlay (including in fullscreen), always-visible subtitle picker & timing offset below the player, automatic episode subtitle fetching (Jimaku.cc / embedded MKV, enabled by default), release/duration-aware ranking, ASS tag stripping, blur-while-playing audio training mode (`Shift+B`, unblurred on hover/pause), auto-pause at cue end (`Q`), hidden secondary translation subtitles (hold `T` or button to peek, `Shift+T` to pin), and local `.srt`/`.ass`/`.vtt` loader
 - [x] Subtitle Provider Integration: **Jimaku.cc** API search, episode filtering, API key configuration, and one-click subtitle loading
 - [x] Settings Page (left tab sidebar + right configuration panel, and unsaved-changes confirmation modal):
   - [x] **Themes**: Catppuccin (`Mocha`, `Macchiato`, `Frappé`, `Latte`) and Rosé Pine (`Main`, `Moon`, `Dawn`) with official palettes
-  - [x] **Trackers & FlareSolverr**: Direct **Magnet Links** out of the box, user-configured **RSS Indexer**, **HTML Indexer**, custom RSS & Torznab sources, automatic/per-source **FlareSolverr** Cloudflare bypass, and one-click local **FlareSolverr install & auto-run**
-  - [x] **Subtitles**: Jimaku.cc API key & base URL, connection test, font size, bottom offset, text/background/outline colors, transparency sliders, and ASS tag stripping
-  - [x] **General & Player**: Stream cache budget, default playback speed, seek step, auto-hide controls timeout, optional seek buttons, automatic episode subtitle fetching, Yomitan hover-pause, and playback preferences
+  - [x] **Trackers & FlareSolverr**: Direct **Magnet Links** out of the box, user-configured **RSS Indexer**, **HTML Indexer**, custom RSS & Torznab sources (in-app or via `.miiru-trackers.json`), automatic/per-source **FlareSolverr** Cloudflare bypass, and one-click local **FlareSolverr install & auto-run**
+  - [x] **Subtitles**: Jimaku.cc API key & base URL, connection test, font size, bottom offset, text/background/outline colors, transparency sliders, ASS tag stripping, and blur-subtitles training mode
+  - [x] **General & Player**: Stream cache budget, default playback speed, seek step, auto-hide controls timeout, optional seek buttons, automatic episode subtitle fetching, Yomitan hover-pause, auto-pause at cue end, silence/OP/ED speed controls, and playback preferences
   - [x] **Mining & Anki**: AnkiConnect URL, automatic enrichment toggle, deck & note type selection, field mapping, per-field overwrite toggles, audio padding, and screenshot format
   - [x] **Backup & Restore**: Export and import settings as `.json` files
-- [x] Server-Side Playback State Tracking: Persistent SQLite `watch_sessions` (position, selected episode, subtitle track, and timing offset) updated via client heartbeats and cached anime metadata/favourites
+- [x] Server-Side Playback State Tracking: Persistent SQLite `watch_sessions` (position, selected episode, primary & secondary subtitle tracks, and timing offsets) updated via client heartbeats and cached metadata/favourites
 
 ### Phase 2 — Mining & AnkiConnect (`v0.2`)
 - [x] Server-side FFmpeg audio clips with configurable padding and full-resolution screenshots
 - [x] AnkiConnect updates for notes created with Yomitan, with deck and field mapping
-- [x] Automatic Yomitan card enrichment + manual `U` shortcut and per-cue mining from the subtitle transcript
+- [x] Automatic Yomitan card enrichment + manual `U` shortcut, per-cue mining from the subtitle transcript, and on-the-fly cue bookmarking (`B`) with a Bookmarks modal to review, jump to playback, or mine later
 - [ ] Direct creation of new Anki notes from Miiru
 
 ### Phase 3 — Accounts, Authentication & Sync (`v0.3`)
 - [ ] User registration and session authentication layered onto the existing `user_id`-scoped SQLite tables
-- [ ] Per-user theme, tracker, Jimaku API key, and cross-device playback resume sync
+- [ ] Per-user theme, source configuration, Jimaku API key, and cross-device playback resume sync
 - [ ] Optional browser-compatible remuxing/transcoding fallback for unsupported codecs (e.g. HEVC / 10-bit MKV)

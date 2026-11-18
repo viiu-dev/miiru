@@ -385,3 +385,50 @@ pub fn IconRepeat(#[prop(default = 16)] size: u32) -> impl IntoView {
         </svg>
     }
 }
+
+#[component]
+pub fn IconBookmark(
+    #[prop(default = 16)] size: u32,
+    #[prop(into, default = Signal::derive(|| false))] filled: Signal<bool>,
+) -> impl IntoView {
+    view! {
+        <svg
+            class="lucide-icon"
+            width=size
+            height=size
+            viewBox="0 0 24 24"
+            fill=move || if filled.get() { "currentColor" } else { "none" }
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+        >
+            <path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z" />
+        </svg>
+    }
+}
+
+#[component]
+pub fn IconLanguages(#[prop(default = 16)] size: u32) -> impl IntoView {
+    view! {
+        <svg class="lucide-icon" width=size height=size viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="m5 8 6 6" />
+            <path d="m4 14 6-6 2-3" />
+            <path d="M2 5h12" />
+            <path d="M7 2h1" />
+            <path d="m22 22-5-10-5 10" />
+            <path d="M14 18h6" />
+        </svg>
+    }
+}
+
+#[component]
+pub fn IconStepForward(#[prop(default = 16)] size: u32) -> impl IntoView {
+    view! {
+        <svg class="lucide-icon" width=size height=size viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="6" x2="6" y1="4" y2="20" />
+            <polygon points="10 4 20 12 10 20 10 4" />
+        </svg>
+    }
+}

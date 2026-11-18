@@ -1,8 +1,8 @@
 pub mod custom;
 pub mod flaresolverr;
+pub mod html_indexer;
 pub mod magnet;
 pub mod rss_indexer;
-pub mod html_indexer;
 
 use anyhow::{bail, Context, Result};
 use futures::future::join_all;
@@ -116,8 +116,12 @@ pub async fn search_across_trackers(
         async move {
             let res = match tracker.kind {
                 TrackerKind::Magnet => Ok(magnet::search_magnet(&tracker, &q)),
-                TrackerKind::RssIndexer => rss_indexer::search_rss_indexer(&http, &flare, &flare_cfg, &tracker, &q).await,
-                TrackerKind::HtmlIndexer => html_indexer::search_html_indexer(&http, &flare, &flare_cfg, &tracker, &q).await,
+                TrackerKind::RssIndexer => {
+                    rss_indexer::search_rss_indexer(&http, &flare, &flare_cfg, &tracker, &q).await
+                }
+                TrackerKind::HtmlIndexer => {
+                    html_indexer::search_html_indexer(&http, &flare, &flare_cfg, &tracker, &q).await
+                }
                 TrackerKind::CustomRss | TrackerKind::CustomTorznab => {
                     custom::search_custom(&http, &flare, &flare_cfg, &tracker, &q).await
                 }

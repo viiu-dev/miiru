@@ -20,7 +20,8 @@ use jimaku::JimakuClient;
 use miiru_shared::{
     clean_anime_title, extract_anime_title_candidates, normalize_anime_group_key,
     mining::{MiningCaptureRequest, MiningCatalogRequest},
-    AppSettings, FlareSolverrConfig, PlaybackHeartbeat, StartStreamRequest, UpsertFavouriteRequest,
+    AppSettings, CreateBookmarkRequest, FlareSolverrConfig, PlaybackHeartbeat, StartStreamRequest,
+    UpsertFavouriteRequest,
 };
 use serde::{Deserialize, Serialize};
 use stream::StreamManager;
@@ -174,6 +175,8 @@ async fn main() -> anyhow::Result<()> {
                 .route("/api/mining/words", get(get_mined_words))
                 .route("/api/mining/words/{id}", delete(delete_mined_word))
                 .route("/api/mining/known-words", get(get_known_anki_words))
+                .route("/api/bookmarks", get(get_bookmarks).post(post_bookmark))
+                .route("/api/bookmarks/{id}", delete(delete_bookmark))
                 .route_layer(middleware::from_fn(local_origin)),
         )
         .layer(TraceLayer::new_for_http())
@@ -835,6 +838,41 @@ async fn get_known_anki_words(State(state): State<AppState>) -> Response {
     };
     match mining::known_words(&state.db, &state.http, &settings).await {
         Ok(words) => Json(words).into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn get_bookmarks(
+    State(state): State<AppState>,
+    Query(query): Query<MinedWordsQuery>,
+) -> Response {
+    match state.db.list_bookmarked_cues(
+        None,
+        query.anime_key.as_deref(),
+        query.info_hash.as_deref(),
+        query.file_id,
+    ) {
+        Ok(list) => Json(list).into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn post_bookmark(
+    State(state): State<AppState>,
+    Json(req): Json<CreateBookmarkRequest>,
+) -> Response {
+    if req.sentence.trim().is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "Cannot bookmark an empty cue.");
+    }
+    match state.db.upsert_bookmarked_cue(None, &req) {
+        Ok(rec) => (StatusCode::OK, Json(rec)).into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn delete_bookmark(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
+    match state.db.delete_bookmarked_cue(None, id) {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
