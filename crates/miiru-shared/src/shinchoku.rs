@@ -75,6 +75,10 @@ pub struct PlaybackInterval {
     pub started_at_ms: i64,
     pub duration_ms: u64,
     pub resource: ActivityResource,
+    #[serde(default)]
+    pub anime_key: Option<String>,
+    #[serde(default)]
+    pub local_hour: Option<u32>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -119,5 +123,109 @@ pub struct JapaneseProgress {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProgressStage {
     pub stage: u32,
+    pub title: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EpisodeEvent {
+    pub destination: String,
+    pub session_id: String,
+    pub occurred_at_ms: i64,
+    pub resource: ActivityResource,
+    pub anime_key: String,
+    pub anime_title: String,
+    pub episode: Option<u32>,
+    pub season: Option<u32>,
+    pub media_duration_ms: u64,
+    pub playback: PlaybackSettings,
+    pub local_hour: u32,
+    pub completed: Option<EpisodeObservation>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PlaybackSettings {
+    pub speed: f64,
+    pub primary: Option<SubtitleSelection>,
+    pub secondary: Option<SubtitleSelection>,
+    pub audio_normalization: bool,
+    pub primary_offset_ms: i64,
+    pub secondary_offset_ms: i64,
+    pub blur_subtitles: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SubtitleSelection {
+    pub label: String,
+    pub language: Option<String>,
+}
+
+impl SubtitleSelection {
+    pub fn from_track(track: &crate::subtitles::SubtitleTrack) -> Self {
+        Self {
+            label: track
+                .label
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(160)
+                .collect(),
+            language: track
+                .language
+                .as_ref()
+                .map(|language| language.chars().take(35).collect()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct EpisodeObservation {
+    pub active_ms: u64,
+    pub speeds_ms: std::collections::BTreeMap<u32, u64>,
+    pub pauses: u32,
+    pub rewinds: u32,
+    pub viewed_cues: u32,
+    pub uninterrupted_cues: u32,
+    pub subtitle_words: u32,
+    pub analysis_track: Option<SubtitleSelection>,
+    pub content_words: u32,
+    pub known_words: Option<u32>,
+    pub style_cues: std::collections::BTreeMap<String, u32>,
+    pub kanji: std::collections::BTreeMap<char, u32>,
+    pub speaker_ms: std::collections::BTreeMap<String, u64>,
+    pub terms: std::collections::BTreeMap<String, u32>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MiningPage {
+    pub events: Vec<MinedTerm>,
+    pub next_offset: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MinedTerm {
+    pub id: String,
+    pub term: String,
+    pub occurred_at: String,
+    pub resource: Option<MinedTermResource>,
+    pub metadata: MinedTermMetadata,
+    pub later_encounters: u64,
+    pub later_titles: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MinedTermMetadata {
+    pub anime_title: Option<String>,
+    pub sentence: Option<String>,
+    pub source_url: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VocabularyCoverage {
+    pub anime_key: String,
+    pub known: u64,
+    pub total: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MinedTermResource {
     pub title: String,
 }

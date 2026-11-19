@@ -60,7 +60,7 @@ pub(super) fn ShinchokuSettings(
                         />
                         "Send playback and mining telemetry"
                     </span>
-                    <span class="page-subtitle">"Includes video filenames, playback positions, active time, completed pauses, and mined words."</span>
+                    <span class="page-subtitle">"Includes playback settings, subtitle word and kanji counts, pauses, and mined terms with example sentences and source links."</span>
                 </label>
                 <label class="field field-wide">
                     <span class="checkbox-label">

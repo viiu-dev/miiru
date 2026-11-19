@@ -1381,6 +1381,14 @@ pub fn SettingsPage(
                                 </label>
 
                                 <label class="field">
+                                    <span class="field-label">"Normalize playback audio"</span>
+                                    <input type="checkbox"
+                                        prop:checked=move || settings.with(|s| s.general.audio_normalization)
+                                        on:change=move |ev| settings.update(|s| s.general.audio_normalization = event_target_checked(&ev))
+                                    />
+                                </label>
+
+                                <label class="field">
                                     <span class="field-label">"Rewind / Forward Keyboard Step (seconds)"</span>
                                     <input
                                         class="input"

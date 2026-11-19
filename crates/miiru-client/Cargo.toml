@@ -54,4 +54,11 @@ features = [
     "EventTarget",
     "CssStyleDeclaration",
     "TimeRanges",
+    "AudioContext",
+    "AudioDestinationNode",
+    "AudioNode",
+    "AudioParam",
+    "GainNode",
+    "DynamicsCompressorNode",
+    "MediaElementAudioSourceNode",
 ]

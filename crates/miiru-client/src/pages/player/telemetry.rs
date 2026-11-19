@@ -53,6 +53,7 @@ impl Recorder {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start(
         &mut self,
         kind: PlaybackActivity,
@@ -61,6 +62,7 @@ impl Recorder {
         uploads: PlaybackUploads,
         mut resource: ActivityResource,
         position_sec: f64,
+        anime_key: Option<String>,
     ) {
         if self
             .interval
@@ -83,20 +85,26 @@ impl Recorder {
                 started_at_ms: js_sys::Date::now() as i64,
                 duration_ms: 0,
                 resource,
+                anime_key,
+                local_hour: Some(js_sys::Date::new_0().get_hours()),
             },
             monotonic_start: now,
         });
     }
 }
 
-fn clock() -> f64 {
+pub(super) fn clock() -> f64 {
     window()
         .performance()
         .map_or_else(js_sys::Date::now, |performance| performance.now())
 }
 
 fn send(interval: PlaybackInterval) {
-    let Ok(body) = serde_json::to_string(&interval) else {
+    post("/api/shinchoku/playback", &interval);
+}
+
+pub(super) fn post(path: &'static str, payload: &impl serde::Serialize) {
+    let Ok(body) = serde_json::to_string(payload) else {
         return;
     };
     let parts = js_sys::Array::of1(&JsValue::from_str(&body));
@@ -105,13 +113,13 @@ fn send(interval: PlaybackInterval) {
     if let Ok(blob) = Blob::new_with_str_sequence_and_options(&parts, &options)
         && window()
             .navigator()
-            .send_beacon_with_opt_blob("/api/shinchoku/playback", Some(&blob))
+            .send_beacon_with_opt_blob(path, Some(&blob))
             == Ok(true)
     {
         return;
     }
     leptos::task::spawn_local(async move {
-        if let Ok(request) = gloo_net::http::Request::post("/api/shinchoku/playback")
+        if let Ok(request) = gloo_net::http::Request::post(path)
             .header("Content-Type", "application/json")
             .body(body)
         {
@@ -124,6 +132,7 @@ pub fn record_playback(
     settings: RwSignal<AppSettings>,
     resource: Memo<Option<ActivityResource>>,
     video: NodeRef<html::Video>,
+    anime: Memo<Option<String>>,
 ) -> Callback<PlaybackEvent> {
     let destination = Memo::new(move |_| {
         settings.with(|settings| {
@@ -178,6 +187,7 @@ pub fn record_playback(
                         uploads,
                         resource,
                         position,
+                        anime.get_untracked(),
                     );
                 }
                 PlaybackEvent::Resuming if kind == Some(PlaybackActivity::Pause) => {
@@ -194,6 +204,7 @@ pub fn record_playback(
                             uploads,
                             resource,
                             position,
+                            anime.get_untracked(),
                         );
                     } else {
                         recorder.close(now);
@@ -218,6 +229,7 @@ pub fn record_playback(
                             uploads,
                             resource,
                             position,
+                            anime.get_untracked(),
                         );
                     }
                 }

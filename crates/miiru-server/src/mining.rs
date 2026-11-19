@@ -128,13 +128,38 @@ pub async fn update_latest(
         None => anki.latest_note_id(&config.deck).await?,
     };
     let note = anki.note(note_id).await?;
-    validate_note(&note, &config.model, &mappings)?;
+    let model = if req.refresh_leech_media {
+        note.model.as_str()
+    } else {
+        config.model.as_str()
+    };
+    validate_note(&note, model, &mappings)?;
+    let mut reference_cards = Vec::new();
+    let mut reference_fields = None;
     if req.refresh_leech_media {
         ensure!(
-            req.note_id.is_some()
-                && note.is_leech()
-                && anki.deck_note_ids(&config.deck).await?.contains(&note_id),
-            "The selected note is no longer a leech in this deck."
+            req.note_id.is_some() && note.is_leech(),
+            "The selected note is no longer a leech."
+        );
+        let decks = anki
+            .call::<BTreeMap<String, Vec<u64>>>("getDecks", json!({ "cards": note.cards }))
+            .await?;
+        ensure!(
+            decks
+                .keys()
+                .any(|deck| deck == &config.deck || config.reference_decks.contains_key(deck)),
+            "The selected leech is outside your configured decks."
+        );
+        reference_fields = decks.keys()
+            .find_map(|deck| config.reference_decks.get(deck))
+            .map(|field| reference_word_fields(config, field));
+        reference_cards.extend(
+            decks
+                .into_iter()
+                .filter(|(deck, _)| {
+                    deck != &config.deck && config.reference_decks.contains_key(deck)
+                })
+                .flat_map(|(_, cards)| cards),
         );
     }
 
@@ -196,7 +221,7 @@ pub async fn update_latest(
     let latest_note_snapshot = if !values.is_empty() {
         // Anki or Yomitan may have edited the same note while capture was running.
         let fresh_note = anki.note(note_id).await?;
-        validate_note(&fresh_note, &config.model, &mappings)?;
+        validate_note(&fresh_note, model, &mappings)?;
         let mut prefix = format!("miiru-{note_id}-{}-{}", stream.info_hash, req.file_id);
         if req.refresh_leech_media {
             let now = std::time::SystemTime::now()
@@ -244,7 +269,7 @@ pub async fn update_latest(
     let (word, reading, identified_term) = extract_word_and_reading_from_note(
         req.word.as_deref(),
         &latest_note_snapshot.fields,
-        config,
+        reference_fields.as_ref().unwrap_or(config),
         &req.sentence,
         note_id,
     );
@@ -292,6 +317,13 @@ pub async fn update_latest(
         )
         .await?;
     }
+    if req.refresh_leech_media && !reference_cards.is_empty() {
+        anki.call::<()>(
+            "changeDeck",
+            json!({ "cards": reference_cards, "deck": config.deck }),
+        )
+        .await?;
+    }
     let episode_number = parse_episode_number(&file.name);
     let mined_word = match db.record_mined_word(
         None,
@@ -306,7 +338,11 @@ pub async fn update_latest(
         reading.as_deref(),
         req.sentence.trim(),
         req.screenshot_ms,
-        identified_term.then_some(&settings.shinchoku),
+        identified_term.then_some((
+            &settings.shinchoku,
+            Some(&streams.source_link(&stream.info_hash, req.file_id, req.screenshot_ms)),
+            req.local_hour,
+        )),
     ) {
         Ok(rec) => Some(rec),
         Err(err) => {
@@ -1118,72 +1154,102 @@ fn is_valid_known_word(word: &str) -> bool {
         .any(|c| !c.is_whitespace() && !c.is_ascii_punctuation())
 }
 
+fn reference_word_fields(config: &MiningSettings, field: &str) -> MiningSettings {
+    let mut scoped = config.clone();
+    scoped.fields.remove(&MiningField::Word);
+    if !field.trim().is_empty() {
+        scoped.fields.insert(MiningField::Word, FieldMapping {
+            field: field.trim().into(),
+            overwrite: false,
+        });
+    }
+    scoped
+}
+
 /// Retrieve headwords from the configured deck, with card review state.
 pub async fn deck_words(http: &reqwest::Client, settings: &AppSettings) -> Result<Vec<AnkiWord>> {
     let config = &settings.mining;
-    if config.deck.is_empty() {
-        return Ok(Vec::new());
+    let mut decks = config.reference_decks.clone();
+    if !config.deck.is_empty() {
+        decks.insert(config.deck.clone(), String::new());
     }
     let anki = AnkiConnect::new(http, &settings.general.ankiconnect_url)?;
-    let ids = anki.deck_note_ids(&config.deck).await?;
     let mut words = Vec::new();
-    for chunk in ids.chunks(250) {
-        let notes = anki.notes_batch(chunk).await?;
-        let card_ids: Vec<_> = notes
-            .iter()
-            .flat_map(|note| note.cards.iter().copied())
-            .collect();
-        let mut cards_by_note: BTreeMap<u64, Vec<anki::Card>> = BTreeMap::new();
-        for batch in card_ids.chunks(250) {
-            let cards: Vec<anki::Card> = anki.call("cardsInfo", json!({ "cards": batch })).await?;
-            for card in cards {
-                if card.deck_name == config.deck {
-                    cards_by_note.entry(card.note).or_default().push(card);
+    for (deck, field) in decks {
+        let ids = anki.deck_note_ids(&deck).await?;
+        let reference_fields = (deck != config.deck).then(|| reference_word_fields(config, &field));
+        let fields = reference_fields.as_ref().unwrap_or(config);
+        for chunk in ids.chunks(250) {
+            let notes = anki.notes_batch(chunk).await?;
+            let card_ids: Vec<_> = notes
+                .iter()
+                .flat_map(|note| note.cards.iter().copied())
+                .collect();
+            let mut cards_by_note: BTreeMap<u64, Vec<anki::Card>> = BTreeMap::new();
+            for batch in card_ids.chunks(250) {
+                let cards: Vec<anki::Card> =
+                    anki.call("cardsInfo", json!({ "cards": batch })).await?;
+                for card in cards {
+                    if card.deck_name == deck {
+                        cards_by_note.entry(card.note).or_default().push(card);
+                    }
                 }
             }
-        }
-        for note in notes {
-            let Some(cards) = cards_by_note.get(&note.id) else {
-                continue;
-            };
-            let (word, _, _) =
-                extract_word_and_reading_from_note(None, &note.fields, config, "", note.id);
-            let word = word.trim();
-            if !is_valid_known_word(word) {
-                continue;
-            }
+            for note in notes {
+                let Some(cards) = cards_by_note.get(&note.id) else {
+                    continue;
+                };
+                let (word, _, _) =
+                    extract_word_and_reading_from_note(None, &note.fields, fields, "", note.id);
+                let word = word.trim();
+                if !is_valid_known_word(word) {
+                    continue;
+                }
 
-            // Sibling cards may have different intervals. Keep the strongest state per kind.
-            for kind in [
-                CardKind::Leech,
-                CardKind::Young,
-                CardKind::Mature,
-                CardKind::Other,
-            ] {
-                let lapses = cards
-                    .iter()
-                    .filter(|card| {
-                        let state = if note.is_leech() {
-                            CardKind::Leech
-                        } else if matches!(card.card_type, 2 | 3) && card.interval >= 21 {
-                            CardKind::Mature
-                        } else if matches!(card.card_type, 2 | 3) {
-                            CardKind::Young
-                        } else {
-                            CardKind::Other
-                        };
-                        state == kind
-                    })
-                    .map(|card| card.lapses)
-                    .max();
-                if let Some(lapses) = lapses {
-                    words.push(AnkiWord {
-                        word: word.into(),
-                        note_id: note.id,
-                        kind,
-                        lapses,
-                        can_refresh: note.model == config.model,
-                    });
+                // Sibling cards may have different intervals. Keep the strongest state per kind.
+                for kind in [
+                    CardKind::Leech,
+                    CardKind::Young,
+                    CardKind::Mature,
+                    CardKind::Other,
+                ] {
+                    let lapses = cards
+                        .iter()
+                        .filter(|card| {
+                            let state = if note.is_leech() {
+                                CardKind::Leech
+                            } else if matches!(card.card_type, 2 | 3) && card.interval >= 21 {
+                                CardKind::Mature
+                            } else if matches!(card.card_type, 2 | 3) {
+                                CardKind::Young
+                            } else {
+                                CardKind::Other
+                            };
+                            state == kind
+                        })
+                        .map(|card| card.lapses)
+                        .max();
+                    if let Some(lapses) = lapses {
+                        words.push(AnkiWord {
+                            word: word.into(),
+                            note_id: note.id,
+                            kind,
+                            lapses,
+                            can_refresh: !config.deck.is_empty()
+                                && config.fields.iter().any(|(kind, mapping)| {
+                                    matches!(kind, MiningField::Audio | MiningField::Screenshot)
+                                        && !mapping.field.is_empty()
+                                })
+                                && config
+                                    .fields
+                                    .iter()
+                                    .filter(|(kind, mapping)| {
+                                        matches!(kind, MiningField::Audio | MiningField::Screenshot)
+                                            && !mapping.field.is_empty()
+                                    })
+                                    .all(|(_, mapping)| note.fields.contains_key(&mapping.field)),
+                        });
+                    }
                 }
             }
         }
@@ -1655,7 +1721,7 @@ pub async fn steal_card(
         card.reading.as_deref(),
         card.sentence.trim(),
         card.timestamp_ms,
-        (!already_in_deck).then_some(&settings.shinchoku),
+        (!already_in_deck).then_some((&settings.shinchoku, card.source.as_deref(), None)),
     ) {
         Ok(rec) => Some(rec),
         Err(err) => {
@@ -2308,4 +2374,67 @@ mod tests {
         let fields = &add_note["params"]["note"]["fields"];
         assert!(fields["Slot4"].as_str().unwrap().contains("-word.mp3]"));
     }
+}
+
+#[derive(serde::Deserialize)]
+struct Review {
+    id: i64,
+    ease: u8,
+    #[serde(rename = "type")]
+    kind: u8,
+}
+
+pub async fn retention(
+    http: &reqwest::Client,
+    settings: &AppSettings,
+    records: &[miiru_shared::MinedWordRecord],
+) -> Result<BTreeMap<String, (usize, u64, u64)>> {
+    let anki = AnkiConnect::new(http, &settings.general.ankiconnect_url)?;
+    let mut groups = BTreeMap::<String, (usize, u64, u64)>::new();
+    for (batch, records) in records.chunks(100).enumerate() {
+        let ids: Vec<_> = records.iter().map(|record| record.note_id).collect();
+        let notes = anki.notes_batch(&ids).await?;
+        let cards: Vec<_> = notes
+            .iter()
+            .flat_map(|note| note.cards.iter().copied())
+            .collect();
+        let mut reviewed = BTreeMap::new();
+        for cards in cards.chunks(100) {
+            let rows: BTreeMap<u64, Vec<Review>> = anki
+                .call("getReviewsOfCards", json!({ "cards": cards }))
+                .await?;
+            reviewed.extend(rows);
+        }
+        let notes: BTreeMap<_, _> = notes.into_iter().map(|note| (note.id, note)).collect();
+        for (index, record) in records.iter().enumerate() {
+            let Some(captured) = chrono::DateTime::parse_from_rfc3339(&record.created_at).ok()
+            else {
+                continue;
+            };
+            let key = crate::shinchoku_episode::episode_key(
+                &record.anime_key,
+                miiru_shared::parse_season_number(&record.file_name),
+                record.episode_number,
+                &format!("{}:{}", record.info_hash, record.file_id),
+            );
+            let rec = groups.entry(key).or_insert((batch * 100 + index, 0, 0));
+            if let Some(note) = notes.get(&record.note_id) {
+                for review in note
+                    .cards
+                    .iter()
+                    .filter_map(|id| reviewed.get(id))
+                    .flatten()
+                {
+                    if review.kind == 1
+                        && (1..=4).contains(&review.ease)
+                        && review.id >= captured.timestamp_millis()
+                    {
+                        rec.1 += u64::from(review.ease > 1);
+                        rec.2 += 1;
+                    }
+                }
+            }
+        }
+    }
+    Ok(groups)
 }

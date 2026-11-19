@@ -1,7 +1,10 @@
 mod analysis;
+mod audio;
 mod downloads;
 mod notice;
+mod observation;
 mod pip;
+mod session;
 mod telemetry;
 
 use std::{
@@ -485,6 +488,7 @@ pub fn PlayerPage(
         settings.with(|s| {
             (
                 s.mining.deck.clone(),
+                s.mining.reference_decks.clone(),
                 s.general.ankiconnect_url.clone(),
                 s.mining.fields.get(&MiningField::Word).cloned(),
             )
@@ -764,7 +768,47 @@ pub fn PlayerPage(
             ))
         })
     });
-    let record_playback = telemetry::record_playback(saved_settings, telemetry_resource, video_ref);
+    let telemetry_anime = Memo::new(move |_| {
+        stream_info.with(|info| {
+            info.as_ref()
+                .map(|stream| normalize_anime_group_key(&stream.name))
+        })
+    });
+    let record_playback = telemetry::record_playback(
+        saved_settings,
+        telemetry_resource,
+        video_ref,
+        telemetry_anime,
+    );
+    let use_normalization = Memo::new(move |_| settings.with(|s| s.general.audio_normalization));
+    let normalize_audio = audio::normalization(video_ref, use_normalization);
+    let observed_episode = Memo::new(move |_| {
+        let resource = telemetry_resource.get()?;
+        let stream = stream_info.get()?;
+        Some(session::Episode {
+            resource,
+            anime_key: normalize_anime_group_key(&stream.name),
+            anime_title: miiru_shared::clean_anime_title(&stream.name),
+            episode: miiru_shared::parse_episode_number(&active_file_name.get()),
+            season: miiru_shared::parse_season_number(&active_file_name.get())
+                .or_else(|| miiru_shared::parse_season_number(&stream.name)),
+        })
+    });
+    let episode_observation = RwSignal::new(None);
+    let observe = session::record(session::Inputs {
+        episode: observed_episode,
+        settings: saved_settings,
+        video: video_ref,
+        primary: subtitle_track,
+        secondary: secondary_subtitle_track,
+        enabled: subtitles_enabled,
+        show_secondary: show_secondary_sub,
+        offset: subtitle_offset_ms,
+        secondary_offset: secondary_subtitle_offset_ms,
+        deck: anki_words,
+        result: episode_observation,
+    });
+    use session::Event as ObservationEvent;
     use telemetry::PlaybackEvent;
 
     let active_cues = Memo::new(move |_| -> Vec<SubtitleCue> {
@@ -1462,8 +1506,10 @@ pub fn PlayerPage(
                 note_id: target_note_id,
                 speaker: cue.speaker,
                 refresh_leech_media,
+                local_hour: Some(js_sys::Date::new_0().get_hours()),
             };
 
+            observe.run(ObservationEvent::Mining(screenshot_ms as f64 / 1000.0));
             mining_busy.try_set(true);
             mining_status.try_set(None);
             leptos::task::spawn_local(async move {
@@ -1549,7 +1595,7 @@ pub fn PlayerPage(
             || !settings.with(|s| {
                 [MiningField::Screenshot, MiningField::Audio]
                     .iter()
-                    .all(|key| {
+                    .any(|key| {
                         s.mining
                             .fields
                             .get(key)
@@ -3595,12 +3641,13 @@ pub fn PlayerPage(
                                 }
                             }
                             on:timeupdate=move |_| {
+                                observe.run(ObservationEvent::Time);
                                 let _ = enforce_loop_and_silence_ff_cb.try_run(());
                             }
-                            on:playing=move |_| record_playback.run(PlaybackEvent::Playing)
-                            on:seeking=move |_| record_playback.run(PlaybackEvent::Waiting)
-                            on:seeked=move |_| record_playback.run(PlaybackEvent::Playing)
-                            on:emptied=move |_| record_playback.run(PlaybackEvent::Finished)
+                            on:playing=move |_| { normalize_audio.run(()); observe.run(ObservationEvent::Playing); record_playback.run(PlaybackEvent::Playing); }
+                            on:seeking=move |_| { observe.run(ObservationEvent::Seeking); record_playback.run(PlaybackEvent::Waiting); }
+                            on:seeked=move |_| { observe.run(ObservationEvent::Seeked); record_playback.run(PlaybackEvent::Playing); }
+                            on:emptied=move |_| { observe.run(ObservationEvent::Reset); record_playback.run(PlaybackEvent::Finished); }
                             on:play=move |_| {
                                 record_playback.run(PlaybackEvent::Resuming);
                                 is_playing.try_set(true);
@@ -3611,12 +3658,14 @@ pub fn PlayerPage(
                                 send_heartbeat_now();
                             }
                             on:pause=move |_| {
+                                observe.run(ObservationEvent::Pause);
                                 record_playback.run(PlaybackEvent::Pausing);
                                 is_playing.try_set(false);
                                 controls_visible.try_set(true);
                                 send_heartbeat_now();
                             }
                             on:ended=move |_| {
+                                observe.run(ObservationEvent::Ended);
                                 record_playback.run(PlaybackEvent::Finished);
                                 is_playing.try_set(false);
                                 should_autoplay.try_set(false);
@@ -3624,7 +3673,9 @@ pub fn PlayerPage(
                                 episode_ended.try_set(true);
                                 send_heartbeat_now();
                             }
+                            on:ratechange=move |_| observe.run(ObservationEvent::Rate)
                             on:waiting=move |_| {
+                                observe.run(ObservationEvent::Waiting);
                                 record_playback.run(PlaybackEvent::Waiting);
                                 is_buffering.try_set(true);
                             }
@@ -3844,6 +3895,12 @@ pub fn PlayerPage(
                                         </button>
                                     </div>
 
+                                    {move || episode_observation.get().map(|(words, uninterrupted, viewed)| view! {
+                                        <p class="text-sub">
+                                            {if words > 0 { format!("{words} subtitle words") } else { "Subtitle word count unavailable".into() }}
+                                            {(viewed > 0).then(|| format!(" · {:.0}% free-flow ({uninterrupted}/{viewed} lines)", 100.0 * f64::from(uninterrupted) / f64::from(viewed)))}
+                                        </p>
+                                    })}
                                     <Show when=move || next_timer.get().is_some()>
                                         <p class="text-sub" role="status">"Autoplaying the next episode · Close to cancel"</p>
                                     </Show>
@@ -5463,6 +5520,7 @@ pub fn PlayerPage(
                                                         note_id: None,
                                                         speaker: miiru_shared::subtitles::subtitle_speaker(&item.sentence),
                                                         refresh_leech_media: false,
+                                                        local_hour: None,
                                                     };
                                                     view! {
                                                         <div class="mined-word-item">
@@ -5503,9 +5561,13 @@ pub fn PlayerPage(
                                                                                 title="Send audio & screenshot from this bookmarked cue to the latest Anki card"
                                                                                 disabled=move || mining_busy.get()
                                                                                 on:click=move |_| {
-                                                                                    let req = req.clone();
+                                                                                    let mut req = req.clone();
+                                                                                    req.local_hour = Some(js_sys::Date::new_0().get_hours());
                                                                                     mining_busy.try_set(true);
                                                                                     mining_status.try_set(None);
+                                                                                    if selected_file_id.get_untracked() == req.file_id {
+                                                                                        observe.run(ObservationEvent::Mining(req.screenshot_ms as f64 / 1000.0));
+                                                                                    }
                                                                                     leptos::task::spawn_local(async move {
                                                                                         let status = match api::request_mining_capture(&req).await {
                                                                                             Ok(result) => {

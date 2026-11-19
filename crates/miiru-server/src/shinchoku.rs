@@ -250,6 +250,105 @@ pub async fn statistics(
     .into_response()
 }
 
+#[derive(Deserialize)]
+pub struct MiningQuery {
+    q: Option<String>,
+    offset: Option<u64>,
+}
+
+pub async fn mined_terms(
+    State(state): State<AppState>,
+    Query(query): Query<MiningQuery>,
+) -> Response {
+    let settings = match state.db.get_settings(None) {
+        Ok(value) => value,
+        Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, error),
+    };
+    let connection = match Connection::new(&state.shinchoku_http, &settings.shinchoku) {
+        Ok(value) => value,
+        Err(error) => return json_error(StatusCode::BAD_REQUEST, error),
+    };
+    let offset = query.offset.unwrap_or_default().to_string();
+    match connection
+        .get::<miiru_shared::shinchoku::MiningPage>(
+            "telemetry/mined",
+            &[
+                ("q", query.q.as_deref().unwrap_or_default()),
+                ("max", "30"),
+                ("offset", &offset),
+            ],
+        )
+        .await
+    {
+        Ok(page) => Json(page).into_response(),
+        Err(error) => json_error(StatusCode::BAD_GATEWAY, error),
+    }
+}
+
+pub async fn sync_mining(
+    State(state): State<AppState>,
+    axum::extract::Path(action): axum::extract::Path<String>,
+) -> Response {
+    async fn sync(state: &AppState, action: &str) -> Result<usize> {
+        let settings = state.db.get_settings(None)?;
+        let config = &settings.shinchoku;
+        if !config.send_telemetry || !config.is_configured() {
+            bail!("Enable Shinchoku telemetry before syncing mining statistics.");
+        }
+        let records: Vec<_> = state
+            .db
+            .list_mined_words(None, None, None, None)?
+            .into_iter()
+            .filter(|record| !record.word.starts_with("Note #"))
+            .collect();
+        match action {
+            "history" => {
+                let records = records
+                    .into_iter()
+                    .map(|record| {
+                        let link = state.streams.source_link(
+                            &record.info_hash,
+                            record.file_id,
+                            record.timestamp_ms,
+                        );
+                        (record, link)
+                    })
+                    .collect::<Vec<_>>();
+                state.db.backfill_mined(config, &records)
+            }
+            "retention" => {
+                let groups = crate::mining::retention(&state.http, &settings, &records).await?;
+                let now = Utc::now();
+                let events = groups.into_iter().enumerate().map(|(i, (key, (index, remembered, reviews)))| {
+                    let id = format!("retention-{}-{i}", now.timestamp_micros());
+                    let record = &records[index];
+                    let event = json!({
+                        "client": "miiru", "language": "ja", "kind": "anki_retention",
+                        "occurred_at": now.to_rfc3339(), "external_id": id,
+                        "resource": ActivityResource::video(&record.info_hash, record.file_id, &record.file_name, record.timestamp_ms),
+                        "metadata": {
+                            "version": 1, "anime_key": record.anime_key, "anime_title": record.anime_title,
+                            "episode": record.episode_number, "episode_key": key,
+                            "remembered": remembered, "reviews": reviews,
+                        },
+                    });
+                    (id, event)
+                }).collect::<Vec<_>>();
+                state.db.queue_telemetry_batch(config, &events)?;
+                Ok(events.len())
+            }
+            _ => bail!("Unknown mining sync action."),
+        }
+    }
+    let Ok(_job) = state.mining_job.try_lock() else {
+        return json_error(StatusCode::CONFLICT, "An Anki update is already running.");
+    };
+    match sync(&state, &action).await {
+        Ok(queued) => Json(json!({ "queued": queued })).into_response(),
+        Err(error) => json_error(StatusCode::BAD_GATEWAY, error),
+    }
+}
+
 pub async fn queue_playback(
     State(state): State<AppState>,
     Json(mut interval): Json<PlaybackInterval>,
@@ -302,6 +401,10 @@ pub async fn queue_playback(
                 "duration_ms": interval.duration_ms,
                 "resource": interval.resource,
                 "external_id": external_id,
+                "metadata": {
+                    "anime_key": interval.anime_key.as_ref().filter(|key| key.len() <= 600),
+                    "local_hour": interval.local_hour.filter(|hour| *hour < 24),
+                },
             }),
         ));
     }
@@ -331,7 +434,11 @@ pub async fn queue_playback(
     }
 }
 
-pub fn mined_payload(record: &MinedWordRecord) -> Option<Value> {
+pub fn mined_payload(
+    record: &MinedWordRecord,
+    source_url: Option<&str>,
+    local_hour: Option<u32>,
+) -> Option<Value> {
     let term: String = record
         .word
         .trim()
@@ -351,6 +458,15 @@ pub fn mined_payload(record: &MinedWordRecord) -> Option<Value> {
             &record.info_hash, record.file_id, &record.file_name, record.timestamp_ms
         ),
         "term": term,
+        "metadata": {
+            "version": 1,
+            "anime_key": record.anime_key,
+            "anime_title": record.anime_title.chars().take(300).collect::<String>(),
+            "episode": record.episode_number,
+            "sentence": record.sentence.chars().filter(|ch| *ch != '\0').take(1200).collect::<String>(),
+            "source_url": source_url.filter(|url| url.len() <= 1200 && (url.starts_with("http://") || url.starts_with("https://"))),
+            "local_hour": local_hour.filter(|hour| *hour < 24),
+        }
     }))
 }
 
@@ -503,7 +619,7 @@ mod tests {
                 None,
                 "private sentence",
                 3100,
-                Some(&config),
+                Some((&config, None, None)),
             )
             .unwrap()
         };
@@ -517,7 +633,8 @@ mod tests {
         assert_eq!(payload["kind"], "term_mined");
         assert_eq!(payload["occurred_at"], updated.created_at);
         assert_eq!(payload["resource"]["title"], "episode.mkv");
-        assert!(payload.get("sentence").is_none());
+        assert_eq!(payload["metadata"]["sentence"], "private sentence");
+        assert_eq!(payload["metadata"]["anime_key"], "series");
         assert!(
             payload["external_id"]
                 .as_str()

@@ -123,6 +123,26 @@ impl Database {
             );
             CREATE INDEX IF NOT EXISTS idx_mined_words_anime ON mined_words (user_id, anime_key);
 
+            CREATE TABLE IF NOT EXISTS episode_cast_cache (
+                anime_key TEXT PRIMARY KEY,
+                payload TEXT NOT NULL,
+                expires_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS episode_vocabulary_coverage (
+                anime_key TEXT NOT NULL,
+                episode_key TEXT NOT NULL,
+                captured_at INTEGER NOT NULL,
+                known INTEGER NOT NULL,
+                total INTEGER NOT NULL,
+                PRIMARY KEY (anime_key, episode_key)
+            );
+
+            CREATE TABLE IF NOT EXISTS shinchoku_mine_uploads (
+                destination TEXT NOT NULL,
+                note_id INTEGER NOT NULL,
+                PRIMARY KEY (destination, note_id)
+            );
+
             CREATE TABLE IF NOT EXISTS shinchoku_outbox (
                 id INTEGER PRIMARY KEY,
                 destination TEXT NOT NULL,
@@ -623,12 +643,13 @@ impl Database {
         reading: Option<&str>,
         sentence: &str,
         timestamp_ms: u64,
-        shinchoku: Option<&ShinchokuConfig>,
+        shinchoku: Option<(&ShinchokuConfig, Option<&str>, Option<u32>)>,
     ) -> Result<MinedWordRecord> {
         let uid = user_id.unwrap_or(DEFAULT_USER_ID);
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
-        let shinchoku = shinchoku.filter(|config| config.send_telemetry && config.is_configured());
+        let shinchoku =
+            shinchoku.filter(|(config, _, _)| config.send_telemetry && config.is_configured());
         let first_capture = if shinchoku.is_some() {
             !tx.query_row(
                 "SELECT EXISTS (SELECT 1 FROM mined_words WHERE user_id = ?1 AND note_id = ?2)",
@@ -686,19 +707,99 @@ impl Database {
             params![uid, note_id as i64],
             row_to_mined_word,
         )?;
-        if let Some(config) = shinchoku
+        if let Some((config, source, local_hour)) = shinchoku
             && first_capture
-            && let Some(payload) = crate::shinchoku::mined_payload(&rec)
         {
-            tx.execute(
-                "INSERT INTO shinchoku_outbox (destination, external_id, is_metric, payload)
-                 SELECT ?1, event_id, 0, json_set(?2, '$.external_id', event_id)
-                 FROM (SELECT 'mine-' || lower(hex(randomblob(16))) AS event_id LIMIT 1)",
-                params![config.destination(), payload.to_string()],
-            )?;
+            queue_mined(&tx, config, &rec, source, local_hour)?;
         }
         tx.commit()?;
         Ok(rec)
+    }
+
+    pub fn backfill_mined(
+        &self,
+        config: &ShinchokuConfig,
+        records: &[(MinedWordRecord, String)],
+    ) -> Result<usize> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let mut count = 0;
+        for (record, url) in records {
+            count += usize::from(queue_mined(&tx, config, record, Some(url), None)?);
+        }
+        tx.commit()?;
+        Ok(count)
+    }
+
+    pub fn cached_cast(&self, key: &str) -> Result<Option<String>> {
+        Ok(self.conn.lock().query_row(
+            "SELECT payload FROM episode_cast_cache WHERE anime_key = ?1 AND expires_at > unixepoch()",
+            [key], |row| row.get(0),
+        ).optional()?)
+    }
+
+    pub fn cache_cast(&self, key: &str, payload: &str) -> Result<()> {
+        self.conn.lock().execute(
+            "INSERT OR REPLACE INTO episode_cast_cache VALUES (?1, ?2, unixepoch() + 604800)",
+            params![key, payload],
+        )?;
+        Ok(())
+    }
+
+    pub fn save_coverage(
+        &self,
+        key: &str,
+        episode: &str,
+        at: i64,
+        known: u32,
+        total: u32,
+    ) -> Result<()> {
+        self.conn.lock().execute(
+            "INSERT INTO episode_vocabulary_coverage VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(anime_key, episode_key) DO UPDATE SET
+                captured_at = excluded.captured_at, known = excluded.known, total = excluded.total
+             WHERE excluded.captured_at > episode_vocabulary_coverage.captured_at",
+            params![key, episode, at, known, total],
+        )?;
+        Ok(())
+    }
+
+    pub fn vocabulary_coverage(&self) -> Result<Vec<miiru_shared::shinchoku::VocabularyCoverage>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT anime_key, sum(known), sum(total)
+            FROM episode_vocabulary_coverage GROUP BY anime_key",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(miiru_shared::shinchoku::VocabularyCoverage {
+                anime_key: row.get(0)?,
+                known: row.get::<_, i64>(1)? as u64,
+                total: row.get::<_, i64>(2)? as u64,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn queue_telemetry_batch(
+        &self,
+        config: &ShinchokuConfig,
+        events: &[(String, serde_json::Value)],
+    ) -> Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let destination = config.destination();
+        {
+            let mut insert = tx.prepare(
+                "INSERT INTO shinchoku_outbox (destination, external_id, is_metric, payload)
+                 VALUES (?1, ?2, 0, ?3)
+                 ON CONFLICT(destination, external_id, is_metric) DO NOTHING",
+            )?;
+            for (id, payload) in events {
+                insert.execute(params![destination, id, payload.to_string()])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn queue_shinchoku(
@@ -971,6 +1072,33 @@ fn attach_session_metadata(conn: &Connection, rec: &mut WatchSessionRecord) -> R
         rec.anime_title = Some(clean_anime_title(&rec.torrent_title));
     }
     Ok(())
+}
+
+fn queue_mined(
+    tx: &rusqlite::Transaction<'_>,
+    config: &ShinchokuConfig,
+    record: &MinedWordRecord,
+    source: Option<&str>,
+    local_hour: Option<u32>,
+) -> Result<bool> {
+    let Some(payload) = crate::shinchoku::mined_payload(record, source, local_hour) else {
+        return Ok(false);
+    };
+    let destination = config.destination();
+    if tx.execute(
+        "INSERT OR IGNORE INTO shinchoku_mine_uploads (destination, note_id) VALUES (?1, ?2)",
+        params![destination, record.note_id as i64],
+    )? == 0
+    {
+        return Ok(false);
+    }
+    let id = format!("mine-note-{}", record.note_id);
+    tx.execute(
+        "INSERT INTO shinchoku_outbox (destination, external_id, is_metric, payload)
+         VALUES (?1, ?2, 0, json_set(?3, '$.external_id', ?2))",
+        params![destination, id, payload.to_string()],
+    )?;
+    Ok(true)
 }
 
 fn row_to_favourite(row: &rusqlite::Row<'_>) -> rusqlite::Result<FavouriteRecord> {

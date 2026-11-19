@@ -5,6 +5,7 @@ mod jimaku;
 mod mining;
 mod releases;
 mod shinchoku;
+mod shinchoku_episode;
 mod stream;
 mod trackers;
 
@@ -229,7 +230,17 @@ async fn main() -> anyhow::Result<()> {
                 .route("/api/settings", get(get_settings).put(put_settings))
                 .route("/api/shinchoku/test", post(shinchoku::test_connection))
                 .route("/api/shinchoku/playback", post(shinchoku::queue_playback))
+                .route(
+                    "/api/shinchoku/episode",
+                    post(shinchoku_episode::queue_episode),
+                )
+                .route("/api/vocabulary-coverage", get(shinchoku_episode::coverage))
                 .route("/api/shinchoku/statistics", get(shinchoku::statistics))
+                .route("/api/shinchoku/mined", get(shinchoku::mined_terms))
+                .route(
+                    "/api/shinchoku/mined/{action}",
+                    post(shinchoku::sync_mining),
+                )
                 .route("/api/mining/catalog", post(mining_catalog))
                 .route("/api/mining/latest", get(mining_latest_note))
                 .route("/api/mining/capture", post(mining_capture))

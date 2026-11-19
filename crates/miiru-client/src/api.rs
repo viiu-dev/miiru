@@ -754,3 +754,15 @@ pub async fn test_shinchoku(config: &miiru_shared::shinchoku::ShinchokuConfig) -
         .map_err(|error| error.to_string())?;
     Ok(parse_json_response::<ConnectedAccount>(response).await?.username)
 }
+
+pub async fn sync_mining_statistics(action: &str) -> Result<usize, String> {
+    #[derive(serde::Deserialize)]
+    struct SyncResult {
+        queued: usize,
+    }
+    let response = Request::post(&format!("/api/shinchoku/mined/{action}"))
+        .send()
+        .await
+        .map_err(|error| format!("Network error: {error}"))?;
+    Ok(parse_json_response::<SyncResult>(response).await?.queued)
+}
