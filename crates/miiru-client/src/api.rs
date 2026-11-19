@@ -739,3 +739,18 @@ pub async fn test_discord_connection() -> Result<DiscordStatusResponse, String> 
         .map_err(|e| format!("Network error: {e}"))?;
     parse_json_response(resp).await
 }
+
+pub async fn test_shinchoku(config: &miiru_shared::shinchoku::ShinchokuConfig) -> Result<String, String> {
+    #[derive(Deserialize)]
+    struct ConnectedAccount {
+        username: String,
+    }
+
+    let response = Request::post("/api/shinchoku/test")
+        .json(config)
+        .map_err(|error| error.to_string())?
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(parse_json_response::<ConnectedAccount>(response).await?.username)
+}

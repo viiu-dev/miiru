@@ -1,5 +1,6 @@
 mod binds;
 mod mining;
+mod shinchoku;
 
 use leptos::{html, prelude::*};
 use miiru_shared::{
@@ -27,6 +28,7 @@ pub enum SettingsTab {
     Mining,
     Atsumaru,
     Discord,
+    Shinchoku,
     Binds,
     Backup,
 }
@@ -36,8 +38,8 @@ pub fn SettingsPage(
     settings: RwSignal<AppSettings>,
     saved_settings: RwSignal<AppSettings>,
     #[prop(into)] is_active: Signal<bool>,
+    active_tab: RwSignal<SettingsTab>,
 ) -> impl IntoView {
-    let active_tab = RwSignal::new(SettingsTab::Themes);
     let saving = RwSignal::new(false);
     let save_banner = RwSignal::new(Option::<(bool, String)>::None);
     let import_input_ref = NodeRef::<html::Input>::new();
@@ -285,6 +287,15 @@ pub fn SettingsPage(
                             <IconUsers size=15 />
                             <span>"Atsumaru"</span>
                         </button>
+                        <button
+                            type="button"
+                            class=move || if active_tab.get() == SettingsTab::Shinchoku { "settings-tab active" } else { "settings-tab" }
+                            on:click=move |_| active_tab.set(SettingsTab::Shinchoku)
+                        >
+                            <IconRadio size=17 />
+                            <span>"Shinchoku"</span>
+                        </button>
+
                         <button
                             type="button"
                             class=move || if active_tab.get() == SettingsTab::Discord { "settings-tab active" } else { "settings-tab" }
@@ -1735,6 +1746,16 @@ pub fn SettingsPage(
                                 })}
                             </Show>
                         </section>
+                    </Show>
+
+                    <Show when=move || active_tab.get() == SettingsTab::Shinchoku>
+                        <shinchoku::ShinchokuSettings
+                            settings=settings
+                            saving=saving
+                            save=Callback::new(move |()| {
+                                persist_settings(settings.get_untracked(), "Shinchoku settings saved.");
+                            })
+                        />
                     </Show>
 
                     <Show when=move || active_tab.get() == SettingsTab::Discord>

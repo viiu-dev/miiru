@@ -80,6 +80,16 @@ The **Source** field contains a local Miiru link to the same torrent, file, and 
 
 **Episode statistics** lists subtitle word frequencies and i+1 candidates with seekable timestamps. Candidates use subtitle word segmentation and exact headword matching against the configured deck, so inflected forms can appear as unfamiliar words.
 
+## Shinchoku and Statistics
+
+In **Settings → Shinchoku**, enter your [Shinchoku](https://github.com/kouzan-org/shinchoku) server URL and account credentials. Choose **Test Connection**, then **Save Shinchoku Settings**. Use a Shinchoku version with the v1 telemetry API, finish account setup in Shinchoku, and use HTTPS for remote servers. Keep Miiru settings backups private because they include credentials.
+
+- **Send playback and mining telemetry** records active playback intervals, completed pauses, and the first successful capture of an Anki note with an identified term. Capturing the same note again updates its Miiru history. Playback events include a video identifier, filename, and position. Mining events include the captured term.
+- **Send the watch-time metric** adds elapsed Japanese watching hours to Shinchoku. Leave it off if another integration already tracks those sessions. Anki can continue supplying vocabulary and kanji totals.
+- **Statistics** displays Shinchoku’s Miiru activity for today and the last 30 days (UTC), top videos, and Japanese progress across connected sources. Use the learning curve’s metric and range controls to inspect individual dates.
+
+Both uploads are optional. Miiru queues completed events locally and retries delivery when Shinchoku is temporarily unavailable. Uploads start after you enable them. Intervals are attributed to their start date.
+
 ---
 
 ## Roadmap

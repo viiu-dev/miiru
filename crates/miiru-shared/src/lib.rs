@@ -2,6 +2,7 @@ pub mod binds;
 pub mod episode;
 
 pub mod mining;
+pub mod shinchoku;
 pub mod subtitles;
 pub mod theme;
 
@@ -449,6 +450,8 @@ pub struct AppSettings {
     pub atsumaru: AtsumaruConfig,
     #[serde(default)]
     pub discord: DiscordRpcConfig,
+    #[serde(default)]
+    pub shinchoku: shinchoku::ShinchokuConfig,
 }
 
 impl Default for AppSettings {
@@ -463,6 +466,7 @@ impl Default for AppSettings {
             binds: binds::Bindings::new(),
             atsumaru: AtsumaruConfig::default(),
             discord: DiscordRpcConfig::default(),
+            shinchoku: shinchoku::ShinchokuConfig::default(),
         }
     }
 }
@@ -2387,6 +2391,7 @@ mod tests {
             "mining": { "highlight_mined_words": true }
         }"#;
         let parsed: AppSettings = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.shinchoku, shinchoku::ShinchokuConfig::default());
         assert!(parsed.flaresolverr.auto_start);
         assert!(parsed.general.auto_hide_controls);
         assert_eq!(parsed.general.controls_hide_timeout_sec, 5);

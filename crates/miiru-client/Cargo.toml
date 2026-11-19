@@ -24,6 +24,9 @@ urlencoding = "2"
 version = "0.3"
 features = [
     "Window",
+    "Crypto",
+    "Navigator",
+    "Performance",
     "Document",
     "DocumentFragment",
     "Node",

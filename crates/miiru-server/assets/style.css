@@ -124,6 +124,23 @@ body {
     color: var(--on-accent);
 }
 
+@media (max-width: 620px) {
+    .navbar-inner {
+        padding-inline: 0.75rem;
+        flex-wrap: wrap;
+        gap: 0.4rem;
+    }
+
+    .nav-links {
+        flex-wrap: wrap;
+        gap: 0.25rem;
+    }
+
+    .nav-btn {
+        padding-inline: 0.55rem;
+    }
+}
+
 /* Main container */
 .main-shell {
     flex: 1;
@@ -2174,4 +2191,204 @@ body {
     font-weight: 700;
     letter-spacing: 0.25em;
     text-transform: uppercase;
+}
+
+/* Shinchoku statistics */
+.statistics,
+.statistics-card {
+    display: grid;
+    gap: 1rem;
+}
+
+.statistics-card {
+    gap: 0.65rem;
+    min-width: 0;
+}
+
+.statistics-header,
+.statistics-controls,
+.statistics-point {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 0.75rem 1.25rem;
+}
+
+.statistics-controls {
+    justify-content: flex-start;
+}
+
+.statistics-date {
+    margin: 0;
+    color: var(--text-sub);
+    font-size: 0.875rem;
+}
+
+.statistics-activity {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr);
+    gap: 1rem;
+    align-items: start;
+}
+
+.statistics-counts {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 8rem), 1fr));
+    gap: 0.6rem;
+    margin: 0;
+}
+
+.statistics-activity .statistics-counts {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.statistics-counts > div {
+    background: var(--bg-base);
+    border: 1px solid var(--surface-0);
+    border-radius: 7px;
+    padding: 0.65rem 0.75rem;
+}
+
+.statistics-counts dt {
+    color: var(--text-sub);
+    font-size: 0.82rem;
+}
+
+.statistics-counts dd,
+.statistics-progress strong {
+    margin: 0.15rem 0 0;
+    font-size: 1.3rem;
+    font-weight: 650;
+    font-variant-numeric: tabular-nums;
+}
+
+.statistics-progress {
+    display: grid;
+    gap: 0.2rem;
+    color: var(--text-sub);
+    font-size: 0.82rem;
+}
+
+.statistics-progress strong {
+    color: var(--accent);
+}
+
+.statistics-progress progress {
+    width: 100%;
+    accent-color: var(--accent);
+}
+
+.statistics-figure {
+    margin: 0;
+}
+
+.statistics-plot {
+    display: grid;
+    grid-template-columns: 4.5rem minmax(0, 1fr);
+    align-items: stretch;
+}
+
+.statistics-plot svg {
+    width: 100%;
+    height: clamp(8rem, 18vw, 14rem);
+}
+
+.statistics-gridline,
+.statistics-marker,
+.statistics-line {
+    vector-effect: non-scaling-stroke;
+}
+
+.statistics-gridline {
+    stroke: var(--surface-1);
+}
+
+.statistics-marker {
+    stroke: var(--text-sub);
+    stroke-dasharray: 3 4;
+}
+
+.statistics-line {
+    fill: none;
+    stroke: var(--accent);
+    stroke-width: 2.5;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+}
+
+.statistics-dot {
+    fill: var(--accent);
+}
+
+.statistics-axis,
+.statistics-axis-dates {
+    display: flex;
+    justify-content: space-between;
+    color: var(--text-sub);
+    font-size: 0.78rem;
+    font-variant-numeric: tabular-nums;
+}
+
+.statistics-axis {
+    flex-direction: column;
+}
+
+.statistics-axis-dates {
+    margin-left: 4.5rem;
+}
+
+.statistics-point {
+    justify-content: flex-start;
+    margin-top: 0.75rem;
+    font-size: 0.85rem;
+}
+
+.statistics-point label {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+}
+
+.statistics-point input {
+    min-width: 0;
+    accent-color: var(--accent);
+}
+
+.statistics-point output {
+    color: var(--text-sub);
+    font-variant-numeric: tabular-nums;
+}
+
+.statistics-table {
+    overflow-x: auto;
+}
+
+.statistics-table table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.85rem;
+}
+
+.statistics-table th,
+.statistics-table td {
+    padding: 0.45rem 0.65rem;
+    text-align: left;
+    border-bottom: 1px solid var(--surface-0);
+}
+
+.statistics-table tbody th {
+    font-weight: 500;
+    overflow-wrap: anywhere;
+}
+
+.statistics-table td {
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 720px) {
+    .statistics-activity {
+        grid-template-columns: minmax(0, 1fr);
+    }
 }
