@@ -24,7 +24,7 @@ crates/
 ```
 
 ### Key Design Decisions
-- **On-demand streaming**: When streaming user-provided magnet/torrent sources via `librqbit` (`only_files: Some(Vec::new())`) with a custom `EphemeralStreamStorage` backend, only pieces in the active player's lookahead window (or sought range) are fetched into a bounded RAM cache with temporary spill storage. Explicit local episode downloads use a separate library directory and remain available offline.
+- Miiru prioritizes the player's requested byte ranges and keeps the selected episode downloading into a bounded RAM cache with temporary spill storage between requests. Explicit local episode downloads use a separate library directory and remain available offline.
 - **Browser + Yomitan First**: Subtitles (`.srt`, `.vtt`, `.ass`/`.ssa`) are parsed into clean selectable DOM text (`<div class="miiru-subtitle-overlay">`) inside the fullscreen player container so Yomitan can scan Japanese text in both windowed and fullscreen playback, with optional **auto-pause on subtitle hover**, **blur-while-playing audio training**, and **auto-pause at cue end**.
 - **Server-Side Playback Tracking**: The client sends playback heartbeats (`POST /api/playback/heartbeat`) so the server knows what episode, position, playback speed, and state each client is currently studying.
 - **Future-Ready Boundaries**:

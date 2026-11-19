@@ -743,7 +743,13 @@ pub fn PlayerPage(
     let stream_url = Memo::new(move |_| {
         stream_info
             .get()
-            .map(|s| format!("/api/stream/{}/{}", s.torrent_id, selected_file_id.get()))
+            .map(|s| {
+                format!(
+                    "/api/stream/{}/{}?playback=true",
+                    s.torrent_id,
+                    selected_file_id.get()
+                )
+            })
             .unwrap_or_default()
     });
 
@@ -3399,7 +3405,7 @@ pub fn PlayerPage(
                                             view! {
                                                 <span class="badge badge-surface">{format!("{} peers", s.connected_peers)}</span>
                                                 <span class="badge badge-surface">{format!("{speed}/s")}</span>
-                                                <span class="badge badge-surface">{format!("{dl} buffered")}</span>
+                                                <span class="badge badge-surface">{format!("{dl} downloaded")}</span>
                                             }.into_any()
                                         }}
                                     </div>
@@ -3644,7 +3650,12 @@ pub fn PlayerPage(
                                 observe.run(ObservationEvent::Time);
                                 let _ = enforce_loop_and_silence_ff_cb.try_run(());
                             }
-                            on:playing=move |_| { normalize_audio.run(()); observe.run(ObservationEvent::Playing); record_playback.run(PlaybackEvent::Playing); }
+                            on:playing=move |_| {
+                                is_buffering.try_set(false);
+                                normalize_audio.run(());
+                                observe.run(ObservationEvent::Playing);
+                                record_playback.run(PlaybackEvent::Playing);
+                            }
                             on:seeking=move |_| { observe.run(ObservationEvent::Seeking); record_playback.run(PlaybackEvent::Waiting); }
                             on:seeked=move |_| { observe.run(ObservationEvent::Seeked); record_playback.run(PlaybackEvent::Playing); }
                             on:emptied=move |_| { observe.run(ObservationEvent::Reset); record_playback.run(PlaybackEvent::Finished); }
@@ -3698,7 +3709,17 @@ pub fn PlayerPage(
                         />
 
                         <Show when=move || is_buffering.get()>
-                            <div class="player-buffering-badge">"Buffering"</div>
+                            <div class="player-buffering-badge">
+                                {move || {
+                                    if stream_info.with(|info| info.as_ref().is_some_and(|info| {
+                                        info.state_label == "live" && info.connected_peers == 0
+                                    })) {
+                                        "Waiting for torrent peers"
+                                    } else {
+                                        "Buffering"
+                                    }
+                                }}
+                            </div>
                         </Show>
 
                         <div role="status" aria-live="polite">

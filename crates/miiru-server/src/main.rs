@@ -650,11 +650,23 @@ async fn stop_stream(
     }
 }
 
+#[derive(Deserialize)]
+struct StreamVideoQuery {
+    #[serde(default)]
+    playback: bool,
+}
+
 async fn stream_video(
     State(state): State<AppState>,
     Path((torrent_id, file_id)): Path<(usize, usize)>,
+    Query(query): Query<StreamVideoQuery>,
     headers: HeaderMap,
 ) -> Response {
+    if query.playback
+        && let Err(error) = state.streams.prioritize_playback(torrent_id, file_id).await
+    {
+        return json_error(StatusCode::BAD_GATEWAY, format!("{error:#}"));
+    }
     match state
         .streams
         .serve_http_range(torrent_id, file_id, &headers, &state.http, &state.data_dir)

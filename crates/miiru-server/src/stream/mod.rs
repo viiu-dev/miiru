@@ -3,7 +3,7 @@ pub mod storage;
 pub mod youtube;
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     io::SeekFrom,
     path::{Path, PathBuf},
     sync::{
@@ -294,9 +294,8 @@ impl StreamManager {
         preferred_file_id: Option<usize>,
     ) -> Result<ActiveStreamInfo> {
         let opts = AddTorrentOptions {
-            paused: false,
-            // Select NO files for background download so only pieces demanded by
-            // active HTTP FileStream reads/seeks are fetched from peers.
+            // Resolve metadata before connecting for pieces of the chosen episode.
+            paused: true,
             only_files: Some(Vec::new()),
             overwrite: true,
             ..Default::default()
@@ -309,13 +308,7 @@ impl StreamManager {
             .context("adding torrent for streaming")?;
 
         let handle = match resp {
-            AddTorrentResponse::Added(_, h) => h,
-            AddTorrentResponse::AlreadyManaged(_, h) => {
-                if h.is_paused() {
-                    self.session.unpause(&h).await.ok();
-                }
-                h
-            }
+            AddTorrentResponse::Added(_, h) | AddTorrentResponse::AlreadyManaged(_, h) => h,
             AddTorrentResponse::ListOnly(_) => bail!("unexpected list-only torrent response"),
         };
 
@@ -326,7 +319,21 @@ impl StreamManager {
             "The stream stopped while opening. Try opening the torrent again."
         );
         pending.remove(&handle.id());
+        let info = build_stream_info(&handle, preferred_file_id)?;
+        select_torrent_episode(&self.session, &handle, info.selected_file_id).await?;
+        if handle.is_paused() {
+            self.session.unpause(&handle).await?;
+        }
         build_stream_info(&handle, preferred_file_id)
+    }
+
+    pub async fn prioritize_playback(&self, torrent_id: usize, file: usize) -> Result<()> {
+        if torrent_id >= LOCAL_ID_START {
+            return Ok(());
+        }
+        let _pending = self.pending_stop.lock().await;
+        let handle = self.torrent_handle(torrent_id)?;
+        select_torrent_episode(&self.session, &handle, file).await
     }
 
     pub fn get_status(&self, torrent_id: usize) -> Result<ActiveStreamInfo> {
@@ -841,6 +848,30 @@ fn is_text_sub_codec(codec: &str) -> bool {
     )
 }
 
+async fn select_torrent_episode(
+    session: &Arc<Session>,
+    handle: &Arc<ManagedTorrent>,
+    file: usize,
+) -> Result<()> {
+    if handle.only_files().as_deref() == Some(&[file]) {
+        return Ok(());
+    }
+    let was_finished = handle.live().is_some() && handle.stats().finished;
+    // Browser byte ranges can close between reads. Keep requesting the chosen
+    // episode during the gaps so the torrent doesn't go idle or drop seeders.
+    session
+        .update_only_files(handle, &HashSet::from([file]))
+        .await
+        .context("prioritizing the playing episode")?;
+    if was_finished && !handle.stats().finished {
+        // Completion can disconnect the old peers just as the next file is selected.
+        // Start discovery again for the newly selected episode, retaining cached pieces.
+        session.pause(handle).await?;
+        session.unpause(handle).await?;
+    }
+    Ok(())
+}
+
 fn build_stream_info(
     handle: &Arc<ManagedTorrent>,
     preferred_file_id: Option<usize>,
@@ -875,6 +906,7 @@ fn build_stream_info(
     miiru_shared::sort_stream_files_for_playback(&mut files);
 
     let selected_file_id = preferred_file_id
+        .or_else(|| handle.only_files().and_then(|files| files.first().copied()))
         .filter(|fid| files.iter().any(|f| f.file_id == *fid))
         .unwrap_or_else(|| miiru_shared::select_initial_video_file(&files));
 
@@ -936,6 +968,120 @@ mod tests {
         assert_eq!(p2, PathBuf::from("/var/media/clip.mp4"));
 
         assert_eq!(parse_local_file_path("magnet:?xt=urn:btih:1234"), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn chosen_episode_downloads_without_an_open_range_request() -> Result<()> {
+        use librqbit::{
+            CreateTorrentOptions, ListenerOptions, create_torrent, spawn_utils::BlockingSpawner,
+        };
+
+        let folder = std::env::temp_dir().join(format!(
+            "miiru-prefetch-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        let release = folder.join("release");
+        std::fs::create_dir_all(&release)?;
+        let first = vec![11; 128 * 1024];
+        let second = vec![22; 128 * 1024];
+        std::fs::write(release.join("Episode - 01.mp4"), &first)?;
+        std::fs::write(release.join("Episode - 02.mp4"), &second)?;
+        let torrent = create_torrent(
+            &release,
+            CreateTorrentOptions {
+                piece_length: Some(16 * 1024),
+                ..Default::default()
+            },
+            &BlockingSpawner::new(1),
+        )
+        .await?;
+        let seeder = Session::new_with_opts(
+            folder.clone(),
+            SessionOptions {
+                dht: None,
+                listen: Some(ListenerOptions {
+                    listen_addr: "127.0.0.1:0".parse()?,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let seed = seeder
+            .add_torrent(
+                AddTorrent::from_bytes(torrent.as_bytes()?),
+                Some(AddTorrentOptions {
+                    output_folder: Some(torrent.output_folder.to_string_lossy().into_owned()),
+                    overwrite: true,
+                    ..Default::default()
+                }),
+            )
+            .await?
+            .into_handle()
+            .context("starting the test seeder")?;
+        tokio::time::timeout(Duration::from_secs(8), seed.wait_until_completed())
+            .await
+            .with_context(|| {
+                format!(
+                    "seed must already have the fixture data. Seeder: {:?}, downloader: {:?}",
+                    seed.stats(),
+                    "not started"
+                )
+            })??;
+
+        let client = Session::new_with_opts(
+            folder.join("client"),
+            SessionOptions {
+                dht: None,
+                default_storage_factory: Some(
+                    EphemeralStreamStorageFactory::new(32, folder.join("spill")).boxed(),
+                ),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let download = client
+            .add_torrent(
+                AddTorrent::from_bytes(torrent.as_bytes()?),
+                Some(AddTorrentOptions {
+                    paused: true,
+                    only_files: Some(Vec::new()),
+                    initial_peers: Some(vec![
+                        seeder.listen_addr().context("test peer address missing")?,
+                    ]),
+                    ..Default::default()
+                }),
+            )
+            .await?
+            .into_handle()
+            .context("adding the test torrent")?;
+        download.wait_until_initialized().await?;
+        let info = build_stream_info(&download, None)?;
+        let first_id = info.files[0].file_id;
+        let second_id = info.files[1].file_id;
+
+        select_torrent_episode(&client, &download, second_id).await?;
+        client.unpause(&download).await?;
+        tokio::time::timeout(Duration::from_secs(8), download.wait_until_completed()).await.with_context(|| format!("second episode should download without a reader. Seeder: {:?}, downloader: {:?}", seed.stats(), download.stats()))??;
+        let progress = download.stats().file_progress;
+        assert_eq!(progress[second_id], second.len() as u64);
+        assert_eq!(progress[first_id], 0);
+
+        select_torrent_episode(&client, &download, first_id).await?;
+        tokio::time::timeout(Duration::from_secs(8), download.wait_until_completed()).await.with_context(|| format!("switching should download the first episode without a reader. Seeder: {:?}, downloader: {:?}", seed.stats(), download.stats()))??;
+        assert_eq!(download.stats().file_progress[first_id], first.len() as u64);
+        assert_eq!(
+            build_stream_info(&download, None)?.selected_file_id,
+            first_id
+        );
+
+        client.stop().await;
+        seeder.stop().await;
+        std::fs::remove_dir_all(&folder)?;
+        Ok(())
     }
 
     #[tokio::test]
