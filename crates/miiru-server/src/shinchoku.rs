@@ -1,4 +1,7 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, LazyLock},
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result, bail};
 use axum::{
@@ -66,23 +69,195 @@ pub fn validate_settings(config: &ShinchokuConfig) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone)]
+struct Credentials {
+    sign_in: String,
+    log_key: Option<[u8; 32]>,
+    encrypt: bool,
+    protected: bool,
+}
+
+struct CachedCredentials {
+    destination: String,
+    fingerprint: ring::digest::Digest,
+    loaded: Instant,
+    credentials: Credentials,
+}
+
+static CREDENTIALS: LazyLock<tokio::sync::Mutex<Option<CachedCredentials>>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(None));
+
+#[derive(Deserialize)]
+struct LoginMode {
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    salt: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct WrappedKey {
+    salt: String,
+    nonce: String,
+    ciphertext: String,
+    enabled: bool,
+}
+
+fn account_key(password: &str, salt: &str) -> Result<(String, [u8; 32])> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use ring::{hmac, pbkdf2};
+    use std::{fmt::Write, num::NonZeroU32};
+    let salt = STANDARD.decode(salt)?;
+    anyhow::ensure!(salt.len() == 16, "Invalid Shinchoku account salt");
+    let mut root = [0; 32];
+    pbkdf2::derive(
+        pbkdf2::PBKDF2_HMAC_SHA256,
+        NonZeroU32::new(600_000).unwrap(),
+        &salt,
+        password.as_bytes(),
+        &mut root,
+    );
+    let key = hmac::Key::new(hmac::HMAC_SHA256, &root);
+    let auth = hmac::sign(&key, b"shinchoku-sign-in-v1");
+    let wrapping = hmac::sign(&key, b"shinchoku-key-wrapping-v1");
+    let mut sign_in = String::from("sk1.");
+    for byte in auth.as_ref() {
+        write!(&mut sign_in, "{byte:02x}")?;
+    }
+    Ok((sign_in, wrapping.as_ref().try_into()?))
+}
+
+fn unwrap_account_key(value: &WrappedKey, salt: &str, wrapping: &[u8; 32]) -> Result<[u8; 32]> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use ring::aead;
+    anyhow::ensure!(value.salt == salt, "Shinchoku account credentials changed");
+    let nonce = aead::Nonce::try_assume_unique_for_key(&STANDARD.decode(&value.nonce)?)
+        .map_err(|_| anyhow::anyhow!("Invalid Shinchoku log key nonce"))?;
+    let mut data = STANDARD.decode(&value.ciphertext)?;
+    anyhow::ensure!(data.len() == 48, "Invalid Shinchoku wrapped log key");
+    let key = aead::UnboundKey::new(&aead::AES_256_GCM, wrapping)
+        .map_err(|_| anyhow::anyhow!("Could not initialize Shinchoku log encryption"))?;
+    let clear = aead::LessSafeKey::new(key)
+        .open_in_place(
+            nonce,
+            aead::Aad::from(format!("shinchoku-log-key-v1:{salt}")),
+            &mut data,
+        )
+        .map_err(|_| anyhow::anyhow!("Could not open the Shinchoku log key"))?;
+    Ok(clear.try_into()?)
+}
+
 struct Connection<'a> {
     http: &'a reqwest::Client,
     base: Url,
-    config: &'a ShinchokuConfig,
+    username: &'a str,
+    credentials: Credentials,
 }
 
 impl<'a> Connection<'a> {
-    fn new(http: &'a reqwest::Client, config: &'a ShinchokuConfig) -> Result<Self> {
+    async fn new(http: &'a reqwest::Client, config: &'a ShinchokuConfig) -> Result<Self> {
         validate_settings(config)?;
         if !config.is_configured() {
             bail!("Connect an account in Settings → Shinchoku to view statistics.");
         }
+        let base = base_url(&config.url)?;
+        let destination = config.destination();
+        let fingerprint = ring::digest::digest(&ring::digest::SHA256, config.password.as_bytes());
+        let mut cache = CREDENTIALS.lock().await;
+        let previous = cache
+            .as_ref()
+            .filter(|entry| entry.destination == destination);
+        let pin = previous.is_some_and(|entry| entry.credentials.protected);
+        let credentials = if let Some(entry) = previous.filter(|entry| {
+            entry.loaded.elapsed() < Duration::from_secs(15)
+                && entry.fingerprint.as_ref() == fingerprint.as_ref()
+        }) {
+            entry.credentials.clone()
+        } else {
+            let credentials = Self::discover(http, &base, config, pin).await?;
+            *cache = Some(CachedCredentials {
+                destination,
+                fingerprint,
+                loaded: Instant::now(),
+                credentials: credentials.clone(),
+            });
+            credentials
+        };
         Ok(Self {
             http,
-            base: base_url(&config.url)?,
-            config,
+            base,
+            username: config.username.trim(),
+            credentials,
         })
+    }
+
+    async fn discover(
+        http: &reqwest::Client,
+        base: &Url,
+        config: &ShinchokuConfig,
+        protected: bool,
+    ) -> Result<Credentials> {
+        let username = config.username.trim();
+        let response = http
+            .get(Self::url(base, "credentials", &[("username", username)]))
+            .send()
+            .await?;
+        let salt = if response.status() == StatusCode::NOT_FOUND {
+            None
+        } else {
+            response.error_for_status()?.json::<LoginMode>().await?.salt
+        };
+        if let Some(salt) = salt {
+            let password = config.password.clone();
+            let derive_salt = salt.clone();
+            let (sign_in, wrapping) =
+                tokio::task::spawn_blocking(move || account_key(&password, &derive_salt)).await??;
+            let wrapped = http
+                .get(Self::url(base, "credentials/unlock", &[]))
+                .basic_auth(username, Some(&sign_in))
+                .send()
+                .await?
+                .error_for_status()?
+                .json::<WrappedKey>()
+                .await?;
+            return Ok(Credentials {
+                sign_in,
+                log_key: Some(unwrap_account_key(&wrapped, &salt, &wrapping)?),
+                encrypt: wrapped.enabled,
+                protected: true,
+            });
+        }
+        anyhow::ensure!(
+            !protected,
+            "Shinchoku no longer advertises password-based sign-in for this account."
+        );
+        let sign_in = config.password.clone();
+        let profile = http
+            .get(Self::url(base, "me", &[]))
+            .basic_auth(username, Some(&sign_in))
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Profile>()
+            .await?;
+        Ok(Credentials {
+            sign_in,
+            log_key: if profile.private_logs_enabled {
+                encryption_key()?
+            } else {
+                None
+            },
+            encrypt: profile.private_logs_enabled,
+            protected: false,
+        })
+    }
+
+    fn url(base: &Url, endpoint: &str, query: &[(&str, &str)]) -> Url {
+        let mut url = base.clone();
+        let path = format!("{}/api/v1/{endpoint}", url.path().trim_end_matches('/'));
+        url.set_path(&path);
+        if !query.is_empty() {
+            url.query_pairs_mut().extend_pairs(query.iter().copied());
+        }
+        url
     }
 
     fn request(
@@ -91,15 +266,9 @@ impl<'a> Connection<'a> {
         endpoint: &str,
         query: &[(&str, &str)],
     ) -> reqwest::RequestBuilder {
-        let mut url = self.base.clone();
-        let path = format!("{}/api/v1/{endpoint}", url.path().trim_end_matches('/'));
-        url.set_path(&path);
-        if !query.is_empty() {
-            url.query_pairs_mut().extend_pairs(query.iter().copied());
-        }
         self.http
-            .request(method, url)
-            .basic_auth(self.config.username.trim(), Some(&self.config.password))
+            .request(method, Self::url(&self.base, endpoint, query))
+            .basic_auth(self.username, Some(&self.credentials.sign_in))
     }
 
     async fn get<T: DeserializeOwned>(&self, endpoint: &str, query: &[(&str, &str)]) -> Result<T> {
@@ -139,7 +308,7 @@ pub async fn test_connection(
     State(state): State<AppState>,
     Json(config): Json<ShinchokuConfig>,
 ) -> Response {
-    let connection = match Connection::new(&state.shinchoku_http, &config) {
+    let connection = match Connection::new(&state.shinchoku_http, &config).await {
         Ok(connection) => connection,
         Err(error) => return json_error(StatusCode::BAD_REQUEST, error),
     };
@@ -148,10 +317,10 @@ pub async fn test_connection(
             StatusCode::FORBIDDEN,
             "Finish setting up the account in Shinchoku first.",
         ),
-        Ok(profile) if profile.private_logs_enabled && !matches!(encryption_key(), Ok(Some(_))) => {
+        Ok(profile) if profile.private_logs_enabled && connection.credentials.log_key.is_none() => {
             json_error(
                 StatusCode::CONFLICT,
-                "Set SHINCHOKU_PRIVATE_KEY and restart Miiru before uploading to this private account.",
+                "Finish setting up password-based encryption in Shinchoku Settings → Data.",
             )
         }
         Ok(profile) => match connection
@@ -191,7 +360,7 @@ pub async fn statistics(
         Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, error),
     };
     let config = &settings.shinchoku;
-    let connection = match Connection::new(&state.shinchoku_http, config) {
+    let connection = match Connection::new(&state.shinchoku_http, config).await {
         Ok(connection) => connection,
         Err(error) => return json_error(StatusCode::BAD_REQUEST, error),
     };
@@ -273,7 +442,7 @@ pub async fn report(
         Ok(value) => value,
         Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, error),
     };
-    let connection = match Connection::new(&state.shinchoku_http, &settings.shinchoku) {
+    let connection = match Connection::new(&state.shinchoku_http, &settings.shinchoku).await {
         Ok(value) => value,
         Err(error) => return json_error(StatusCode::BAD_REQUEST, error),
     };
@@ -311,7 +480,7 @@ pub async fn mined_terms(
         Ok(value) => value,
         Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, error),
     };
-    let connection = match Connection::new(&state.shinchoku_http, &settings.shinchoku) {
+    let connection = match Connection::new(&state.shinchoku_http, &settings.shinchoku).await {
         Ok(value) => value,
         Err(error) => return json_error(StatusCode::BAD_REQUEST, error),
     };
@@ -592,13 +761,6 @@ fn private_upload(key: &[u8; 32], kind: &str, payload: &str, destination: &str) 
 }
 
 pub async fn deliver(db: Arc<Database>, http: reqwest::Client) {
-    let private_key = match encryption_key() {
-        Ok(key) => key,
-        Err(error) => {
-            tracing::error!(%error, "Shinchoku uploads paused");
-            return;
-        }
-    };
     let mut blocked_credentials = None;
     let mut legacy_destination = None;
     loop {
@@ -607,14 +769,13 @@ pub async fn deliver(db: Arc<Database>, http: reqwest::Client) {
             &http,
             &mut blocked_credentials,
             &mut legacy_destination,
-            private_key.as_ref(),
         )
         .await
         {
             Ok(wait) => wait,
             Err(error) => {
                 tracing::warn!("Shinchoku queue error: {error}");
-                POLL_INTERVAL
+                Duration::from_secs(15)
             }
         };
         if !wait.is_zero() {
@@ -635,7 +796,6 @@ async fn deliver_next(
     http: &reqwest::Client,
     blocked_credentials: &mut Option<ShinchokuConfig>,
     legacy_destination: &mut Option<String>,
-    private_key: Option<&[u8; 32]>,
 ) -> Result<Duration> {
     let config = db.get_settings(None)?.shinchoku;
     if !config.is_configured() || !(config.send_telemetry || config.send_watch_time) {
@@ -652,7 +812,28 @@ async fn deliver_next(
     if entries.is_empty() {
         return Ok(POLL_INTERVAL);
     }
-    let connection = Connection::new(http, &config)?;
+    let connection = match Connection::new(http, &config).await {
+        Ok(connection) => connection,
+        Err(error) => {
+            if error.downcast_ref::<reqwest::Error>().is_some_and(|error| {
+                matches!(
+                    error.status(),
+                    Some(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+                )
+            }) {
+                *blocked_credentials = Some(config);
+            }
+            return Err(error);
+        }
+    };
+    let private_key =
+        if connection.credentials.encrypt {
+            Some(connection.credentials.log_key.as_ref().context(
+                "Finish setting up password-based encryption in Shinchoku Settings → Data",
+            )?)
+        } else {
+            None
+        };
     let mut uploads = Vec::with_capacity(entries.len());
     for entry in &entries {
         let kind = if entry.is_metric {
@@ -699,7 +880,12 @@ async fn deliver_next(
             return Ok(Duration::ZERO);
         }
         if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
-            *blocked_credentials = Some(config.clone());
+            if let Some(entry) = CREDENTIALS.lock().await.as_mut() {
+                entry.loaded = Instant::now() - Duration::from_secs(15);
+            }
+            if status == StatusCode::FORBIDDEN {
+                *blocked_credentials = Some(config.clone());
+            }
             tracing::warn!("Shinchoku upload refused; check credentials and account setup");
             return Ok(POLL_INTERVAL);
         }
@@ -748,6 +934,23 @@ async fn deliver_next(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn derives_the_interoperable_account_credential() {
+        let (credential, wrapping) =
+            account_key("fixture password 日本語", "AAECAwQFBgcICQoLDA0ODw==").unwrap();
+        assert_eq!(
+            credential,
+            "sk1.166af7075aabed68c89ce6fb0ea5bc3f2110a0cfd57ae27b455ec75e885270d8"
+        );
+        let expected = [
+            0x9b, 0x3f, 0x1c, 0x89, 0x98, 0xbf, 0x0e, 0xba, 0x65, 0x26, 0xbe, 0xa9, 0x5e, 0x0b,
+            0xb9, 0xb0, 0x40, 0xf2, 0x88, 0x55, 0xa3, 0x71, 0x22, 0x6e, 0x83, 0x8e, 0x90, 0x33,
+            0xb6, 0x28, 0xb1, 0xb9,
+        ];
+        assert_eq!(wrapping, expected);
+        assert!(serde_json::from_str::<LoginMode>("{}").is_err());
+    }
 
     fn config() -> ShinchokuConfig {
         ShinchokuConfig {

@@ -127,4 +127,4 @@ Both uploads are optional. Miiru queues completed events locally and retries del
 - [ ] Per-user theme, source configuration, Jimaku API key, and cross-device playback resume sync
 - [ ] Optional browser-compatible remuxing/transcoding fallback for unsupported codecs (e.g. HEVC / 10-bit MKV)
 
-For a Shinchoku account with **Encrypt new logs** enabled, set `SHINCHOKU_PRIVATE_KEY` in the Miiru server's environment to the 64-character key from Shinchoku's **Private logs** page and restart Miiru. Miiru sends ciphertext only while the key is configured. Remove the environment variable and restart Miiru before returning to regular uploads. Keep this key separate from your Shinchoku password.
+Enable **Encrypt new logs** in Shinchoku under **Settings → Data**, then enter the same account password in Miiru's Shinchoku settings. Miiru encrypts new metric and telemetry uploads on the Miiru host while the setting is on. Existing logs keep their original format. View encrypted entries in Shinchoku's **Learning data**. Server-generated reports and search use readable entries.
