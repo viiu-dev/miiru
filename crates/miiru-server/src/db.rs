@@ -5,6 +5,7 @@ use miiru_shared::{
     clean_anime_title, default_trackers, normalize_anime_group_key, subtitles::SubtitleTrack,
     AppSettings, BookmarkedCueRecord, CreateBookmarkRequest, FavouriteRecord, MinedWordRecord,
     PlaybackHeartbeat, TrackerConfig, UpsertFavouriteRequest, WatchSessionRecord,
+    shinchoku::ShinchokuConfig,
 };
 use parking_lot::Mutex;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -15,6 +16,13 @@ pub const DEFAULT_USER_ID: &str = "local-default";
 /// Designed with `user_id` scoping so authentication/accounts can be added cleanly later.
 pub struct Database {
     conn: Mutex<Connection>,
+}
+
+pub struct ShinchokuEntry {
+    pub id: i64,
+    pub is_metric: bool,
+    pub payload: String,
+    pub attempts: u32,
 }
 
 impl Database {
@@ -114,6 +122,19 @@ impl Database {
                 UNIQUE(user_id, note_id)
             );
             CREATE INDEX IF NOT EXISTS idx_mined_words_anime ON mined_words (user_id, anime_key);
+
+            CREATE TABLE IF NOT EXISTS shinchoku_outbox (
+                id INTEGER PRIMARY KEY,
+                destination TEXT NOT NULL,
+                external_id TEXT NOT NULL,
+                is_metric INTEGER NOT NULL,
+                payload TEXT NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                retry_at INTEGER NOT NULL DEFAULT 0,
+                UNIQUE(destination, external_id, is_metric)
+            );
+            CREATE INDEX IF NOT EXISTS idx_shinchoku_due
+                ON shinchoku_outbox (destination, retry_at, id);
 
             CREATE TABLE IF NOT EXISTS bookmarked_cues (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -602,14 +623,26 @@ impl Database {
         reading: Option<&str>,
         sentence: &str,
         timestamp_ms: u64,
+        shinchoku: Option<&ShinchokuConfig>,
     ) -> Result<MinedWordRecord> {
         let uid = user_id.unwrap_or(DEFAULT_USER_ID);
-        let conn = self.conn.lock();
-        let display_title = get_cached_metadata_with_conn(&conn, anime_key)?
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let shinchoku = shinchoku.filter(|config| config.send_telemetry && config.is_configured());
+        let first_capture = if shinchoku.is_some() {
+            !tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM mined_words WHERE user_id = ?1 AND note_id = ?2)",
+                params![uid, note_id as i64],
+                |row| row.get::<_, bool>(0),
+            )?
+        } else {
+            false
+        };
+        let display_title = get_cached_metadata_with_conn(&tx, anime_key)?
             .map(|(t, _)| t)
             .unwrap_or_else(|| anime_title.to_string());
 
-        conn.execute(
+        tx.execute(
             r#"
             INSERT INTO mined_words (
                 user_id, anime_key, anime_title, info_hash, file_id, file_name,
@@ -643,7 +676,7 @@ impl Database {
             ],
         )?;
 
-        let rec = conn.query_row(
+        let rec = tx.query_row(
             r#"
             SELECT id, anime_key, anime_title, info_hash, file_id, file_name,
                    episode_number, note_id, word, reading, sentence, timestamp_ms, created_at
@@ -653,7 +686,98 @@ impl Database {
             params![uid, note_id as i64],
             row_to_mined_word,
         )?;
+        if let Some(config) = shinchoku
+            && first_capture
+            && let Some(payload) = crate::shinchoku::mined_payload(&rec)
+        {
+            tx.execute(
+                "INSERT INTO shinchoku_outbox (destination, external_id, is_metric, payload)
+                 SELECT ?1, event_id, 0, json_set(?2, '$.external_id', event_id)
+                 FROM (SELECT 'mine-' || lower(hex(randomblob(16))) AS event_id LIMIT 1)",
+                params![config.destination(), payload.to_string()],
+            )?;
+        }
+        tx.commit()?;
         Ok(rec)
+    }
+
+    pub fn queue_shinchoku(
+        &self,
+        config: &ShinchokuConfig,
+        external_id: &str,
+        entries: &[(bool, serde_json::Value)],
+    ) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let destination = config.destination();
+        for (is_metric, payload) in entries {
+            tx.execute(
+                "INSERT INTO shinchoku_outbox (destination, external_id, is_metric, payload)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(destination, external_id, is_metric) DO NOTHING",
+                params![destination, external_id, is_metric, payload.to_string()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn next_shinchoku(&self, config: &ShinchokuConfig) -> Result<Option<ShinchokuEntry>> {
+        Ok(self
+            .conn
+            .lock()
+            .query_row(
+                "SELECT id, is_metric, payload, attempts FROM shinchoku_outbox
+             WHERE destination = ?1 AND retry_at <= unixepoch()
+               AND ((is_metric = 1 AND ?2) OR (is_metric = 0 AND ?3))
+             ORDER BY retry_at, id LIMIT 1",
+                params![
+                    config.destination(),
+                    config.send_watch_time,
+                    config.send_telemetry
+                ],
+                |row| {
+                    Ok(ShinchokuEntry {
+                        id: row.get(0)?,
+                        is_metric: row.get(1)?,
+                        payload: row.get(2)?,
+                        attempts: row.get(3)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn pending_shinchoku(&self, config: &ShinchokuConfig) -> Result<u64> {
+        Ok(self.conn.lock().query_row(
+            "SELECT count(*) FROM shinchoku_outbox WHERE destination = ?1
+               AND ((is_metric = 1 AND ?2) OR (is_metric = 0 AND ?3))",
+            params![
+                config.destination(),
+                config.send_watch_time,
+                config.send_telemetry
+            ],
+            |row| row.get::<_, i64>(0),
+        )? as u64)
+    }
+
+    pub fn finish_shinchoku(&self, id: i64) -> Result<()> {
+        self.conn
+            .lock()
+            .execute("DELETE FROM shinchoku_outbox WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    pub fn retry_shinchoku(&self, id: i64, attempts: u32, retry_after: i64) -> Result<()> {
+        let delay = (2_i64.pow(attempts.min(8) + 1)).max(retry_after.clamp(0, 86_400));
+        self.conn.lock().execute(
+            "UPDATE shinchoku_outbox SET attempts = attempts + 1, retry_at = unixepoch() + ?2 WHERE id = ?1",
+            params![id, delay],
+        )?;
+        Ok(())
     }
 
     pub fn list_mined_words(
@@ -1230,6 +1354,7 @@ mod tests {
                 Some("れんしゅう"),
                 "日本語の練習をする！",
                 42_000,
+                None,
             )
             .unwrap();
         let rec2 = db
@@ -1246,6 +1371,7 @@ mod tests {
                 Some("きんちょう"),
                 "すごく緊張している。",
                 95_000,
+                None,
             )
             .unwrap();
         assert_eq!(rec1.word, "練習");

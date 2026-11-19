@@ -11,7 +11,8 @@ use miiru_shared::{
 use pages::{
     home::{HomePage, PlayerLaunchState},
     player::PlayerPage,
-    settings::SettingsPage,
+    settings::{SettingsPage, SettingsTab},
+    statistics::StatisticsPage,
 };
 use wasm_bindgen::prelude::*;
 
@@ -20,6 +21,7 @@ enum ActiveRoute {
     Home,
     Player,
     Settings,
+    Statistics,
 }
 
 #[component]
@@ -34,6 +36,7 @@ fn App() -> impl IntoView {
     let launch_state = RwSignal::new(Option::<PlayerLaunchState>::None);
     let launch_nonce = RwSignal::new(0u64);
     let pending_route = RwSignal::new(Option::<ActiveRoute>::None);
+    let settings_tab = RwSignal::new(SettingsTab::Themes);
     let modal_saving = RwSignal::new(false);
     let modal_error = RwSignal::new(Option::<String>::None);
 
@@ -192,6 +195,14 @@ fn App() -> impl IntoView {
 
                         <button
                             type="button"
+                            class=move || if route.get() == ActiveRoute::Statistics { "nav-btn active" } else { "nav-btn" }
+                            on:click=move |_| navigate_to(ActiveRoute::Statistics)
+                        >
+                            <span>"Statistics"</span>
+                        </button>
+
+                        <button
+                            type="button"
                             class=move || if route.get() == ActiveRoute::Settings { "nav-btn active" } else { "nav-btn" }
                             on:click=move |_| navigate_to(ActiveRoute::Settings)
                         >
@@ -238,16 +249,28 @@ fn App() -> impl IntoView {
                                 mined_words=mined_words
                                 bookmarks=bookmarks
                                 on_back_home=on_back_home
+                                shortcuts_enabled=Signal::derive(move || route.get() != ActiveRoute::Statistics)
                             />
                         </div>
                     }
                 />
+
+                <Show when=move || route.get() == ActiveRoute::Statistics>
+                    <StatisticsPage
+                        configured=Signal::derive(move || saved_settings.with(|settings| settings.shinchoku.is_configured()))
+                        on_configure=Callback::new(move |()| {
+                            settings_tab.set(SettingsTab::Shinchoku);
+                            navigate_to(ActiveRoute::Settings);
+                        })
+                    />
+                </Show>
 
                 <div style:display=move || if route.get() == ActiveRoute::Settings { "block" } else { "none" }>
                     <SettingsPage
                         settings=settings
                         saved_settings=saved_settings
                         is_active=Signal::derive(move || route.get() == ActiveRoute::Settings)
+                        active_tab=settings_tab
                     />
                 </div>
             </main>

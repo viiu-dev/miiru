@@ -4,6 +4,7 @@ mod episode;
 mod jimaku;
 mod mining;
 mod releases;
+mod shinchoku;
 mod stream;
 mod trackers;
 
@@ -40,6 +41,7 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 struct AppState {
     db: Arc<Database>,
     http: reqwest::Client,
+    shinchoku_http: reqwest::Client,
     flaresolverr: FlareSolverrClient,
     flaresolverr_mgr: FlareSolverrProcessManager,
     jimaku: JimakuClient,
@@ -134,6 +136,7 @@ async fn main() -> anyhow::Result<()> {
     let state = AppState {
         db,
         http: http.clone(),
+        shinchoku_http: shinchoku::client()?,
         flaresolverr: FlareSolverrClient::with_data_dir(http.clone(), data_dir.clone()),
         flaresolverr_mgr,
         jimaku: JimakuClient::new(http),
@@ -146,6 +149,7 @@ async fn main() -> anyhow::Result<()> {
     };
 
     tokio::spawn(releases::monitor(state.clone()));
+    tokio::spawn(shinchoku::deliver(state.db.clone(), state.shinchoku_http.clone()));
 
     let pkg_dir = assets_dir.join("pkg");
 
@@ -223,6 +227,9 @@ async fn main() -> anyhow::Result<()> {
                     get(episode::chapters),
                 )
                 .route("/api/settings", get(get_settings).put(put_settings))
+                .route("/api/shinchoku/test", post(shinchoku::test_connection))
+                .route("/api/shinchoku/playback", post(shinchoku::queue_playback))
+                .route("/api/shinchoku/statistics", get(shinchoku::statistics))
                 .route("/api/mining/catalog", post(mining_catalog))
                 .route("/api/mining/latest", get(mining_latest_note))
                 .route("/api/mining/capture", post(mining_capture))
@@ -306,6 +313,9 @@ async fn put_settings(
     State(state): State<AppState>,
     Json(payload): Json<AppSettings>,
 ) -> Response {
+    if let Err(error) = shinchoku::validate_settings(&payload.shinchoku) {
+        return json_error(StatusCode::BAD_REQUEST, error);
+    }
     state
         .streams
         .update_cache_mb(payload.general.stream_cache_mb);

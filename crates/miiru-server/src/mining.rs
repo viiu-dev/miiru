@@ -241,7 +241,7 @@ pub async fn update_latest(
         anki.update_fields(note_id, fields).await?;
     }
 
-    let (word, reading) = extract_word_and_reading_from_note(
+    let (word, reading, identified_term) = extract_word_and_reading_from_note(
         req.word.as_deref(),
         &latest_note_snapshot.fields,
         config,
@@ -306,6 +306,7 @@ pub async fn update_latest(
         reading.as_deref(),
         req.sentence.trim(),
         req.screenshot_ms,
+        identified_term.then_some(&settings.shinchoku),
     ) {
         Ok(rec) => Some(rec),
         Err(err) => {
@@ -593,7 +594,7 @@ fn extract_word_and_reading_from_note(
     settings: &MiningSettings,
     sentence: &str,
     note_id: u64,
-) -> (String, Option<String>) {
+) -> (String, Option<String>, bool) {
     let mut word = req_word
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -645,6 +646,7 @@ fn extract_word_and_reading_from_note(
         }
     }
 
+    let identified_term = word.is_some();
     if word.is_none() {
         let excluded: BTreeSet<&str> = [
             MiningField::Sentence,
@@ -731,7 +733,7 @@ fn extract_word_and_reading_from_note(
         reading = None;
     }
 
-    (final_word, reading)
+    (final_word, reading, identified_term)
 }
 
 const PRIMARY_DEF_CANDIDATES: &[&str] = &[
@@ -1144,7 +1146,7 @@ pub async fn deck_words(http: &reqwest::Client, settings: &AppSettings) -> Resul
             let Some(cards) = cards_by_note.get(&note.id) else {
                 continue;
             };
-            let (word, _) =
+            let (word, _, _) =
                 extract_word_and_reading_from_note(None, &note.fields, config, "", note.id);
             let word = word.trim();
             if !is_valid_known_word(word) {
@@ -1653,6 +1655,7 @@ pub async fn steal_card(
         card.reading.as_deref(),
         card.sentence.trim(),
         card.timestamp_ms,
+        (!already_in_deck).then_some(&settings.shinchoku),
     ) {
         Ok(rec) => Some(rec),
         Err(err) => {

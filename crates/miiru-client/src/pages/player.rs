@@ -2,6 +2,7 @@ mod analysis;
 mod downloads;
 mod notice;
 mod pip;
+mod telemetry;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -321,6 +322,7 @@ pub fn PlayerPage(
     mined_words: RwSignal<Vec<MinedWordRecord>>,
     bookmarks: RwSignal<Vec<BookmarkedCueRecord>>,
     on_back_home: Callback<()>,
+    shortcuts_enabled: Signal<bool>,
 ) -> impl IntoView {
     let stage_ref = NodeRef::<html::Div>::new();
     let video_ref = NodeRef::<html::Video>::new();
@@ -748,6 +750,22 @@ pub fn PlayerPage(
             .and_then(|s| s.files.into_iter().find(|f| f.file_id == fid).map(|f| f.name))
             .unwrap_or_else(|| "video".to_string())
     });
+
+    let telemetry_resource = Memo::new(move |_| {
+        let file_id = selected_file_id.get();
+        let file_name = active_file_name.get();
+        stream_info.with(|info| {
+            let stream = info.as_ref()?;
+            Some(miiru_shared::shinchoku::ActivityResource::video(
+                &stream.info_hash,
+                file_id,
+                &file_name,
+                0,
+            ))
+        })
+    });
+    let record_playback = telemetry::record_playback(saved_settings, telemetry_resource, video_ref);
+    use telemetry::PlaybackEvent;
 
     let active_cues = Memo::new(move |_| -> Vec<SubtitleCue> {
         if !subtitles_enabled.get() {
@@ -2861,6 +2879,9 @@ pub fn PlayerPage(
     // Global window keydown listener (capture phase) & document fullscreenchange listener
     if let Some(win) = web_sys::window() {
         let key_cb = Closure::wrap(Box::new(move |ev: web_sys::KeyboardEvent| {
+            if shortcuts_enabled.try_get_untracked() != Some(true) {
+                return;
+            }
             if ev.is_composing() || download_open.get_untracked() || wt_modal_open.get_untracked() {
                 if ev.key() == "Escape" {
                     if download_open.get_untracked() {
@@ -3576,7 +3597,12 @@ pub fn PlayerPage(
                             on:timeupdate=move |_| {
                                 let _ = enforce_loop_and_silence_ff_cb.try_run(());
                             }
+                            on:playing=move |_| record_playback.run(PlaybackEvent::Playing)
+                            on:seeking=move |_| record_playback.run(PlaybackEvent::Waiting)
+                            on:seeked=move |_| record_playback.run(PlaybackEvent::Playing)
+                            on:emptied=move |_| record_playback.run(PlaybackEvent::Finished)
                             on:play=move |_| {
+                                record_playback.run(PlaybackEvent::Resuming);
                                 is_playing.try_set(true);
                                 is_buffering.try_set(false);
                                 should_autoplay.try_set(false);
@@ -3585,11 +3611,13 @@ pub fn PlayerPage(
                                 send_heartbeat_now();
                             }
                             on:pause=move |_| {
+                                record_playback.run(PlaybackEvent::Pausing);
                                 is_playing.try_set(false);
                                 controls_visible.try_set(true);
                                 send_heartbeat_now();
                             }
                             on:ended=move |_| {
+                                record_playback.run(PlaybackEvent::Finished);
                                 is_playing.try_set(false);
                                 should_autoplay.try_set(false);
                                 controls_visible.try_set(true);
@@ -3597,6 +3625,7 @@ pub fn PlayerPage(
                                 send_heartbeat_now();
                             }
                             on:waiting=move |_| {
+                                record_playback.run(PlaybackEvent::Waiting);
                                 is_buffering.try_set(true);
                             }
                             on:canplay=move |_| {
@@ -3610,6 +3639,7 @@ pub fn PlayerPage(
                                 }
                             }
                             on:error=move |_| {
+                                record_playback.run(PlaybackEvent::Finished);
                                 video_error.try_set(Some(
                                     "Browser could not decode this video container/codec directly (for example HEVC or non-MP4 audio in Firefox/Chrome), or the torrent stream timed out. Check codec compatibility or try another release.".to_string(),
                                 ));
