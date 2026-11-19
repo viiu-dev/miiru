@@ -826,30 +826,40 @@ impl Database {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn next_shinchoku(&self, config: &ShinchokuConfig) -> Result<Option<ShinchokuEntry>> {
-        Ok(self
-            .conn
-            .lock()
-            .query_row(
-                "SELECT id, is_metric, payload, attempts FROM shinchoku_outbox
+        Ok(self.shinchoku_batch(config, 1)?.into_iter().next())
+    }
+
+    pub fn shinchoku_batch(
+        &self,
+        config: &ShinchokuConfig,
+        limit: i64,
+    ) -> Result<Vec<ShinchokuEntry>> {
+        let conn = self.conn.lock();
+        let mut query = conn.prepare(
+            "SELECT id, is_metric, payload, attempts FROM shinchoku_outbox
              WHERE destination = ?1 AND retry_at <= unixepoch()
                AND ((is_metric = 1 AND ?2) OR (is_metric = 0 AND ?3))
-             ORDER BY retry_at, id LIMIT 1",
-                params![
-                    config.destination(),
-                    config.send_watch_time,
-                    config.send_telemetry
-                ],
-                |row| {
-                    Ok(ShinchokuEntry {
-                        id: row.get(0)?,
-                        is_metric: row.get(1)?,
-                        payload: row.get(2)?,
-                        attempts: row.get(3)?,
-                    })
-                },
-            )
-            .optional()?)
+             ORDER BY retry_at, id LIMIT ?4",
+        )?;
+        let entries = query.query_map(
+            params![
+                config.destination(),
+                config.send_watch_time,
+                config.send_telemetry,
+                limit
+            ],
+            |row| {
+                Ok(ShinchokuEntry {
+                    id: row.get(0)?,
+                    is_metric: row.get(1)?,
+                    payload: row.get(2)?,
+                    attempts: row.get(3)?,
+                })
+            },
+        )?;
+        Ok(entries.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn pending_shinchoku(&self, config: &ShinchokuConfig) -> Result<u64> {

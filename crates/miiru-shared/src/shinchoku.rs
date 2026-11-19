@@ -229,3 +229,46 @@ pub struct VocabularyCoverage {
 pub struct MinedTermResource {
     pub title: String,
 }
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LearningRecap {
+    pub since: String,
+    pub through: String,
+    pub mined: u64,
+    pub completed: u64,
+    pub active_ms: u64,
+    pub top_title: Option<String>,
+    pub metrics: Vec<RecapMetric>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RecapMetric {
+    pub label: String,
+    pub key: String,
+    pub unit: String,
+    pub amount: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Leaderboard {
+    pub since: String,
+    pub through: String,
+    pub metric: String,
+    pub metrics: Vec<BoardMetric>,
+    pub rows: Vec<Ranking>,
+    pub participating: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BoardMetric {
+    pub key: String,
+    pub label: String,
+    pub unit: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Ranking {
+    pub place: u64,
+    pub name: String,
+    pub amount: f64,
+}

@@ -15,7 +15,6 @@ use miiru_shared::{
 use wasm_bindgen::JsValue;
 use web_sys::{Blob, BlobPropertyBag};
 
-const CHECKPOINT_MS: f64 = 60_000.0;
 const MAX_DURATION_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
 #[derive(Clone, Copy)]
@@ -37,6 +36,7 @@ struct Interval {
 struct Recorder {
     interval: Option<Interval>,
     has_played: bool,
+    pending: Vec<PlaybackInterval>,
 }
 
 impl Recorder {
@@ -48,9 +48,16 @@ impl Recorder {
         {
             data.duration_ms = ((now - monotonic_start).round() as u64).min(MAX_DURATION_MS);
             if data.duration_ms != 0 || data.kind == PlaybackActivity::Pause {
-                send(data);
+                self.pending.push(data);
             }
         }
+    }
+
+    fn flush(&mut self) {
+        for batch in self.pending.chunks(64) {
+            post("/api/shinchoku/playback/batch", &batch);
+        }
+        self.pending.clear();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -97,10 +104,6 @@ pub(super) fn clock() -> f64 {
     window()
         .performance()
         .map_or_else(js_sys::Date::now, |performance| performance.now())
-}
-
-fn send(interval: PlaybackInterval) {
-    post("/api/shinchoku/playback", &interval);
 }
 
 pub(super) fn post(path: &'static str, payload: &impl serde::Serialize) {
@@ -150,6 +153,7 @@ pub fn record_playback(
             if matches!(event, PlaybackEvent::Finished) {
                 recorder.close(now);
                 recorder.has_played = false;
+                recorder.flush();
                 return;
             }
             let (Some(destination), Some(resource), Some(video)) = (
@@ -157,6 +161,9 @@ pub fn record_playback(
                 resource.get_untracked(),
                 video.get_untracked(),
             ) else {
+                if matches!(event, PlaybackEvent::Checkpoint) {
+                    recorder.flush();
+                }
                 return;
             };
             if recorder.interval.as_ref().is_some_and(|active| {
@@ -167,6 +174,9 @@ pub fn record_playback(
             }
 
             if video.current_src() != video.src() {
+                if matches!(event, PlaybackEvent::Checkpoint) {
+                    recorder.flush();
+                }
                 return;
             }
             let uploads = settings.with_untracked(|saved| PlaybackUploads {
@@ -216,11 +226,7 @@ pub fn record_playback(
                 PlaybackEvent::Checkpoint if kind == Some(PlaybackActivity::Activity) => {
                     if !playing {
                         recorder.close(now);
-                    } else if recorder
-                        .interval
-                        .as_ref()
-                        .is_some_and(|active| now - active.monotonic_start >= CHECKPOINT_MS)
-                    {
+                    } else {
                         recorder.close(now);
                         recorder.start(
                             PlaybackActivity::Activity,
@@ -234,6 +240,9 @@ pub fn record_playback(
                     }
                 }
                 _ => {}
+            }
+            if matches!(event, PlaybackEvent::Checkpoint) {
+                recorder.flush();
             }
         })
     };
@@ -270,7 +279,9 @@ pub fn record_playback(
     on_cleanup(move || {
         pagehide.remove();
         pageshow.remove();
-        recorder.lock().expect("playback recorder").close(clock());
+        let mut recorder = recorder.lock().expect("playback recorder");
+        recorder.close(clock());
+        recorder.flush();
     });
 
     on_event

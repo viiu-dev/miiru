@@ -64,6 +64,7 @@ struct Sample {
 }
 
 pub fn record(input: Inputs) -> Callback<Event> {
+    let audio_supported = super::audio::supported();
     let state = Arc::new(Mutex::new(None::<Session>));
     let episode = input.episode;
     let settings = input.settings;
@@ -99,9 +100,10 @@ pub fn record(input: Inputs) -> Callback<Event> {
                         })
                         .map(SubtitleSelection::from_track)
                 }),
-                audio_normalization: input
-                    .settings
-                    .with_untracked(|s| s.general.audio_normalization),
+                audio_normalization: audio_supported
+                    && input
+                        .settings
+                        .with_untracked(|s| s.general.audio_normalization),
                 primary_offset_ms: offset,
                 secondary_offset_ms: input.secondary_offset.get_untracked(),
                 blur_subtitles: input

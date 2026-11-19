@@ -1,3 +1,5 @@
+mod reports;
+
 use leptos::prelude::*;
 use miiru_shared::shinchoku::{ActivityCounts, MetricPoint, Statistics};
 
@@ -94,6 +96,10 @@ pub fn StatisticsPage(configured: Signal<bool>, on_configure: Callback<()>) -> i
                         </select>
                     </label>
                 </div>
+            </Show>
+            <Show when=move || configured.get()>
+                <reports::LearningWrapped revision />
+                <reports::LeaderboardPanel revision />
             </Show>
             <Suspense fallback=move || view! { <p role="status">"Loading Shinchoku statistics…"</p> }>
                 {move || Suspend::new(async move {

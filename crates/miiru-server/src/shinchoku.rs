@@ -131,6 +131,8 @@ impl<'a> Connection<'a> {
 struct Profile {
     username: String,
     must_change_password: bool,
+    #[serde(default)]
+    private_logs_enabled: bool,
 }
 
 pub async fn test_connection(
@@ -146,6 +148,12 @@ pub async fn test_connection(
             StatusCode::FORBIDDEN,
             "Finish setting up the account in Shinchoku first.",
         ),
+        Ok(profile) if profile.private_logs_enabled && !matches!(encryption_key(), Ok(Some(_))) => {
+            json_error(
+                StatusCode::CONFLICT,
+                "Set SHINCHOKU_PRIVATE_KEY and restart Miiru before uploading to this private account.",
+            )
+        }
         Ok(profile) => match connection
             .get::<Summary>("telemetry/summary", &[("client", "miiru")])
             .await
@@ -251,6 +259,45 @@ pub async fn statistics(
 }
 
 #[derive(Deserialize)]
+pub struct ReportQuery {
+    period: Option<String>,
+    metric: Option<String>,
+}
+
+pub async fn report(
+    State(state): State<AppState>,
+    axum::extract::Path(report): axum::extract::Path<String>,
+    Query(query): Query<ReportQuery>,
+) -> Response {
+    let settings = match state.db.get_settings(None) {
+        Ok(value) => value,
+        Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, error),
+    };
+    let connection = match Connection::new(&state.shinchoku_http, &settings.shinchoku) {
+        Ok(value) => value,
+        Err(error) => return json_error(StatusCode::BAD_REQUEST, error),
+    };
+    let period = query.period.as_deref().unwrap_or("month");
+    let metric = query.metric.as_deref().unwrap_or("mined_words");
+    let params = [("period", period), ("metric", metric)];
+    let result = match report.as_str() {
+        "recap" => connection
+            .get::<miiru_shared::shinchoku::LearningRecap>("reports/recap", &params)
+            .await
+            .map(|value| Json(value).into_response()),
+        "leaderboard" => connection
+            .get::<miiru_shared::shinchoku::Leaderboard>("reports/leaderboard", &params)
+            .await
+            .map(|value| Json(value).into_response()),
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    match result {
+        Ok(value) => value,
+        Err(error) => json_error(StatusCode::BAD_GATEWAY, error),
+    }
+}
+
+#[derive(Deserialize)]
 pub struct MiningQuery {
     q: Option<String>,
     offset: Option<u64>,
@@ -347,6 +394,25 @@ pub async fn sync_mining(
         Ok(queued) => Json(json!({ "queued": queued })).into_response(),
         Err(error) => json_error(StatusCode::BAD_GATEWAY, error),
     }
+}
+
+pub async fn queue_playback_batch(
+    State(state): State<AppState>,
+    Json(batch): Json<Vec<PlaybackInterval>>,
+) -> Response {
+    if batch.len() > 64 {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "Playback batches accept up to 64 intervals.",
+        );
+    }
+    for interval in batch {
+        let response = queue_playback(State(state.clone()), Json(interval)).await;
+        if !response.status().is_success() {
+            return response;
+        }
+    }
+    StatusCode::NO_CONTENT.into_response()
 }
 
 pub async fn queue_playback(
@@ -470,10 +536,81 @@ pub fn mined_payload(
     }))
 }
 
+fn encryption_key() -> Result<Option<[u8; 32]>> {
+    let Some(raw) = std::env::var_os("SHINCHOKU_PRIVATE_KEY") else {
+        return Ok(None);
+    };
+    let text = raw
+        .to_str()
+        .filter(|text| text.len() == 64 && text.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .context("SHINCHOKU_PRIVATE_KEY must contain 64 hex characters")?;
+    let mut key = [0; 32];
+    for (i, byte) in key.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&text[i * 2..i * 2 + 2], 16)?;
+    }
+    Ok(Some(key))
+}
+
+fn private_upload(key: &[u8; 32], kind: &str, payload: &str, destination: &str) -> Result<String> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use ring::{
+        aead, hmac,
+        rand::{SecureRandom, SystemRandom},
+    };
+    use std::fmt::Write;
+    let entry: Value = serde_json::from_str(payload)?;
+    let entry_id = entry["external_id"]
+        .as_str()
+        .context("Queued entry has no external ID")?;
+    let mac = hmac::sign(
+        &hmac::Key::new(hmac::HMAC_SHA256, key),
+        format!("miiru-private-id-v1\0{destination}\0{kind}\0{entry_id}").as_bytes(),
+    );
+    let mut external_id = String::with_capacity(64);
+    for byte in mac.as_ref() {
+        write!(&mut external_id, "{byte:02x}")?;
+    }
+    let cipher = aead::UnboundKey::new(&aead::AES_256_GCM, key)
+        .map_err(|_| anyhow::anyhow!("Could not initialize private log encryption"))?;
+    let mut nonce = [0; 12];
+    SystemRandom::new()
+        .fill(&mut nonce)
+        .map_err(|_| anyhow::anyhow!("Could not generate a private log nonce"))?;
+    let mut ciphertext = serde_json::to_vec(&json!({ "kind": kind, "entry": entry }))?;
+    aead::LessSafeKey::new(cipher)
+        .seal_in_place_append_tag(
+            aead::Nonce::assume_unique_for_key(nonce),
+            aead::Aad::from(format!("shinchoku-private-v1:{external_id}")),
+            &mut ciphertext,
+        )
+        .map_err(|_| anyhow::anyhow!("Could not encrypt private log"))?;
+    Ok(json!({
+        "version": 1, "external_id": external_id,
+        "nonce": STANDARD.encode(nonce), "ciphertext": STANDARD.encode(ciphertext),
+    })
+    .to_string())
+}
+
 pub async fn deliver(db: Arc<Database>, http: reqwest::Client) {
+    let private_key = match encryption_key() {
+        Ok(key) => key,
+        Err(error) => {
+            tracing::error!(%error, "Shinchoku uploads paused");
+            return;
+        }
+    };
     let mut blocked_credentials = None;
+    let mut legacy_destination = None;
     loop {
-        let wait = match deliver_next(&db, &http, &mut blocked_credentials).await {
+        let wait = match deliver_next(
+            &db,
+            &http,
+            &mut blocked_credentials,
+            &mut legacy_destination,
+            private_key.as_ref(),
+        )
+        .await
+        {
             Ok(wait) => wait,
             Err(error) => {
                 tracing::warn!("Shinchoku queue error: {error}");
@@ -488,61 +625,124 @@ pub async fn deliver(db: Arc<Database>, http: reqwest::Client) {
 
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 
+#[derive(Deserialize)]
+struct IngestResult {
+    statuses: Vec<u16>,
+}
+
 async fn deliver_next(
     db: &Database,
     http: &reqwest::Client,
     blocked_credentials: &mut Option<ShinchokuConfig>,
+    legacy_destination: &mut Option<String>,
+    private_key: Option<&[u8; 32]>,
 ) -> Result<Duration> {
     let config = db.get_settings(None)?.shinchoku;
-    if !config.is_configured()
-        || !(config.send_telemetry || config.send_watch_time)
-        || blocked_credentials.as_ref().is_some_and(|blocked| {
-            blocked.destination() == config.destination() && blocked.password == config.password
-        })
-    {
+    if !config.is_configured() || !(config.send_telemetry || config.send_watch_time) {
         return Ok(POLL_INTERVAL);
     }
-    let Some(entry) = db.next_shinchoku(&config)? else {
+    let destination = config.destination();
+    if blocked_credentials.as_ref().is_some_and(|blocked| {
+        blocked.destination() == destination && blocked.password == config.password
+    }) {
         return Ok(POLL_INTERVAL);
-    };
+    }
+    let legacy = legacy_destination.as_deref() == Some(&destination);
+    let entries = db.shinchoku_batch(&config, if legacy { 1 } else { 16 })?;
+    if entries.is_empty() {
+        return Ok(POLL_INTERVAL);
+    }
     let connection = Connection::new(http, &config)?;
-    let endpoint = if entry.is_metric { "logs" } else { "telemetry" };
-    let response = connection
-        .request(reqwest::Method::POST, endpoint, &[])
-        .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .body(entry.payload)
-        .send()
-        .await;
-    if let Ok(response) = response {
-        if response.status().is_success() {
-            db.finish_shinchoku(entry.id)?;
+    let mut uploads = Vec::with_capacity(entries.len());
+    for entry in &entries {
+        let kind = if entry.is_metric {
+            "metric"
+        } else {
+            "telemetry"
+        };
+        let (tag, data) = if let Some(key) = private_key {
+            (
+                "private",
+                serde_json::from_str::<Value>(&private_upload(
+                    key,
+                    kind,
+                    &entry.payload,
+                    &destination,
+                )?)?,
+            )
+        } else {
+            (kind, serde_json::from_str::<Value>(&entry.payload)?)
+        };
+        uploads.push(json!({ "type": tag, "data": data }));
+    }
+
+    let request = if legacy {
+        let endpoint = match uploads[0]["type"].as_str() {
+            Some("private") => "private-logs",
+            Some("metric") => "logs",
+            _ => "telemetry",
+        };
+        connection
+            .request(reqwest::Method::POST, endpoint, &[])
+            .json(&uploads[0]["data"])
+    } else {
+        connection
+            .request(reqwest::Method::POST, "ingest", &[])
+            .json(&uploads)
+    };
+    let mut retry_after = 0;
+    let mut statuses = Vec::new();
+    if let Ok(response) = request.send().await {
+        let status = response.status();
+        if status == StatusCode::NOT_FOUND && !legacy {
+            *legacy_destination = Some(destination);
             return Ok(Duration::ZERO);
         }
-        if matches!(
-            response.status(),
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
-        ) {
+        if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
             *blocked_credentials = Some(config.clone());
-            tracing::warn!(
-                "Shinchoku upload refused; check the saved credentials and account setup"
-            );
-            // Rechecking the same credentials can lock the account out.
+            tracing::warn!("Shinchoku upload refused; check credentials and account setup");
             return Ok(POLL_INTERVAL);
         }
-        let retry_after = response
-            .headers()
-            .get(reqwest::header::RETRY_AFTER)
-            .and_then(|value| value.to_str().ok()?.parse::<i64>().ok())
-            .unwrap_or_default();
-        tracing::warn!(status = %response.status(), "Shinchoku upload failed; queued for retry");
-        db.retry_shinchoku(entry.id, entry.attempts, retry_after)?;
-        if response.status() == StatusCode::TOO_MANY_REQUESTS {
-            return Ok(Duration::from_secs(retry_after.clamp(2, 86_400) as u64));
+        if status.is_success() {
+            if legacy {
+                statuses.push(status.as_u16());
+            } else if let Ok(result) = response.json::<IngestResult>().await
+                && result.statuses.len() == entries.len()
+            {
+                statuses = result.statuses;
+            }
+        } else {
+            retry_after = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok()?.parse::<i64>().ok())
+                .unwrap_or_default();
+            tracing::warn!(%status, "Shinchoku upload failed; queued for retry");
         }
-        return Ok(POLL_INTERVAL);
     }
-    db.retry_shinchoku(entry.id, entry.attempts, 0)?;
-    Ok(POLL_INTERVAL)
+
+    let mut any_acknowledged = false;
+    for (index, entry) in entries.into_iter().enumerate() {
+        match statuses.get(index).copied() {
+            Some(200..=299) => {
+                db.finish_shinchoku(entry.id)?;
+                any_acknowledged = true;
+            }
+            status => {
+                if let Some(status) = status {
+                    tracing::warn!(status, "Shinchoku rejected a queued record");
+                }
+                db.retry_shinchoku(entry.id, entry.attempts, retry_after)?;
+            }
+        }
+    }
+    if retry_after > 0 {
+        Ok(Duration::from_secs(retry_after.clamp(2, 86_400) as u64))
+    } else if any_acknowledged {
+        Ok(Duration::ZERO)
+    } else {
+        Ok(POLL_INTERVAL)
+    }
 }
 
 #[cfg(test)]
@@ -557,6 +757,43 @@ mod tests {
             send_telemetry: true,
             send_watch_time: true,
         }
+    }
+
+    #[test]
+    fn private_upload_retries_keep_the_id_and_ciphertext_authenticates() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use ring::aead;
+        let key = [21; 32];
+        let payload = r#"{"external_id":"event-1","metric":"watch_time","amount":0.125}"#;
+        let upload = || -> Value {
+            serde_json::from_str(&private_upload(&key, "metric", payload, "local").unwrap())
+                .unwrap()
+        };
+        let one = upload();
+        let two = upload();
+        assert_eq!(one["external_id"], two["external_id"]);
+        assert_ne!(one["nonce"], two["nonce"]);
+        assert!(one.get("amount").is_none());
+        let nonce: [u8; 12] = STANDARD
+            .decode(one["nonce"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let mut encrypted = STANDARD
+            .decode(one["ciphertext"].as_str().unwrap())
+            .unwrap();
+        let cipher =
+            aead::LessSafeKey::new(aead::UnboundKey::new(&aead::AES_256_GCM, &key).unwrap());
+        let id = one["external_id"].as_str().unwrap();
+        let decoded = cipher
+            .open_in_place(
+                aead::Nonce::assume_unique_for_key(nonce),
+                aead::Aad::from(format!("shinchoku-private-v1:{id}")),
+                &mut encrypted,
+            )
+            .unwrap();
+        let value: Value = serde_json::from_slice(decoded).unwrap();
+        assert_eq!(value["entry"]["amount"], json!(0.125));
     }
 
     #[test]

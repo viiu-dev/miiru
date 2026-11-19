@@ -44,7 +44,19 @@ impl Graph {
     }
 }
 
+pub(crate) fn supported() -> bool {
+    let user_agent = window().navigator().user_agent().unwrap_or_default();
+    // Firefox and its derivatives can stall when playback is routed through
+    // a MediaElementAudioSourceNode. Keep their native media pipeline.
+    !user_agent
+        .split_whitespace()
+        .any(|part| part.starts_with("Gecko/"))
+}
+
 pub fn normalization(video: NodeRef<html::Video>, enabled: Memo<bool>) -> Callback<()> {
+    if !supported() {
+        return Callback::new(|()| {});
+    }
     let graph = StoredValue::new_local(None::<Graph>);
     let apply = Callback::new(move |()| {
         let Some(video) = video.get_untracked() else {

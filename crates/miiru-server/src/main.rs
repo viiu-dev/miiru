@@ -231,11 +231,16 @@ async fn main() -> anyhow::Result<()> {
                 .route("/api/shinchoku/test", post(shinchoku::test_connection))
                 .route("/api/shinchoku/playback", post(shinchoku::queue_playback))
                 .route(
+                    "/api/shinchoku/playback/batch",
+                    post(shinchoku::queue_playback_batch),
+                )
+                .route(
                     "/api/shinchoku/episode",
                     post(shinchoku_episode::queue_episode),
                 )
                 .route("/api/vocabulary-coverage", get(shinchoku_episode::coverage))
                 .route("/api/shinchoku/statistics", get(shinchoku::statistics))
+                .route("/api/shinchoku/reports/{report}", get(shinchoku::report))
                 .route("/api/shinchoku/mined", get(shinchoku::mined_terms))
                 .route(
                     "/api/shinchoku/mined/{action}",
@@ -650,23 +655,11 @@ async fn stop_stream(
     }
 }
 
-#[derive(Deserialize)]
-struct StreamVideoQuery {
-    #[serde(default)]
-    playback: bool,
-}
-
 async fn stream_video(
     State(state): State<AppState>,
     Path((torrent_id, file_id)): Path<(usize, usize)>,
-    Query(query): Query<StreamVideoQuery>,
     headers: HeaderMap,
 ) -> Response {
-    if query.playback
-        && let Err(error) = state.streams.prioritize_playback(torrent_id, file_id).await
-    {
-        return json_error(StatusCode::BAD_GATEWAY, format!("{error:#}"));
-    }
     match state
         .streams
         .serve_http_range(torrent_id, file_id, &headers, &state.http, &state.data_dir)

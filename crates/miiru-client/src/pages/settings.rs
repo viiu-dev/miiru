@@ -1382,8 +1382,12 @@ pub fn SettingsPage(
 
                                 <label class="field">
                                     <span class="field-label">"Normalize playback audio"</span>
+                                    {(!super::player::audio::supported()).then(|| view! {
+                                        <small class="text-sub">"This browser uses native audio to avoid playback stalls."</small>
+                                    })}
                                     <input type="checkbox"
-                                        prop:checked=move || settings.with(|s| s.general.audio_normalization)
+                                        disabled=!super::player::audio::supported()
+                                        prop:checked=move || super::player::audio::supported() && settings.with(|s| s.general.audio_normalization)
                                         on:change=move |ev| settings.update(|s| s.general.audio_normalization = event_target_checked(&ev))
                                     />
                                 </label>
