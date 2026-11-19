@@ -10,6 +10,7 @@ fn default_true() -> bool {
 #[serde(default)]
 pub struct MiningSettings {
     pub deck: String,
+    pub reference_decks: BTreeMap<String, String>,
     pub model: String,
     pub fields: BTreeMap<MiningField, FieldMapping>,
     #[serde(default = "default_true")]
@@ -22,6 +23,7 @@ impl Default for MiningSettings {
     fn default() -> Self {
         Self {
             deck: String::new(),
+            reference_decks: BTreeMap::new(),
             model: String::new(),
             fields: BTreeMap::new(),
             auto_update_new_notes: true,
@@ -118,6 +120,8 @@ pub struct MiningCaptureRequest {
     pub speaker: Option<String>,
     #[serde(default)]
     pub refresh_leech_media: bool,
+    #[serde(default)]
+    pub local_hour: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -168,7 +168,16 @@ impl WordSegmenter {
     }
 }
 
-fn normalize_cue(cue: &SubtitleCue) -> &str {
+pub(super) fn count_track_words(track: &SubtitleTrack) -> u32 {
+    let segmenter = WordSegmenter::new();
+    track
+        .cues
+        .iter()
+        .map(|cue| segmenter.words(normalize_cue(cue)).len() as u32)
+        .sum()
+}
+
+pub(super) fn normalize_cue(cue: &SubtitleCue) -> &str {
     let text = cue.text.trim();
     if cue.speaker.is_some() {
         if let Some(rest) = text
@@ -345,6 +354,13 @@ fn function_word(word: &str) -> bool {
             | "あげ"
             | "できる"
             | "でき"
+            // Honorifics, pronouns and common conversational fillers
+            | "さん" | "ちゃん" | "くん" | "君" | "様" | "さま"
+            | "私" | "わたし" | "あたし" | "僕" | "ぼく" | "俺" | "おれ"
+            | "あなた" | "あんた" | "お前" | "おまえ" | "自分"
+            | "いい" | "良い" | "よい" | "うん" | "はい" | "ええ" | "えっ"
+            | "いや" | "まあ" | "ほら" | "あのね" | "なんか" | "ちょっと"
+            | "san" | "chan" | "sama" | "kun" | "watashi" | "boku" | "ore" | "ii"
             // English common grammar/stop words
             | "a"
             | "an"
@@ -533,8 +549,27 @@ mod tests {
     #[test]
     fn filters_grammar_and_particles_from_most_used_words() {
         for grammar in [
-            "の", "に", "が", "を", "だ", "な", "は", "て", "と", "って", "っ", "ない", "です",
-            "ます", "the", "a",
+            "の",
+            "に",
+            "が",
+            "を",
+            "だ",
+            "な",
+            "は",
+            "て",
+            "と",
+            "って",
+            "っ",
+            "ない",
+            "です",
+            "ます",
+            "the",
+            "a",
+            "さん",
+            "ちゃん",
+            "いい",
+            "わたし",
+            "watashi",
         ] {
             assert!(
                 !is_content_word(grammar),

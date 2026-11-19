@@ -107,6 +107,52 @@ pub(super) fn MiningSettingsPanel(
                         placeholder="Choose a note type"
                     />
                 </label>
+                <fieldset class="field field-wide">
+                    <legend>"Reference decks"</legend>
+                    <p class="text-sub">"Include decks such as Kaishi in vocabulary analysis. A renewed leech moves to your mining deck when its note type has the mapped media fields."</p>
+                    <For each=move || {
+                        let mut decks = catalog.with(|catalog| catalog.as_ref().map(|c| c.decks.clone()).unwrap_or_default());
+                        settings.with(|s| {
+                            decks.extend(s.mining.reference_decks.keys().cloned());
+                            decks.retain(|deck| deck != &s.mining.deck);
+                        });
+                        decks.sort();
+                        decks.dedup();
+                        decks
+                    } key=|deck| deck.clone() children=move |deck| {
+                        let checked_deck = deck.clone();
+                        let toggle_deck = deck.clone();
+                        let display_deck = deck.clone();
+                        let value_deck = deck.clone();
+                        view! {
+                            <label class="field">
+                                <span class="field-label">{display_deck}</span>
+                                <input type="checkbox"
+                                    prop:checked=move || settings.with(|s| s.mining.reference_decks.contains_key(&checked_deck))
+                                    on:change=move |ev| settings.update(|s| {
+                                        if event_target_checked(&ev) {
+                                            s.mining.reference_decks.entry(toggle_deck.clone()).or_default();
+                                        } else {
+                                            s.mining.reference_decks.remove(&toggle_deck);
+                                        }
+                                    })
+                                />
+                            </label>
+                            <label class="field">
+                                <span class="field-label">"Headword field"</span>
+                                <input class="input" placeholder="Detect automatically"
+                                    disabled=move || !settings.with(|s| s.mining.reference_decks.contains_key(&value_deck))
+                                    prop:value={let deck = deck.clone(); move || settings.with(|s| s.mining.reference_decks.get(&deck).cloned().unwrap_or_default())}
+                                    on:change=move |ev| settings.update(|s| {
+                                        if let Some(field) = s.mining.reference_decks.get_mut(&deck) {
+                                            *field = event_target_value(&ev);
+                                        }
+                                    })
+                                />
+                            </label>
+                        }
+                    } />
+                </fieldset>
                 <label class="field">
                     <span class="field-label">"Audio padding on each side (ms)"</span>
                     <input

@@ -1,3 +1,5 @@
+mod reports;
+
 use leptos::prelude::*;
 use miiru_shared::shinchoku::{ActivityCounts, MetricPoint, Statistics};
 
@@ -95,6 +97,10 @@ pub fn StatisticsPage(configured: Signal<bool>, on_configure: Callback<()>) -> i
                     </label>
                 </div>
             </Show>
+            <Show when=move || configured.get()>
+                <reports::LearningWrapped revision />
+                <reports::LeaderboardPanel revision />
+            </Show>
             <Suspense fallback=move || view! { <p role="status">"Loading Shinchoku statistics…"</p> }>
                 {move || Suspend::new(async move {
                     let selected = metric.get_untracked();
@@ -115,6 +121,7 @@ pub fn StatisticsPage(configured: Signal<bool>, on_configure: Callback<()>) -> i
                     }
                 })}
             </Suspense>
+            <Show when=move || configured.get()><MinedWords /></Show>
         </section>
     }
 }
@@ -294,4 +301,108 @@ fn MetricHistory(points: Vec<MetricPoint>, metric: Metric) -> impl IntoView {
             </figcaption>
         </figure>
     }.into_any()
+}
+
+#[component]
+fn MinedWords() -> impl IntoView {
+    use miiru_shared::shinchoku::MiningPage;
+
+    let input = RwSignal::new(String::new());
+    let search = RwSignal::new(String::new());
+    let offset = RwSignal::new(0_u64);
+    let refresh = RwSignal::new(0_u64);
+    let status = RwSignal::new(None::<(bool, String)>);
+    let busy = RwSignal::new(false);
+    let history = LocalResource::new(move || {
+        refresh.track();
+        let url = format!(
+            "/api/shinchoku/mined?q={}&offset={}",
+            urlencoding::encode(&search.get()),
+            offset.get()
+        );
+        async move { api::get_json::<MiningPage>(&url).await }
+    });
+    let sync = move |action: &'static str| {
+        if busy.get_untracked() {
+            return;
+        }
+        busy.set(true);
+        status.set(None);
+        leptos::task::spawn_local(async move {
+            let result = api::sync_mining_statistics(action).await;
+            busy.try_set(false);
+            status.try_set(Some(match result {
+                Ok(0) => (true, "Nothing new to queue.".into()),
+                Ok(queued) => (
+                    true,
+                    format!(
+                        "{queued} records queued for Shinchoku. Refresh after Miiru uploads them."
+                    ),
+                ),
+                Err(error) => (false, error),
+            }));
+        });
+    };
+    view! {
+        <section class="card">
+            <h2 class="section-title">"Mined words"</h2>
+            <form class="statistics-controls" on:submit=move |ev| {
+                ev.prevent_default();
+                offset.set(0);
+                search.set(input.get_untracked().trim().to_owned());
+                refresh.update(|n| *n += 1);
+            }>
+                <label class="field">
+                    <span class="field-label">"Word, phrase or exact source link"</span>
+                    <input class="input" type="search" maxlength="1200" prop:value=move || input.get()
+                        on:input=move |ev| input.set(event_target_value(&ev)) />
+                </label>
+                <button class="btn btn-primary" type="submit">"Search"</button>
+            </form>
+            <div class="action-row">
+                <button type="button" class="btn btn-secondary" disabled=move || busy.get()
+                    on:click=move |_| sync("history")>"Sync mining history"</button>
+                <button type="button" class="btn btn-secondary" disabled=move || busy.get()
+                    on:click=move |_| sync("retention")>"Sync Anki retention"</button>
+            </div>
+            <p class="text-sub">"Sync Anki retention while Anki is open. Shinchoku shows review results in Telemetry → Anime immersion."</p>
+            {move || status.get().map(|(ok, message)| view! {
+                <p role="status" class=if ok { "text-sub" } else { "alert alert-danger" }>{message}</p>
+            })}
+            <Suspense fallback=|| view! { <p role="status">"Loading mined words…"</p> }>
+                {move || Suspend::new(async move {
+                    match history.await {
+                        Err(error) => view! { <p class="alert alert-danger" role="alert">{error}</p> }.into_any(),
+                        Ok(page) => {
+                            let previous = offset.get_untracked().checked_sub(30);
+                            let next = page.next_offset;
+                            let empty = page.events.is_empty();
+                            let rows = page.events.into_iter().map(|event| {
+                                let date = event.occurred_at.split('T').next().unwrap_or_default().to_owned();
+                                let source = event.metadata.source_url.filter(|url| url.starts_with("http://") || url.starts_with("https://"));
+                                let title = event.metadata.anime_title.or_else(|| event.resource.map(|r| r.title));
+                                view! {
+                                    <li>
+                                        <strong>{event.term}</strong>
+                                        <div lang="ja">{event.metadata.sentence}</div>
+                                        <small class="text-sub">{format!("{} · {date} · {} later encounters in {} other titles",
+                                            title.unwrap_or_default(), event.later_encounters, event.later_titles)}</small>
+                                        {source.map(|url| view! { <div><a href=url>"Open source"</a></div> })}
+                                    </li>
+                                }
+                            }).collect_view();
+                            view! {
+                                {empty.then(|| view! { <p class="text-sub">"No mined words match this search."</p> })}
+                                <ul class="sentence-candidates">{rows}</ul>
+                                <div class="action-row">
+                                    {previous.map(|page| view! { <button type="button" class="btn btn-ghost" on:click=move |_| offset.set(page)>"Previous"</button> })}
+                                    {next.map(|page| view! { <button type="button" class="btn btn-ghost" on:click=move |_| offset.set(page)>"Next"</button> })}
+                                </div>
+                            }.into_any()
+                        }
+                    }
+                })}
+            </Suspense>
+        </section>
+    }
 }

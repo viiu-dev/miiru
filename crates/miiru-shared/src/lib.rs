@@ -229,6 +229,8 @@ pub struct GeneralPreferences {
     pub stream_cache_mb: u64,
     pub default_playback_rate: f64,
     #[serde(default = "default_true")]
+    pub audio_normalization: bool,
+    #[serde(default = "default_true")]
     pub pause_on_subtitle_hover: bool,
     #[serde(default = "default_true")]
     pub auto_fetch_subtitles: bool,
@@ -271,6 +273,7 @@ impl Default for GeneralPreferences {
         Self {
             stream_cache_mb: 256,
             default_playback_rate: 1.0,
+            audio_normalization: true,
             pause_on_subtitle_hover: true,
             auto_fetch_subtitles: true,
             show_seek_buttons: false,

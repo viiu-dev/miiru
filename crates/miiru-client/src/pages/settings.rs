@@ -1381,6 +1381,18 @@ pub fn SettingsPage(
                                 </label>
 
                                 <label class="field">
+                                    <span class="field-label">"Normalize playback audio"</span>
+                                    {(!super::player::audio::supported()).then(|| view! {
+                                        <small class="text-sub">"This browser uses native audio to avoid playback stalls."</small>
+                                    })}
+                                    <input type="checkbox"
+                                        disabled=!super::player::audio::supported()
+                                        prop:checked=move || super::player::audio::supported() && settings.with(|s| s.general.audio_normalization)
+                                        on:change=move |ev| settings.update(|s| s.general.audio_normalization = event_target_checked(&ev))
+                                    />
+                                </label>
+
+                                <label class="field">
                                     <span class="field-label">"Rewind / Forward Keyboard Step (seconds)"</span>
                                     <input
                                         class="input"

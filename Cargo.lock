@@ -2567,6 +2567,7 @@ dependencies = [
  "parking_lot",
  "quick-xml 0.37.5",
  "reqwest",
+ "ring",
  "rusqlite",
  "scraper",
  "serde",

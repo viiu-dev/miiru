@@ -383,6 +383,16 @@ pub fn HomePage(
         });
     };
 
+    let coverage = LocalResource::new(move || {
+        favourites.track();
+        async {
+            api::get_json::<Vec<miiru_shared::shinchoku::VocabularyCoverage>>(
+                "/api/vocabulary-coverage",
+            )
+            .await
+            .unwrap_or_default()
+        }
+    });
     let toggle_favourite = move |req: UpsertFavouriteRequest| {
         let key = normalize_anime_group_key(&req.torrent_title);
         let existing_id = favourites
@@ -963,6 +973,7 @@ pub fn HomePage(
                             children=move |fav| {
                                 let fid = fav.id;
                                 let fav_key = fav.anime_key.clone();
+                                let coverage_key = fav_key.clone();
                                 let fav_mined_key = fav_key.clone();
                                 let fav_mined_key_click = fav_key.clone();
                                 let fav_bm_key = fav_key.clone();
@@ -1012,6 +1023,15 @@ pub fn HomePage(
                                         <div class="session-body">
                                             <div class="session-top">
                                                 <span class="badge badge-accent">"Saved"</span>
+                                                {move || coverage.get().and_then(|values| {
+                                                    let entry = values.iter().find(|item| item.anime_key == coverage_key && item.total > 0)?;
+                                                    Some(view! {
+                                                        <span class="badge badge-surface" title="Reviewed Anki headwords in sampled subtitle words from this title">
+                                                            {format!("{:.0}% vocab overlap", 100.0 * entry.known as f64 / entry.total as f64)}
+                                                        </span>
+                                                    })
+                                                })}
+
                                                 {fav_size.map(|sz| view! {
                                                     <span class="badge badge-surface">{sz}</span>
                                                 })}

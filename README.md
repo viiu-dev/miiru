@@ -76,7 +76,7 @@ Environment variables:
 Miiru updates either the newly created note (in automatic mode) or the newest note in the configured deck. The note must match the configured note type. The screenshot uses the matched playback position (or cue midpoint for transcript rows). The clip uses the first audio track and respects subtitle timing offsets and the configured padding. The optional Word mapping uses text explicitly selected from the subtitle. Without a selection, Yomitan’s word stays as entered.
 
 
-The **Source** field contains a local Miiru link to the same torrent, file, and timestamp. Miiru adds title tags and uses speaker metadata or name prefixes when available. **Settings → Subtitles** controls which Anki card states appear in the subtitle highlights. When a line contains a leech, the player can replace its screenshot and audio using the current cue.
+The **Source** field contains a local Miiru link to the same torrent, file, and timestamp. Miiru adds title tags and uses speaker metadata or name prefixes when available. **Settings → Subtitles** controls which Anki card states appear in the subtitle highlights. Add Kaishi or other **Reference decks** under **Settings → Mining & Anki** to include their headwords in vocabulary analysis. When you renew a leech from a reference deck, Miiru moves its reference-deck cards to the mining deck after updating the mapped media fields. Compatible fields are required.
 
 **Episode statistics** lists subtitle word frequencies and i+1 candidates with seekable timestamps. Candidates use subtitle word segmentation and exact headword matching against the configured deck, so inflected forms can appear as unfamiliar words.
 
@@ -84,9 +84,13 @@ The **Source** field contains a local Miiru link to the same torrent, file, and 
 
 In **Settings → Shinchoku**, enter your [Shinchoku](https://github.com/kouzan-org/shinchoku) server URL and account credentials. Choose **Test Connection**, then **Save Shinchoku Settings**. Use a Shinchoku version with the v1 telemetry API, finish account setup in Shinchoku, and use HTTPS for remote servers. Keep Miiru settings backups private because they include credentials.
 
-- **Send playback and mining telemetry** records active playback intervals, completed pauses, and the first successful capture of an Anki note with an identified term. Capturing the same note again updates its Miiru history. Playback events include a video identifier, filename, and position. Mining events include the captured term.
+- **Send playback and mining telemetry** records active playback intervals, completed pauses, and the first successful capture of an Anki note with an identified term. Capturing the same note again updates its Miiru history. Episode starts and finishes include the title, playback speed and subtitle settings, with genres and Japanese cast from AniList when the title matches. Completed watches include free-flow subtitle counts, word and kanji frequencies, and speech-style markers. Mining events include the captured term, example sentence and timestamped source link.
 - **Send the watch-time metric** adds elapsed Japanese watching hours to Shinchoku. Leave it off if another integration already tracks those sessions. Anki can continue supplying vocabulary and kanji totals.
-- **Statistics** displays Shinchoku’s Miiru activity for today and the last 30 days (UTC), top videos, and Japanese progress across connected sources. Use the learning curve’s metric and range controls to inspect individual dates.
+- **Statistics** displays Shinchoku’s Miiru activity for today and the last 30 days (UTC), top videos, and Japanese progress across connected sources. Use the learning curve’s metric and range controls to inspect individual dates. Search **Mined words** by term, phrase or exact source link. **Sync mining history** imports past local captures. **Sync Anki retention** reads review answers while Anki is open and queues episode-level totals for Shinchoku.
+
+The Favourites badge shows the share of sampled Japanese subtitle tokens matching reviewed Anki headwords when each episode was watched. The episode-end panel counts words in the subtitle track and shows free-flow viewing when enough lines were observed. Episode analysis uses the primary track displayed for the most playback time.
+
+**Settings → Player → Normalize playback audio** is on by default and uses real-time compression to reduce volume swings.
 
 Both uploads are optional. Miiru queues completed events locally and retries delivery when Shinchoku is temporarily unavailable. Uploads start after you enable them. Intervals are attributed to their start date.
 
@@ -122,3 +126,5 @@ Both uploads are optional. Miiru queues completed events locally and retries del
 - [ ] User registration and session authentication layered onto the existing `user_id`-scoped SQLite tables
 - [ ] Per-user theme, source configuration, Jimaku API key, and cross-device playback resume sync
 - [ ] Optional browser-compatible remuxing/transcoding fallback for unsupported codecs (e.g. HEVC / 10-bit MKV)
+
+Enable **Encrypt new logs** in Shinchoku under **Settings → Data**, then enter the same account password in Miiru's Shinchoku settings. Miiru encrypts new metric and telemetry uploads on the Miiru host while the setting is on. Existing logs keep their original format. View encrypted entries in Shinchoku's **Learning data**. Server-generated reports and search use readable entries.
