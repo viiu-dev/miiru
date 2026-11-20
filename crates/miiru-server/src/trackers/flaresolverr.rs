@@ -481,6 +481,9 @@ impl FlareSolverrProcessManager {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        // Own process group so the whole tree (chromedriver + chrome-bin) can be killed together.
+        #[cfg(unix)]
+        cmd.process_group(0);
 
         if !has_binary_in_path("Xvfb") {
             cmd.env("HEADLESS", "false");
@@ -508,7 +511,8 @@ impl FlareSolverrProcessManager {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
         if !port_ready {
-            let _ = child.kill().await;
+            kill_process_tree(&mut child).await;
+            kill_orphaned_flaresolverr(&abs_bin).await;
             bail!("FlareSolverr did not start listening on port {port} within 30s");
         }
 
@@ -528,10 +532,16 @@ impl FlareSolverrProcessManager {
 
     pub async fn stop(&self, cfg: &FlareSolverrConfig) -> Result<FlareSolverrManageStatus> {
         let _op_guard = self.op_lock.lock().await;
+        self.terminate_all().await;
+        Ok(self.status(cfg).await)
+    }
+
+    /// Kills the managed FlareSolverr process tree plus any leftover chrome/chromedriver
+    /// processes from earlier runs. Called on stop, and when Miiru itself shuts down.
+    pub async fn terminate_all(&self) {
         let mut guard = self.child.lock().await;
         if let Some(mut ch) = guard.take() {
-            let _ = ch.kill().await;
-            let _ = ch.wait().await;
+            kill_process_tree(&mut ch).await;
         }
         drop(guard);
 
@@ -540,8 +550,6 @@ impl FlareSolverrProcessManager {
             let abs_or_bin = std::fs::canonicalize(&bin).unwrap_or(bin);
             kill_orphaned_flaresolverr(&abs_or_bin).await;
         }
-
-        Ok(self.status(cfg).await)
     }
 }
 
@@ -667,27 +675,51 @@ fi
     Ok(())
 }
 
-/// Sends SIGTERM via `pkill -f` to any orphaned FlareSolverr process matching `abs_bin`.
+/// Kills a spawned FlareSolverr and its whole process group (chromedriver, chrome-bin, ...).
+async fn kill_process_tree(child: &mut Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        // The child leads its own process group (`process_group(0)`), so `-pid` hits every descendant.
+        let _ = tokio::process::Command::new("kill")
+            .args(["-KILL", "--", &format!("-{pid}")])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+    }
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}
+
+/// Kills every process whose command line lives under the FlareSolverr install directory
+/// (FlareSolverr itself, chromedriver and the bundled `chrome-bin` browsers). Matching on the
+/// install directory, not just the main binary, is what catches orphaned Chrome processes.
 async fn kill_orphaned_flaresolverr(abs_bin: &Path) {
-    let Some(target) = abs_bin.to_str() else {
+    let Some(target) = abs_bin.parent().and_then(|p| p.to_str()) else {
         return;
     };
-    let killed = tokio::process::Command::new("pkill")
-        .arg("-f")
-        .arg(target)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .await
-        .map(|s| s.success())
-        .unwrap_or(false);
+    // Trailing slash avoids matching sibling directories with the same prefix.
+    let pattern = format!("{target}/");
 
-    if killed {
-        for _ in 0..10 {
+    for signal in ["-TERM", "-KILL"] {
+        let killed = tokio::process::Command::new("pkill")
+            .arg(signal)
+            .arg("-f")
+            .arg(&pattern)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !killed {
+            return;
+        }
+        for _ in 0..15 {
             tokio::time::sleep(Duration::from_millis(100)).await;
             let still_up = tokio::process::Command::new("pgrep")
                 .arg("-f")
-                .arg(target)
+                .arg(&pattern)
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status()
@@ -695,7 +727,7 @@ async fn kill_orphaned_flaresolverr(abs_bin: &Path) {
                 .map(|s| s.success())
                 .unwrap_or(false);
             if !still_up {
-                break;
+                return;
             }
         }
     }
@@ -710,4 +742,67 @@ fn has_binary_in_path(name: &str) -> bool {
             })
         })
         .unwrap_or(false)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn alive(pid: i32) -> bool {
+        std::path::Path::new(&format!("/proc/{pid}")).exists()
+            && std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .map(|s| !s.contains(") Z "))
+                .unwrap_or(false)
+    }
+
+    async fn wait_pid(file: &Path) -> i32 {
+        for _ in 0..50 {
+            if let Ok(s) = std::fs::read_to_string(file)
+                && let Ok(pid) = s.trim().parse()
+            {
+                return pid;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("grandchild pid file never appeared");
+    }
+
+    #[tokio::test]
+    async fn kill_process_tree_also_kills_grandchildren() {
+        let dir = std::env::temp_dir().join(format!("miiru-fs-tree-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("grandchild.pid");
+        let script = format!("sleep 300 & echo $! > {}; wait", pid_file.display());
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.arg("-c").arg(script).process_group(0).kill_on_drop(true);
+        let mut child = cmd.spawn().unwrap();
+        let grandchild = wait_pid(&pid_file).await;
+        assert!(alive(grandchild));
+
+        kill_process_tree(&mut child).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!alive(grandchild), "grandchild survived kill_process_tree");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn kill_orphaned_matches_processes_in_the_install_directory() {
+        let dir = std::env::temp_dir().join(format!("miiru-fs-orphan-{}", std::process::id()));
+        let chrome_dir = dir.join("flaresolverr/_internal/chrome");
+        std::fs::create_dir_all(&chrome_dir).unwrap();
+        // A stand-in for a leaked `chrome-bin`: a copy of `sleep` living under the install dir.
+        let fake_chrome = chrome_dir.join("chrome-bin");
+        std::fs::copy("/bin/sleep", &fake_chrome).unwrap();
+        let mut orphan = std::process::Command::new(&fake_chrome)
+            .arg("300")
+            .spawn()
+            .unwrap();
+        let pid = orphan.id() as i32;
+        assert!(alive(pid));
+
+        kill_orphaned_flaresolverr(&dir.join("flaresolverr/flaresolverr")).await;
+        let _ = orphan.wait();
+        assert!(!alive(pid), "orphaned chrome-bin survived cleanup");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
