@@ -1,3 +1,7 @@
+use aikyatchi::{
+    Button, ButtonSize, ButtonVariant, Checkbox, Divider, Field, Notice, PickerItem, Section,
+    SegmentedPicker, Tone,
+};
 use leptos::prelude::*;
 use miiru_shared::{
     AppSettings,
@@ -17,6 +21,7 @@ pub(super) fn MiningSettingsPanel(
     let catalog = RwSignal::new(Option::<MiningCatalog>::None);
     let busy = RwSignal::new(false);
     let error = RwSignal::new(Option::<String>::None);
+
     let refresh = move || {
         let req = settings.with_untracked(|s| MiningCatalogRequest {
             url: s.general.ankiconnect_url.clone(),
@@ -42,194 +47,217 @@ pub(super) fn MiningSettingsPanel(
     };
     refresh();
 
+    let screenshot_items = vec![
+        PickerItem::new("webp", "WebP"),
+        PickerItem::new("jpg", "JPEG"),
+        PickerItem::new("png", "PNG"),
+    ];
+
     view! {
-        <section class="card">
-            <h2 class="section-title">"Mining"</h2>
-            <p class="page-subtitle">
-                "Use the same deck and note type as Yomitan. After adding a card there, use Update Anki in the player to attach the current subtitle and media."
-            </p>
-            <div class="form-grid">
-                <label class="field">
-                    <span class="field-label">"AnkiConnect URL"</span>
-                    <input
-                        class="input"
-                        type="url"
-                        disabled=move || busy.get()
-                        prop:value=move || settings.with(|s| s.general.ankiconnect_url.clone())
-                        on:input=move |ev| {
-                            settings.update(|s| s.general.ankiconnect_url = event_target_value(&ev));
-                            catalog.set(None);
-                            error.set(None);
-                        }
-                    />
-                </label>
-                <div class="action-row">
-                    <button type="button" class="btn btn-ghost" disabled=move || busy.get()
-                        on:click=move |_| refresh()
+        <Section
+            title="Anki Mining"
+            description="Connect AnkiConnect, pick your target deck and note type, and map mined sentence/media fields."
+        >
+            <div class="ak-stack">
+                <div class="miiru-form-row">
+                    <div class="miiru-flex-1">
+                        <Field label="AnkiConnect URL">
+                            <input
+                                class="ak-input"
+                                type="url"
+                                disabled=move || busy.get()
+                                prop:value=move || settings.with(|s| s.general.ankiconnect_url.clone())
+                                on:change=move |ev| {
+                                    settings.update(|s| s.general.ankiconnect_url = event_target_value(&ev));
+                                }
+                            />
+                        </Field>
+                    </div>
+                    <Button
+                        variant=ButtonVariant::Secondary
+                        disabled=Signal::derive(move || busy.get())
+                        on_press=Callback::new(move |_| refresh())
                     >
                         <IconRefreshCw size=15 />
-                        <span>{move || if busy.get() { "Connecting…" } else { "Refresh from Anki" }}</span>
-                    </button>
+                        <span>{move || if busy.get() { "Loading…" } else { "Load decks & fields" }}</span>
+                    </Button>
                 </div>
+
                 <Show when=move || error.get().is_some()>
-                    <div class="alert alert-danger field-wide" role="alert">
+                    <Notice tone=Tone::Danger announce=true>
                         {move || error.get().unwrap_or_default()}
-                    </div>
+                    </Notice>
                 </Show>
-                <label class="field">
-                    <span class="field-label">"Deck"</span>
-                    <AnkiPicker
-                        options=Signal::derive(move || catalog.with(|c| c.as_ref().map(|c| c.decks.clone()).unwrap_or_default()))
-                        selected=Signal::derive(move || settings.with(|s| s.mining.deck.clone()))
-                        on_select=Callback::new(move |deck| settings.update(|s| s.mining.deck = deck))
-                        disabled=busy
-                        placeholder="Choose a deck"
-                    />
-                </label>
-                <label class="field">
-                    <span class="field-label">"Note type"</span>
-                    <AnkiPicker
-                        options=Signal::derive(move || catalog.with(|c| c.as_ref().map(|c| c.models.clone()).unwrap_or_default()))
-                        selected=Signal::derive(move || settings.with(|s| s.mining.model.clone()))
-                        on_select=Callback::new(move |model| {
-                            settings.update(|s| {
-                                s.mining.model = model;
-                                s.mining.fields.clear();
-                            });
-                            catalog.update(|c| {
-                                if let Some(c) = c {
-                                    c.fields.clear();
+
+                <div class="miiru-form-grid">
+                    <Field label="Target Deck">
+                        <AnkiPicker
+                            options=Signal::derive(move || catalog.with(|c| c.as_ref().map(|c| c.decks.clone()).unwrap_or_default()))
+                            selected=Signal::derive(move || settings.with(|s| s.mining.deck.clone()))
+                            on_select=Callback::new(move |deck| settings.update(|s| s.mining.deck = deck))
+                            disabled=busy
+                            placeholder="Latest card deck"
+                        />
+                    </Field>
+                    <Field label="Note Type">
+                        <AnkiPicker
+                            options=Signal::derive(move || catalog.with(|c| c.as_ref().map(|c| c.models.clone()).unwrap_or_default()))
+                            selected=Signal::derive(move || settings.with(|s| s.mining.model.clone()))
+                            on_select=Callback::new(move |model| {
+                                settings.update(|s| {
+                                    s.mining.model = model;
+                                    s.mining.fields.clear();
+                                });
+                                refresh();
+                            })
+                            disabled=busy
+                            placeholder="Latest card note type"
+                        />
+                    </Field>
+                </div>
+
+                <div class="miiru-form-grid">
+                    <Field label="Audio padding on each side (ms)">
+                        <input
+                            class="ak-input"
+                            type="number"
+                            min="0"
+                            max="10000"
+                            step="50"
+                            prop:value=move || settings.with(|s| s.general.mining_audio_padding_ms.to_string())
+                            on:input=move |ev| {
+                                if let Ok(v) = event_target_value(&ev).parse::<u64>() {
+                                    settings.update(|s| s.general.mining_audio_padding_ms = v.min(10_000));
                                 }
+                            }
+                        />
+                    </Field>
+                    <div class="ak-stack" style="gap: 6px;">
+                        <SegmentedPicker
+                            name="mining-screenshot-format"
+                            label="Screenshot format"
+                            show_label=true
+                            size=ButtonSize::Small
+                            items=screenshot_items
+                            selected=Signal::derive(move || settings.with(|s| s.general.mining_screenshot_format.clone()))
+                            on_change=Callback::new(move |val: String| {
+                                settings.update(|s| s.general.mining_screenshot_format = val);
+                            })
+                        />
+                    </div>
+                </div>
+
+                <Checkbox
+                    label="Automatically update new Yomitan cards while watching (audio, screenshot, sentence & source link)"
+                    checked=Signal::derive(move || settings.with(|s| s.mining.auto_update_new_notes))
+                    on_change=Callback::new(move |checked| {
+                        settings.update(|s| s.mining.auto_update_new_notes = checked);
+                    })
+                />
+
+                <Divider />
+
+                <div class="ak-stack">
+                    <h3 class="miiru-subsection-title">"Field Mappings"</h3>
+                    <div class="miiru-field-map-list">
+                        {MiningField::ALL.into_iter().map(|kind| view! {
+                            <div class="miiru-field-map-row">
+                                <div class="miiru-flex-1">
+                                    <Field label=kind.label() hint=kind.description()>
+                                        <AnkiPicker
+                                            options=Signal::derive(move || catalog.with(|c| c.as_ref().map(|c| c.fields.clone()).unwrap_or_default()))
+                                            selected=Signal::derive(move || settings.with(|s| s.mining.fields.get(&kind).map(|m| m.field.clone()).unwrap_or_default()))
+                                            on_select=Callback::new(move |field| settings.update(|s| {
+                                                s.mining.fields.entry(kind).or_default().field = field;
+                                            }))
+                                            disabled=busy
+                                            placeholder="Do not fill"
+                                        />
+                                    </Field>
+                                </div>
+                                <Checkbox
+                                    label="Overwrite"
+                                    checked=Signal::derive(move || settings.with(|s| s.mining.fields.get(&kind).is_none_or(|m| m.overwrite)))
+                                    on_change=Callback::new(move |checked| settings.update(|s| {
+                                        s.mining.fields.entry(kind).or_default().overwrite = checked;
+                                    }))
+                                />
+                            </div>
+                        }).collect_view()}
+                    </div>
+                </div>
+
+                <Divider />
+
+                <div class="ak-stack">
+                    <h3 class="miiru-subsection-title">"Reference Decks (Known-Word Coverage)"</h3>
+                    <For
+                        each=move || {
+                            let mut decks = catalog
+                                .with(|c| c.as_ref().map(|c| c.decks.clone()).unwrap_or_default());
+                            settings.with(|s| {
+                                decks.extend(s.mining.reference_decks.keys().cloned());
+                                decks.retain(|deck| deck != &s.mining.deck);
                             });
-                            refresh();
-                        })
-                        disabled=busy
-                        placeholder="Choose a note type"
-                    />
-                </label>
-                <fieldset class="field field-wide">
-                    <legend>"Reference decks"</legend>
-                    <p class="text-sub">"Include decks such as Kaishi in vocabulary analysis. A renewed leech moves to your mining deck when its note type has the mapped media fields."</p>
-                    <For each=move || {
-                        let mut decks = catalog.with(|catalog| catalog.as_ref().map(|c| c.decks.clone()).unwrap_or_default());
-                        settings.with(|s| {
-                            decks.extend(s.mining.reference_decks.keys().cloned());
-                            decks.retain(|deck| deck != &s.mining.deck);
-                        });
-                        decks.sort();
-                        decks.dedup();
-                        decks
-                    } key=|deck| deck.clone() children=move |deck| {
-                        let checked_deck = deck.clone();
-                        let toggle_deck = deck.clone();
-                        let display_deck = deck.clone();
-                        let value_deck = deck.clone();
-                        view! {
-                            <label class="field">
-                                <span class="field-label">{display_deck}</span>
-                                <input type="checkbox"
-                                    prop:checked=move || settings.with(|s| s.mining.reference_decks.contains_key(&checked_deck))
-                                    on:change=move |ev| settings.update(|s| {
-                                        if event_target_checked(&ev) {
-                                            s.mining.reference_decks.entry(toggle_deck.clone()).or_default();
-                                        } else {
-                                            s.mining.reference_decks.remove(&toggle_deck);
-                                        }
-                                    })
-                                />
-                            </label>
-                            <label class="field">
-                                <span class="field-label">"Headword field"</span>
-                                <input class="input" placeholder="Detect automatically"
-                                    disabled=move || !settings.with(|s| s.mining.reference_decks.contains_key(&value_deck))
-                                    prop:value={let deck = deck.clone(); move || settings.with(|s| s.mining.reference_decks.get(&deck).cloned().unwrap_or_default())}
-                                    on:change=move |ev| settings.update(|s| {
-                                        if let Some(field) = s.mining.reference_decks.get_mut(&deck) {
-                                            *field = event_target_value(&ev);
-                                        }
-                                    })
-                                />
-                            </label>
+                            decks.sort();
+                            decks.dedup();
+                            decks
                         }
-                    } />
-                </fieldset>
-                <label class="field">
-                    <span class="field-label">"Audio padding on each side (ms)"</span>
-                    <input
-                        class="input"
-                        type="number"
-                        min="0"
-                        max="10000"
-                        prop:value=move || settings.with(|s| s.general.mining_audio_padding_ms.to_string())
-                        on:change=move |ev| {
-                            if let Ok(ms) = event_target_value(&ev).parse::<u64>() {
-                                settings.update(|s| s.general.mining_audio_padding_ms = ms.min(10_000));
+                        key=|deck| deck.clone()
+                        children=move |deck| {
+                            let checked_deck = deck.clone();
+                            let toggle_deck = deck.clone();
+                            let display_deck = deck.clone();
+                            let value_deck = deck.clone();
+                            let edit_deck = deck.clone();
+                            view! {
+                                <div class="miiru-field-map-row">
+                                    <Checkbox
+                                        label=display_deck
+                                        checked=Signal::derive(move || settings.with(|s| s.mining.reference_decks.contains_key(&checked_deck)))
+                                        on_change=Callback::new(move |checked| settings.update(|s| {
+                                            if checked {
+                                                s.mining.reference_decks.entry(toggle_deck.clone()).or_default();
+                                            } else {
+                                                s.mining.reference_decks.remove(&toggle_deck);
+                                            }
+                                        }))
+                                    />
+                                    <div class="miiru-flex-1">
+                                        <Field label="Headword field">
+                                            <input
+                                                class="ak-input"
+                                                placeholder="Detect automatically"
+                                                disabled=move || !settings.with(|s| s.mining.reference_decks.contains_key(&value_deck))
+                                                prop:value={
+                                                    let deck = deck.clone();
+                                                    move || settings.with(|s| s.mining.reference_decks.get(&deck).cloned().unwrap_or_default())
+                                                }
+                                                on:change=move |ev| settings.update(|s| {
+                                                    if let Some(field) = s.mining.reference_decks.get_mut(&edit_deck) {
+                                                        *field = event_target_value(&ev);
+                                                    }
+                                                })
+                                            />
+                                        </Field>
+                                    </div>
+                                </div>
                             }
                         }
                     />
-                </label>
-                <label class="field">
-                    <span class="field-label">"Screenshot format"</span>
-                    <select
-                        class="select"
-                        prop:value=move || settings.with(|s| s.general.mining_screenshot_format.clone())
-                        on:change=move |ev| settings.update(|s| s.general.mining_screenshot_format = event_target_value(&ev))
+                </div>
+
+                <div class="ak-cluster">
+                    <Button
+                        variant=ButtonVariant::Primary
+                        on_press=Callback::new(move |_| on_save.run(()))
                     >
-                        <option value="webp">"WebP"</option>
-                        <option value="jpg">"JPEG"</option>
-                        <option value="png">"PNG"</option>
-                    </select>
-                </label>
-                <label class="checkbox-label field-wide">
-                    <input
-                        type="checkbox"
-                        prop:checked=move || settings.with(|s| s.mining.auto_update_new_notes)
-                        on:change=move |ev| {
-                            let checked = event_target_checked(&ev);
-                            settings.update(|s| s.mining.auto_update_new_notes = checked);
-                        }
-                    />
-                    <span>"Automatically enrich new Yomitan cards in Anki while watching"</span>
-                </label>
+                        <IconCheck size=15 />
+                        <span>"Save Mining Settings"</span>
+                    </Button>
+                </div>
             </div>
-
-            <h3 class="section-title">"Anki fields"</h3>
-            <p class="page-subtitle">"Map each value to a separate field. Leave the Word field unmapped to keep Yomitan’s headword, or select subtitle text when you want Miiru to supply the word."</p>
-            <div class="form-grid">
-                {MiningField::ALL.into_iter().map(|kind| view! {
-                    <label class="field">
-                        <span class="field-label">{kind.label()}</span>
-                        <AnkiPicker
-                            options=Signal::derive(move || catalog.with(|c| c.as_ref().map(|c| c.fields.clone()).unwrap_or_default()))
-                            selected=Signal::derive(move || settings.with(|s| s.mining.fields.get(&kind).map(|m| m.field.clone()).unwrap_or_default()))
-                            on_select=Callback::new(move |field| settings.update(|s| {
-                                s.mining.fields.entry(kind).or_default().field = field;
-                            }))
-                            disabled=busy
-                            placeholder="Leave unmapped"
-                        />
-                    </label>
-                    <label class="checkbox-label">
-                        <input
-                            type="checkbox"
-                            aria-label=format!("Overwrite existing {} field", kind.label())
-                            prop:checked=move || settings.with(|s| s.mining.fields.get(&kind).is_none_or(|m| m.overwrite))
-                            on:change=move |ev| settings.update(|s| {
-                                s.mining.fields.entry(kind).or_default().overwrite = event_target_checked(&ev);
-                            })
-                        />
-                        "Overwrite existing value"
-                    </label>
-                }).collect_view()}
-            </div>
-
-            <div class="action-row">
-                <button type="button" class="btn btn-primary" on:click=move |_| on_save.run(())>
-                    <IconCheck size=15 />
-                    <span>"Save Mining Settings"</span>
-                </button>
-            </div>
-        </section>
+        </Section>
     }
 }
 
@@ -242,7 +270,9 @@ fn AnkiPicker(
     placeholder: &'static str,
 ) -> impl IntoView {
     view! {
-        <select class="select" disabled=move || disabled.get()
+        <select
+            class="ak-input"
+            disabled=move || disabled.get()
             on:change=move |ev| on_select.run(event_target_value(&ev))
         >
             <option value="" prop:selected=move || selected.with(String::is_empty)>{placeholder}</option>
@@ -254,8 +284,10 @@ fn AnkiPicker(
                 }
                 choices.into_iter().map(|name| {
                     let is_selected = name == current;
-                    let value = name.clone();
-                    view! { <option value=value selected=is_selected>{name}</option> }
+                    let label = name.clone();
+                    view! {
+                        <option value=name prop:selected=is_selected>{label}</option>
+                    }
                 }).collect_view()
             }}
         </select>

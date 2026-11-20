@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 miiru-shared = { path = "../miiru-shared" }
+aikyatchi = { workspace = true }
 anyhow = "1"
 axum = "0.8"
 base64 = "0.22"

@@ -1,13 +1,15 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-ak-theme="catppuccin-mocha">
 <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Miiru</title>
+    <link rel="stylesheet" href="/assets/aikyatchi.css" />
     <link rel="stylesheet" href="/style.css" />
 </head>
-<body style="background-color: #1e1e2e; color: #cdd6f4;">
+<body class="ak-ui" data-ak-theme="catppuccin-mocha">
     <noscript>Miiru requires JavaScript and WebAssembly to run in your browser.</noscript>
+    <script type="module" src="/assets/aikyatchi.js"></script>
     <script type="module">
         import init from "/pkg/miiru_client.js";
         init({ module_or_path: "/pkg/miiru_client_bg.wasm" });

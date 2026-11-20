@@ -3,6 +3,7 @@ use std::{
     sync::Arc,
 };
 
+use aikyatchi::{Badge, Button, ButtonSize, ButtonVariant, EmptyState, Section, Tone};
 use leptos::prelude::*;
 use miiru_shared::{
     mining::{AnkiHighlights, AnkiWord, CardKind},
@@ -498,47 +499,98 @@ pub fn EpisodeStatistics(
         })
     });
     view! {
-        <details class="card episode-statistics" on:toggle=move |ev| {
-            if let Some(target) = ev.target().and_then(|target| target.dyn_into::<web_sys::Element>().ok()) {
-                open.set(target.has_attribute("open"));
-            }
-        }>
-            <summary><h2>"Episode statistics"</h2></summary>
-            <Show when=move || open.get()>
-                <Show when=move || track.with(|track| track.is_some())
-                    fallback=|| view! { <p class="text-sub">"Load a subtitle track to see episode statistics."</p> }>
-                    <p>{move || summary.with(|(cues, total, unique, _)| format!("{cues} cues · {total} words · {unique} unique words"))}</p>
-                    <h3>"Most-used words"</h3>
-                    <ul class="word-frequency">
-                        <For each=move || summary.with(|(_, _, _, top)| top.clone())
-                            key=|(word, count)| (word.clone(), *count)
-                            children=move |(word, count)| view! { <li>{word} <span class="text-sub">{count}</span></li> } />
-                    </ul>
-                    <h3>{move || format!("i+1 sentences ({})", candidates.with(Vec::len))}</h3>
-                    <p class="text-sub">{move || deck_words.with(|state| match state {
-                        Err(err) => format!("Anki deck unavailable. {err}"),
-                        Ok(None) => "Loading Anki deck…".into(),
-                        Ok(Some(cards)) if cards.is_empty() => "Choose a populated Anki deck in Settings → Mining & Anki.".into(),
-                        Ok(Some(_)) => "Subtitle lines with one distinct word absent from your Anki deck. Common particles are ignored.".into(),
-                    })}</p>
-                    <ul class="sentence-candidates">
-                        <For each=move || candidates.get()
-                            key=|(cue, word)| (cue.index, cue.start_ms, cue.text.clone(), word.clone())
-                            children=move |(cue, word)| {
-                                let start = cue.start_ms;
-                                view! { <li>
-                                    <button type="button" class="btn btn-ghost btn-sm"
-                                        on:click=move |_| seek.run(cue_media_time(start, offset_ms.get_untracked()) as f64 / 1000.0)>
-                                        {move || format_duration_sec(cue_media_time(start, offset_ms.get()) as f64 / 1000.0)}
-                                    </button>
-                                    <span>{cue.text}</span>
-                                    <span class="badge badge-surface">{word}</span>
-                                </li> }
-                            } />
-                    </ul>
+        <Section class="episode-statistics">
+            <details
+                class="miiru-stats-details"
+                on:toggle=move |ev| {
+                    if let Some(target) = ev.target().and_then(|target| target.dyn_into::<web_sys::Element>().ok()) {
+                        open.set(target.has_attribute("open"));
+                    }
+                }
+            >
+                <summary class="miiru-stats-summary">
+                    <span>"Episode statistics"</span>
+                    <Show when=move || track.with(Option::is_some)>
+                        <Badge tone=Tone::Info>
+                            {move || format!("i+1: {}", candidates.with(Vec::len))}
+                        </Badge>
+                    </Show>
+                </summary>
+                <Show when=move || open.get()>
+                    <Show
+                        when=move || track.with(|track| track.is_some())
+                        fallback=|| view! {
+                            <EmptyState
+                                title="No subtitle track loaded"
+                                description="Load a subtitle track to analyze vocabulary frequency and i+1 sentences."
+                            />
+                        }
+                    >
+                        <div class="ak-stack" style="margin-top: 12px;">
+                            <div class="ak-cluster">
+                                <Badge tone=Tone::Neutral>
+                                    {move || summary.with(|(cues, _, _, _)| format!("{cues} cues"))}
+                                </Badge>
+                                <Badge tone=Tone::Neutral>
+                                    {move || summary.with(|(_, total, _, _)| format!("{total} words"))}
+                                </Badge>
+                                <Badge tone=Tone::Neutral>
+                                    {move || summary.with(|(_, _, unique, _)| format!("{unique} unique"))}
+                                </Badge>
+                            </div>
+                            <h3 class="miiru-subsection-title">"Most-used words"</h3>
+                            <ul class="word-frequency">
+                                <For
+                                    each=move || summary.with(|(_, _, _, top)| top.clone())
+                                    key=|(word, count)| (word.clone(), *count)
+                                    children=move |(word, count)| view! {
+                                        <li class="miiru-word-chip">
+                                            <span>{word}</span>
+                                            <Badge tone=Tone::Neutral>{count}</Badge>
+                                        </li>
+                                    }
+                                />
+                            </ul>
+                            <h3 class="miiru-subsection-title">
+                                {move || format!("i+1 sentences ({})", candidates.with(Vec::len))}
+                            </h3>
+                            <p class="miiru-muted-note">
+                                {move || deck_words.with(|state| match state {
+                                    Err(err) => format!("Anki deck unavailable. {err}"),
+                                    Ok(None) => "Loading Anki deck…".into(),
+                                    Ok(Some(cards)) if cards.is_empty() => "Choose a populated Anki deck in Settings → Anki Mining.".into(),
+                                    Ok(Some(_)) => "Subtitle lines with one distinct word absent from your Anki deck. Common particles are ignored.".into(),
+                                })}
+                            </p>
+                            <ul class="sentence-candidates">
+                                <For
+                                    each=move || candidates.get()
+                                    key=|(cue, word)| (cue.index, cue.start_ms, cue.text.clone(), word.clone())
+                                    children=move |(cue, word)| {
+                                        let start = cue.start_ms;
+                                        view! {
+                                            <li class="miiru-candidate-row">
+                                                <Button
+                                                    variant=ButtonVariant::Ghost
+                                                    size=ButtonSize::Small
+                                                    on_press=Callback::new(move |_| {
+                                                        seek.run(cue_media_time(start, offset_ms.get_untracked()) as f64 / 1000.0);
+                                                    })
+                                                >
+                                                    {move || format_duration_sec(cue_media_time(start, offset_ms.get()) as f64 / 1000.0)}
+                                                </Button>
+                                                <span class="miiru-flex-1" lang="ja">{cue.text}</span>
+                                                <Badge tone=Tone::Info>{word}</Badge>
+                                            </li>
+                                        }
+                                    }
+                                />
+                            </ul>
+                        </div>
+                    </Show>
                 </Show>
-            </Show>
-        </details>
+            </details>
+        </Section>
     }
 }
 

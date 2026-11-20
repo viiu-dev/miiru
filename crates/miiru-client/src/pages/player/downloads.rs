@@ -1,5 +1,9 @@
 use std::time::Duration;
 
+use aikyatchi::{
+    Badge, Button, ButtonSize, ButtonVariant, Field, LoadingSpinner, Notice, ProgressBar,
+    ProgressOptions, Section, Tone,
+};
 use leptos::prelude::*;
 use miiru_shared::{
     episode::{DownloadPlan, DownloadProgress, DownloadRequest, EpisodeSubtitles},
@@ -100,79 +104,133 @@ pub fn EpisodeDownload(
         <div class="episode-download">
             {move || {
                 match progress.get() {
-                    Some(state) if state.complete => view! { <span class="badge badge-surface">"Downloaded"</span> }.into_any(),
+                    Some(state) if state.complete => view! { <Badge tone=Tone::Success>"Downloaded"</Badge> }.into_any(),
                     Some(state) if state.error.is_none() => {
-                        let percent = if state.total_bytes == 0 { 0 } else { state.written_bytes.saturating_mul(100) / state.total_bytes };
+                        let percent = if state.total_bytes == 0 {
+                            0.0
+                        } else {
+                            (state.written_bytes as f64 / state.total_bytes as f64 * 100.0).clamp(0.0, 100.0)
+                        };
                         view! {
                             <div class="download-progress">
-                                <progress aria-label="Episode download progress" max=state.total_bytes.max(1) value=state.written_bytes></progress>
-                                <span>{format!("{}%", percent.min(100))}</span>
+                                <ProgressBar
+                                    label="Episode download progress"
+                                    value=Signal::derive(move || percent)
+                                    options=ProgressOptions {
+                                        max: 100.0,
+                                        show_percentage: true,
+                                        ..Default::default()
+                                    }
+                                />
                             </div>
                         }.into_any()
                     }
                     _ => view! {
-                        <button class="btn btn-secondary btn-sm" type="button"
-                            on:click=move |_| {
+                        <Button
+                            variant=ButtonVariant::Secondary
+                            size=ButtonSize::Small
+                            on_press=Callback::new(move |_| {
                                 refresh_plan();
                                 open.set(true);
-                            }>
-                            <IconDownload size=14 /><span>"Download"</span>
-                        </button>
+                            })
+                        >
+                            <IconDownload size=14 />
+                            <span>"Download"</span>
+                        </Button>
                     }.into_any(),
                 }
             }}
             {move || progress.with(|state| state.as_ref().and_then(|state| state.error.clone())).map(|err| {
-                view! { <span class="download-error" role="alert">{err}</span> }
+                view! { <Notice tone=Tone::Danger announce=true>{err}</Notice> }
             })}
             <Show when=move || open.get()>
-                <div class="modal-backdrop">
-                    <section class="modal-card card" role="dialog" aria-modal="true" aria-labelledby="episode-download-label">
-                        <div class="modal-header"><h3 id="episode-download-label">"Download for offline playback"</h3></div>
-                        <label class="field">
-                            <span class="field-label">"Destination folder on the Miiru server"</span>
-                            <input class="input" type="text" prop:value=move || folder.get()
-                                on:input=move |ev| folder.set(event_target_value(&ev))
-                                on:change=move |_| refresh_plan() />
-                        </label>
-                        <Show when=move || plan_pending.get()><p class="text-sub">"Preparing download details…"</p></Show>
-                        {move || plan.get().map(|plan| view! {
-                            <dl class="download-plan">
-                                <dt>"Title"</dt><dd>{plan.title}</dd>
-                                <dt>"Episode"</dt><dd>{plan.episode}</dd>
-                                <dt>"Size"</dt><dd>{format_bytes(plan.total_bytes)}</dd>
-                                <dt>"Location"</dt><dd>{plan.location}</dd>
-                                <dt>"Subtitles"</dt><dd>{if plan.subtitles.is_empty() { "None".into() } else { plan.subtitles.join(", ") }}</dd>
-                            </dl>
-                        })}
-                        <Show when=move || error.get().is_some()>
-                            <p class="alert alert-danger" role="alert">{move || error.get().unwrap_or_default()}</p>
-                        </Show>
-                        <div class="modal-actions">
-                            <button class="btn btn-ghost" type="button"
-                                disabled=move || starting.get() on:click=move |_| open.set(false)>"Cancel"</button>
-                            <button class="btn btn-primary" type="button"
-                                disabled=move || plan.get().is_none() || starting.get()
-                                    || request.with(|req| req.as_ref().and_then(|r| r.location.clone())) != Some(folder.get())
-                                on:click=move |_| {
-                                    let target = episode.get_untracked();
-                                    let Some((torrent, file)) = target else { return; };
-                                    let Some(req) = request.get_untracked() else { return; };
-                                    starting.set(true);
-                                    leptos::task::spawn_local(async move {
-                                        let result = api::download_post(torrent, file, false, &req).await;
-                                        if episode.try_get_untracked().flatten() != target { return; }
-                                        starting.try_set(false);
-                                        match result {
-                                            Ok(value) => {
-                                                progress.try_set(Some(value));
-                                                open.try_set(false);
-                                            }
-                                            Err(err) => { error.try_set(Some(err)); }
-                                        }
-                                    });
-                                }>"Download"</button>
-                        </div>
-                    </section>
+                <div class="miiru-modal-backdrop" on:click=move |_| {
+                    if !starting.get_untracked() {
+                        open.set(false);
+                    }
+                }>
+                    <div
+                        class="miiru-modal-card"
+                        role="dialog"
+                        aria-modal="true"
+                        aria-labelledby="episode-download-label"
+                        on:click=move |ev| ev.stop_propagation()
+                    >
+                        <Section
+                            title="Download for offline playback"
+                            description="Choose a folder on the Miiru server to store the episode and subtitle files."
+                        >
+                            <div id="episode-download-label" class="ak-visually-hidden">
+                                "Download for offline playback"
+                            </div>
+                            <div class="ak-stack">
+                                <Field label="Destination folder on the Miiru server">
+                                    <input
+                                        class="ak-input"
+                                        type="text"
+                                        prop:value=move || folder.get()
+                                        on:input=move |ev| folder.set(event_target_value(&ev))
+                                        on:change=move |_| refresh_plan()
+                                    />
+                                </Field>
+                                <Show when=move || plan_pending.get()>
+                                    <LoadingSpinner label="Preparing download details…" />
+                                </Show>
+                                {move || plan.get().map(|plan| view! {
+                                    <dl class="miiru-download-plan">
+                                        <dt>"Title"</dt><dd>{plan.title}</dd>
+                                        <dt>"Episode"</dt><dd>{plan.episode}</dd>
+                                        <dt>"Size"</dt><dd>{format_bytes(plan.total_bytes)}</dd>
+                                        <dt>"Location"</dt><dd>{plan.location}</dd>
+                                        <dt>"Subtitles"</dt><dd>{if plan.subtitles.is_empty() { "None".into() } else { plan.subtitles.join(", ") }}</dd>
+                                    </dl>
+                                })}
+                                <Show when=move || error.get().is_some()>
+                                    <Notice tone=Tone::Danger announce=true>
+                                        {move || error.get().unwrap_or_default()}
+                                    </Notice>
+                                </Show>
+                                <div class="miiru-modal-actions">
+                                    <Button
+                                        variant=ButtonVariant::Ghost
+                                        disabled=Signal::derive(move || starting.get())
+                                        on_press=Callback::new(move |_| open.set(false))
+                                    >
+                                        "Cancel"
+                                    </Button>
+                                    <Button
+                                        variant=ButtonVariant::Primary
+                                        disabled=Signal::derive(move || {
+                                            plan.get().is_none()
+                                                || starting.get()
+                                                || request.with(|req| req.as_ref().and_then(|r| r.location.clone()))
+                                                    != Some(folder.get())
+                                        })
+                                        on_press=Callback::new(move |_| {
+                                            let target = episode.get_untracked();
+                                            let Some((torrent, file)) = target else { return; };
+                                            let Some(req) = request.get_untracked() else { return; };
+                                            starting.set(true);
+                                            leptos::task::spawn_local(async move {
+                                                let result = api::download_post(torrent, file, false, &req).await;
+                                                if episode.try_get_untracked().flatten() != target { return; }
+                                                starting.try_set(false);
+                                                match result {
+                                                    Ok(value) => {
+                                                        progress.try_set(Some(value));
+                                                        open.try_set(false);
+                                                    }
+                                                    Err(err) => { error.try_set(Some(err)); }
+                                                }
+                                            });
+                                        })
+                                    >
+                                        "Download"
+                                    </Button>
+                                </div>
+                            </div>
+                        </Section>
+                    </div>
                 </div>
             </Show>
         </div>

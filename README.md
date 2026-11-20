@@ -18,8 +18,8 @@ Miiru is structured as a three-crate Cargo workspace so the client, server, and 
 
 ```text
 crates/
-├── miiru-shared/   # Shared domain types, Catppuccin/Rosé Pine palettes, SRT/VTT/ASS subtitle parser
-├── miiru-client/   # Leptos 0.8 CSR WebAssembly SPA (Search, Player + Yomitan DOM overlay, Settings)
+├── miiru-shared/   # Shared domain types, 13 aikyatchi theme keys, SRT/VTT/ASS subtitle parser
+├── miiru-client/   # Leptos 0.8 + aikyatchi WebAssembly SPA (Search, Library, Player + Yomitan DOM overlay, Statistics, Settings)
 └── miiru-server/   # Axum HTTP API, librqbit ephemeral HTTP Range streaming, user-configured indexers, FlareSolverr, Jimaku.cc, SQLite
 ```
 
@@ -106,7 +106,7 @@ Both uploads are optional. Miiru queues completed events locally and retries del
 - [x] Yomitan-Compatible Subtitles: Selectable DOM subtitle overlay (including in fullscreen), always-visible subtitle picker & timing offset below the player, automatic episode subtitle fetching (Jimaku.cc / embedded MKV, enabled by default), release/duration-aware ranking, ASS tag stripping, blur-while-playing audio training mode (`Shift+B`, unblurred on hover/pause), auto-pause at cue end (`Q`), hidden secondary translation subtitles (hold `T` or button to peek, `Shift+T` to pin), and local `.srt`/`.ass`/`.vtt` loader
 - [x] Subtitle Provider Integration: **Jimaku.cc** API search, episode filtering, API key configuration, and one-click subtitle loading
 - [x] Settings Page (left tab sidebar + right configuration panel, and unsaved-changes confirmation modal):
-  - [x] **Themes**: Catppuccin (`Mocha`, `Macchiato`, `Frappé`, `Latte`) and Rosé Pine (`Main`, `Moon`, `Dawn`) with official palettes
+  - [x] **Themes**: 13 dark, light, and system palettes powered by [aikyatchi](https://github.com/kouzan-org/aikyatchi) (Essentials Dark/Light/System, Catppuccin Mocha/Macchiato/Frappé/Latte, Rosé Pine/Moon/Dawn, GitHub Dark, Tokyo Night, Gruvbox) with live card previews
   - [x] **Trackers & FlareSolverr**: Direct **Magnet Links** out of the box, user-configured **RSS Indexer**, **HTML Indexer**, custom RSS & Torznab sources (in-app or via `.miiru-trackers.json`), automatic/per-source **FlareSolverr** Cloudflare bypass, and one-click local **FlareSolverr install & auto-run**
   - [x] **Subtitles**: Jimaku.cc API key & base URL, connection test, font size, bottom offset, text/background/outline colors, transparency sliders, ASS tag stripping, and blur-subtitles training mode
   - [x] **General & Player**: Stream cache budget, default playback speed, seek step, auto-hide controls timeout, optional seek buttons, automatic episode subtitle fetching, Yomitan hover-pause, auto-pause at cue end, silence/OP/ED speed controls, and playback preferences
