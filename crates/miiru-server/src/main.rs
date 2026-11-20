@@ -157,6 +157,8 @@ async fn main() -> anyhow::Result<()> {
     let app = Router::new()
         .route("/", get(serve_index))
         .route("/style.css", get(serve_css))
+        .route("/assets/aikyatchi.css", get(serve_aikyatchi_css))
+        .route("/assets/aikyatchi.js", get(serve_aikyatchi_js))
         .nest_service("/pkg", ServeDir::new(pkg_dir))
         // Tracker search & FlareSolverr
         .route("/api/search", get(search_torrents))
@@ -316,6 +318,26 @@ async fn serve_css(State(state): State<AppState>) -> Response {
             format!("missing style.css at {}: {e}", path.display()),
         ),
     }
+}
+
+async fn serve_aikyatchi_css() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+            (header::CACHE_CONTROL, "public, max-age=3600"),
+        ],
+        aikyatchi::STYLESHEET,
+    )
+}
+
+async fn serve_aikyatchi_js() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "public, max-age=3600"),
+        ],
+        aikyatchi::BROWSER_MODULE,
+    )
 }
 
 async fn get_settings(State(state): State<AppState>) -> Response {

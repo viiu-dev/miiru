@@ -1,9 +1,16 @@
-mod reports;
-
+use aikyatchi::{
+    Badge, Button, ButtonSize, ButtonVariant, ChartAxis, ChartOptions, ChartPoint, Counter,
+    CounterOptions, EmptyState, Field, LineChart, LineCurve, Link, LoadingSpinner, Notice,
+    PickerItem, ProgressBar, ProgressOptions, Section, SegmentedPicker, Table, TableDensity,
+    TableHeader, TableOptions, Tone,
+};
 use leptos::prelude::*;
-use miiru_shared::shinchoku::{ActivityCounts, MetricPoint, Statistics};
+use miiru_shared::shinchoku::{ActivityCounts, MetricPoint, MiningPage, Statistics};
 
 use crate::api;
+use crate::icons::IconRefreshCw;
+mod reports;
+use reports::{LeaderboardPanel, LearningWrapped};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Metric {
@@ -23,6 +30,24 @@ impl Metric {
         }
     }
 
+    fn label(self) -> &'static str {
+        match self {
+            Self::Vocabulary => "Vocabulary",
+            Self::Kanji => "Kanji",
+            Self::Grammar => "Grammar",
+            Self::WatchTime => "Watch time",
+        }
+    }
+
+    fn from_key(key: &str) -> Self {
+        match key {
+            "kanji" => Self::Kanji,
+            "grammar" => Self::Grammar,
+            "watch_time" => Self::WatchTime,
+            _ => Self::Vocabulary,
+        }
+    }
+
     fn display(self, value: f64) -> String {
         match self {
             Self::Vocabulary | Self::Kanji => format!("{value:.0}"),
@@ -32,11 +57,27 @@ impl Metric {
     }
 }
 
+fn duration(ms: u64) -> String {
+    let minutes = ms / 60_000;
+    if minutes >= 60 {
+        format!("{}h {}m", minutes / 60, minutes % 60)
+    } else if minutes > 0 {
+        format!("{minutes}m")
+    } else {
+        format!("{}s", ms / 1000)
+    }
+}
+
+fn statistics_refresh_icon() -> AnyView {
+    view! { <IconRefreshCw size=15 /> }.into_any()
+}
+
 #[component]
 pub fn StatisticsPage(configured: Signal<bool>, on_configure: Callback<()>) -> impl IntoView {
     let metric = RwSignal::new(Metric::Vocabulary);
-    let days = RwSignal::new(30);
+    let days = RwSignal::new(30_i32);
     let revision = RwSignal::new(0_u64);
+
     let statistics = LocalResource::new(move || {
         revision.track();
         let configured = configured.get();
@@ -54,266 +95,359 @@ pub fn StatisticsPage(configured: Signal<bool>, on_configure: Callback<()>) -> i
         }
     });
 
+    fn stats_metric_items() -> Vec<PickerItem> {
+        vec![
+            PickerItem::new("vocabulary", "Vocabulary"),
+            PickerItem::new("kanji", "Kanji"),
+            PickerItem::new("grammar", "Grammar"),
+            PickerItem::new("watch_time", "Watch time"),
+        ]
+    }
+    fn stats_window_items() -> Vec<PickerItem> {
+        vec![
+            PickerItem::new("30", "30 days"),
+            PickerItem::new("90", "90 days"),
+            PickerItem::new("365", "365 days"),
+        ]
+    }
+
     view! {
-        <section class="page-container statistics">
-            <div class="statistics-header">
-                <h1 class="page-title">"Statistics"</h1>
+        <div class="miiru-page ak-stack">
+            <Section
+                title="Shinchoku Statistics"
+                description="Live watch telemetry, mined terms, and Japanese immersion progression."
+            >
                 <Show when=move || configured.get()>
-                    <button
-                        type="button" class="btn btn-secondary"
-                        on:click=move |_| revision.update(|n| *n += 1)
-                    >
-                        "Refresh"
-                    </button>
+                    <div class="miiru-section-toolbar">
+                        <SegmentedPicker
+                            name="stats-metric"
+                            label="Chart metric"
+                            size=ButtonSize::Small
+                            items=stats_metric_items()
+                            selected=Signal::derive(move || metric.get().key().to_string())
+                            on_change=Callback::new(move |value: String| {
+                                metric.set(Metric::from_key(&value));
+                            })
+                        />
+                        <div class="ak-cluster">
+                            <SegmentedPicker
+                                name="stats-days"
+                                label="Window"
+                                size=ButtonSize::Small
+                                items=stats_window_items()
+                                selected=Signal::derive(move || days.get().to_string())
+                                on_change=Callback::new(move |value: String| {
+                                    if let Ok(parsed) = value.parse::<i32>() {
+                                        days.set(parsed);
+                                    }
+                                })
+                            />
+                            <Button
+                                variant=ButtonVariant::Secondary
+                                size=ButtonSize::Small
+                                icon=statistics_refresh_icon
+                                on_press=Callback::new(move |_| revision.update(|n| *n += 1))
+                            >
+                                "Refresh"
+                            </Button>
+                        </div>
+                    </div>
                 </Show>
-            </div>
-            <Show when=move || configured.get()>
-                <div class="statistics-controls">
-                    <label class="field">
-                        <span class="field-label">"Learning curve metric"</span>
-                        <select class="input" on:change=move |ev| metric.set(match event_target_value(&ev).as_str() {
-                            "kanji" => Metric::Kanji,
-                            "grammar" => Metric::Grammar,
-                            "watch_time" => Metric::WatchTime,
-                            _ => Metric::Vocabulary,
-                        })>
-                            <option value="vocabulary">"Vocabulary"</option>
-                            <option value="kanji">"Kanji"</option>
-                            <option value="grammar">"Grammar"</option>
-                            <option value="watch_time">"Watch time"</option>
-                        </select>
-                    </label>
-                    <label class="field">
-                        <span class="field-label">"Learning curve range"</span>
-                        <select class="input" on:change=move |ev| {
-                            if let Ok(value) = event_target_value(&ev).parse() {
-                                days.set(value);
+            </Section>
+
+            <Show
+                when=move || configured.get()
+                fallback=move || view! {
+                    <Section>
+                        <EmptyState
+                            title="Shinchoku is not configured"
+                            description="Connect your Shinchoku account in Settings to track anime watch time, mined cards, and learning recaps."
+                        >
+                            <Button
+                                variant=ButtonVariant::Primary
+                                on_press=Callback::new(move |_| on_configure.run(()))
+                            >
+                                "Configure Shinchoku"
+                            </Button>
+                        </EmptyState>
+                    </Section>
+                }
+            >
+                <div class="ak-stack">
+                    <Suspense fallback=|| view! {
+                        <Section>
+                            <LoadingSpinner label="Loading Shinchoku statistics…" />
+                        </Section>
+                    }>
+                        {move || Suspend::new(async move {
+                            match statistics.await {
+                                Err(error) => view! {
+                                    <Section>
+                                        <Notice tone=Tone::Danger announce=true>
+                                            {format!("Could not load Shinchoku statistics: {error}")}
+                                        </Notice>
+                                    </Section>
+                                }.into_any(),
+                                Ok(None) => view! { <span></span> }.into_any(),
+                                Ok(Some(stats)) => view! {
+                                    <Dashboard stats=stats metric=metric.get() />
+                                }.into_any(),
                             }
-                        }>
-                            <option value="30">"30 days"</option>
-                            <option value="90">"90 days"</option>
-                            <option value="365">"365 days"</option>
-                        </select>
-                    </label>
+                        })}
+                    </Suspense>
+
+                    <LearningWrapped revision=revision />
+                    <LeaderboardPanel revision=revision />
+                    <MinedWords />
                 </div>
             </Show>
-            <Show when=move || configured.get()>
-                <reports::LearningWrapped revision />
-                <reports::LeaderboardPanel revision />
-            </Show>
-            <Suspense fallback=move || view! { <p role="status">"Loading Shinchoku statistics…"</p> }>
-                {move || Suspend::new(async move {
-                    let selected = metric.get_untracked();
-                    match statistics.await {
-                        Ok(Some(stats)) => view! { <Dashboard stats=stats metric=selected /> }.into_any(),
-                        Ok(None) => view! {
-                            <div class="card">
-                                <h2 class="section-title">"Connect Shinchoku"</h2>
-                                <p class="page-subtitle">"Add your Shinchoku account in Settings to see your player activity and Japanese learning progress."</p>
-                                <button type="button" class="btn btn-primary" on:click=move |_| on_configure.run(())>
-                                    "Open Shinchoku Settings"
-                                </button>
-                            </div>
-                        }.into_any(),
-                        Err(error) => view! {
-                            <div class="alert alert-danger" role="alert">{error}</div>
-                        }.into_any(),
-                    }
-                })}
-            </Suspense>
-            <Show when=move || configured.get()><MinedWords /></Show>
-        </section>
-    }
-}
-
-fn duration(ms: u64) -> String {
-    let seconds = ms / 1000;
-    match seconds {
-        0 if ms > 0 => "<1 s".into(),
-        0..60 => format!("{seconds} s"),
-        60..3600 => format!("{}m {:02}s", seconds / 60, seconds % 60),
-        _ => format!("{}h {:02}m", seconds / 3600, (seconds % 3600) / 60),
+        </div>
     }
 }
 
 #[component]
 fn Counts(counts: ActivityCounts) -> impl IntoView {
+    let counter_opts = CounterOptions {
+        grouping: Some(','),
+        ..Default::default()
+    };
+
     view! {
-        <dl class="statistics-counts">
-            <div><dt>"Words mined"</dt><dd>{counts.terms_mined}</dd></div>
-            <div><dt>"Pauses"</dt><dd>{counts.pause_count}</dd></div>
-            <div><dt>"Active watching"</dt><dd>{duration(counts.active_ms)}</dd></div>
-            <div><dt>"Time paused"</dt><dd>{duration(counts.paused_ms)}</dd></div>
-        </dl>
+        <div class="miiru-kpi-grid">
+            <div class="miiru-kpi-card">
+                <span class="miiru-kpi-label">"Watched"</span>
+                <strong class="miiru-kpi-value">{duration(counts.active_ms)}</strong>
+            </div>
+            <div class="miiru-kpi-card">
+                <span class="miiru-kpi-label">"Pauses"</span>
+                <strong class="miiru-kpi-value">
+                    <Counter value=counts.pause_count as f64 options=counter_opts.clone() />
+                </strong>
+            </div>
+            <div class="miiru-kpi-card">
+                <span class="miiru-kpi-label">"Pause time"</span>
+                <strong class="miiru-kpi-value">{duration(counts.paused_ms)}</strong>
+            </div>
+            <div class="miiru-kpi-card">
+                <span class="miiru-kpi-label">"Terms mined"</span>
+                <strong class="miiru-kpi-value">
+                    <Counter value=counts.terms_mined as f64 options=counter_opts />
+                </strong>
+            </div>
+        </div>
     }
 }
 
 #[component]
 fn Dashboard(stats: Statistics, metric: Metric) -> impl IntoView {
-    let percentage = stats.progress.percentage;
-    let preset = stats.progress.preset;
-    let stage = format!(
-        "Stage {} · {}",
-        stats.progress.stage.stage, stats.progress.stage.title
-    );
+    let progress_pct = stats.progress.percentage.clamp(0.0, 100.0);
+    let progress_opts = ProgressOptions {
+        max: 100.0,
+        animate: true,
+        show_percentage: true,
+        ..Default::default()
+    };
+    let table_opts = TableOptions {
+        header: TableHeader::Tinted,
+        density: TableDensity::Compact,
+        striped: true,
+        hover_rows: true,
+        framed: true,
+        ..Default::default()
+    };
 
     view! {
-        { (stats.pending > 0).then(|| view! {
-            <p class="alert" role="status">
-                {format!("Pending uploads to Shinchoku · {}", stats.pending)}
-            </p>
-        }) }
-        <section class="card statistics-card">
-            <h2 class="section-title">"Today in Miiru"</h2>
-            <p class="statistics-date">{format!("{} UTC", stats.date)}</p>
-            <Counts counts=stats.today />
-        </section>
+        <div class="ak-stack">
+            {(stats.pending > 0).then(|| view! {
+                <Notice tone=Tone::Info>
+                    {format!("{} watch interval(s) queued to sync with Shinchoku.", stats.pending)}
+                </Notice>
+            })}
 
-        <section class="card statistics-card">
-            <div class="statistics-header">
-                <div>
-                    <h2 class="section-title">"Japanese learning curve"</h2>
-                    <p class="page-subtitle">"Running totals from all Shinchoku sources"</p>
-                </div>
-                <div class="statistics-progress">
-                    <strong>{format!("{percentage:.2}%")}</strong>
-                    <span>{format!("{preset} · {stage}")}</span>
-                    <progress max="100" value=percentage aria-label="Japanese learning progress"></progress>
-                </div>
+            <div class="miiru-card-grid">
+                <Section
+                    title="Today"
+                    description=format!("{} · UTC", stats.date)
+                >
+                    <Counts counts=stats.today />
+                </Section>
+
+                <Section
+                    title="Last 30 days"
+                    description="Rolling UTC total"
+                >
+                    <Counts counts=stats.last_30_days />
+                </Section>
             </div>
-            <MetricHistory points=stats.history metric=metric />
-        </section>
 
-        <div class="statistics-activity">
-            <section class="card statistics-card">
-                <h2 class="section-title">"Miiru activity"</h2>
-                <p class="page-subtitle">"Last 30 days · UTC"</p>
-                <Counts counts=stats.last_30_days />
-            </section>
-            <section class="card statistics-card">
-                <h2 class="section-title">"Top videos"</h2>
-                <p class="page-subtitle">"Last 30 days · UTC"</p>
+            <Section
+                title="Japanese learning progress"
+                description="Stage progression reported by Shinchoku."
+            >
+                <div class="ak-stack">
+                    <div class="ak-cluster">
+                        <Badge tone=Tone::Info>
+                            {format!("Stage {} · {}", stats.progress.stage.stage, stats.progress.stage.title)}
+                        </Badge>
+                        <Badge tone=Tone::Neutral>{stats.progress.preset}</Badge>
+                    </div>
+                    <ProgressBar
+                        label="Stage completion"
+                        value=Signal::derive(move || progress_pct)
+                        options=Signal::derive(move || progress_opts)
+                    />
+                </div>
+            </Section>
+
+            <Section
+                title=format!("{} history", metric.label())
+                description="Daily progression across the selected window."
+            >
+                <MetricHistory points=stats.history metric=metric />
+            </Section>
+
+            <Section
+                title="Top videos"
+                description="Last 30 days · UTC"
+            >
                 {if stats.top_videos.is_empty() {
-                    view! { <p class="statistics-date">"No video activity recorded yet."</p> }.into_any()
+                    view! {
+                        <EmptyState
+                            title="No video activity recorded yet"
+                            description="Watch an episode while Shinchoku telemetry is enabled to populate top videos."
+                        />
+                    }.into_any()
                 } else {
                     view! {
-                        <div class="statistics-table">
-                            <table>
-                                <thead><tr><th scope="col">"Video"</th><th scope="col">"Watched"</th><th scope="col">"Pauses"</th><th scope="col">"Mined"</th></tr></thead>
-                                <tbody>
-                                    {stats.top_videos.into_iter().map(|video| view! {
-                                        <tr>
-                                            <th scope="row">{video.title}</th>
-                                            <td>{duration(video.counts.active_ms)}</td>
-                                            <td>{video.counts.pause_count}</td>
-                                            <td>{video.counts.terms_mined}</td>
-                                        </tr>
-                                    }).collect_view()}
-                                </tbody>
-                            </table>
-                        </div>
+                        <Table
+                            label="Top watched videos"
+                            options=table_opts
+                            head=|| view! {
+                                <tr>
+                                    <th scope="col">"Video"</th>
+                                    <th scope="col" data-align="end" data-nowrap="">"Watched"</th>
+                                    <th scope="col" data-align="end" data-nowrap="">"Pauses"</th>
+                                    <th scope="col" data-align="end" data-nowrap="">"Mined"</th>
+                                </tr>
+                            }
+                        >
+                            {stats.top_videos.into_iter().map(|video| view! {
+                                <tr>
+                                    <th scope="row">{video.title}</th>
+                                    <td data-align="end" data-nowrap="">{duration(video.counts.active_ms)}</td>
+                                    <td data-align="end" data-nowrap="">{video.counts.pause_count}</td>
+                                    <td data-align="end" data-nowrap="">{video.counts.terms_mined}</td>
+                                </tr>
+                            }).collect_view()}
+                        </Table>
                     }.into_any()
                 }}
-            </section>
+            </Section>
         </div>
     }
 }
 
 #[component]
 fn MetricHistory(points: Vec<MetricPoint>, metric: Metric) -> impl IntoView {
-    let Some(peak) = points
+    let finite: Vec<f64> = points
         .iter()
-        .filter_map(|point| point.value)
-        .reduce(f64::max)
-    else {
-        return view! { <p class="statistics-date">"Shinchoku has no values for this metric in the selected range."</p> }.into_any();
-    };
-    let last = points.len() - 1;
-    let x = move |idx: usize| 5.0 + 590.0 * idx as f64 / last.max(1) as f64;
-    let scale = match metric {
-        Metric::Grammar => 100.0,
-        Metric::WatchTime => peak.max(0.01),
-        _ => peak.max(1.0),
-    };
-    let y = move |value: f64| 115.0 - 110.0 * value / scale;
-    let line = points
+        .filter_map(|p| p.value)
+        .filter(|v| v.is_finite())
+        .collect();
+
+    if finite.is_empty() {
+        return view! {
+            <EmptyState
+                title="No chart history yet"
+                description="Recorded metric points appear here once daily snapshots are logged."
+            />
+        }
+        .into_any();
+    }
+
+    let first_date = points.first().map(|p| p.date.as_str()).unwrap_or_default().to_owned();
+    let last_date = points.last().map(|p| p.date.as_str()).unwrap_or_default().to_owned();
+    let latest_text = points
         .iter()
-        .enumerate()
-        .filter_map(|(idx, point)| {
-            point
-                .value
-                .map(|value| format!("{:.2},{:.2}", x(idx), y(value)))
+        .rev()
+        .find_map(|p| p.value)
+        .map(|v| metric.display(v))
+        .unwrap_or_else(|| "—".to_string());
+    let peak = finite.iter().copied().fold(0.0_f64, f64::max);
+
+    let chart_points: Vec<ChartPoint> = points
+        .into_iter()
+        .map(|p| {
+            let short_axis = p.date.get(5..).unwrap_or(&p.date).to_string();
+            let mut cp = ChartPoint::new(p.date.clone(), p.date, p.value);
+            cp.axis_label = Some(short_axis);
+            cp.detail = p.value.map(|v| metric.display(v));
+            cp
         })
-        .collect::<Vec<_>>()
-        .join(" ");
-    let first_date = points[0].date.clone();
-    let last_date = points[last].date.clone();
-    let selection = RwSignal::new(last);
-    let points = StoredValue::new(points);
-    let selected_value = move || {
-        points.with_value(|points| {
-            let point = &points[selection.get()];
-            let value = point
-                .value
-                .map(|value| metric.display(value))
-                .unwrap_or_else(|| "No value".into());
-            format!("{} · {value}", point.date)
-        })
+        .collect();
+
+    let unit = match metric {
+        Metric::Grammar => "%",
+        Metric::WatchTime => " h",
+        _ => "",
+    }
+    .to_string();
+
+    let options = ChartOptions {
+        x_axis: ChartAxis {
+            title: None,
+            ticks: 6,
+        },
+        y_axis: ChartAxis {
+            title: Some(metric.label().to_string()),
+            ticks: 5,
+        },
+        minimum: Some(0.0),
+        maximum: (metric == Metric::Grammar).then_some(100.0),
+        include_zero: true,
+        show_grid: true,
+        show_points: false,
+        show_fill: true,
+        interactive: true,
+        show_hover_dot: true,
+        curve: LineCurve::Smooth,
+        unit,
+        precision: match metric {
+            Metric::Vocabulary | Metric::Kanji => 0,
+            Metric::Grammar => 1,
+            Metric::WatchTime => 2,
+        },
+        height: 240,
+        ..Default::default()
     };
 
     view! {
-        <figure class="statistics-figure">
-            <div class="statistics-plot">
-                <div class="statistics-axis" aria-hidden="true">
-                    <span>{metric.display(scale)}</span>
-                    <span>{metric.display(0.0)}</span>
-                </div>
-                <svg viewBox="0 0 600 120" preserveAspectRatio="none" aria-hidden="true">
-                    <line x1="5" x2="595" y1="5" y2="5" class="statistics-gridline" />
-                    <line x1="5" x2="595" y1="60" y2="60" class="statistics-gridline" />
-                    <line x1="5" x2="595" y1="115" y2="115" class="statistics-gridline" />
-                    <polyline points=line class="statistics-line" />
-                    <line x1=move || x(selection.get()) x2=move || x(selection.get()) y1="5" y2="115" class="statistics-marker" />
-                    {move || {
-                        let idx = selection.get();
-                        points.with_value(|points| points[idx].value).map(|value| view! {
-                            <circle cx=x(idx) cy=y(value) r="3" class="statistics-dot" />
-                        })
-                    }}
-                </svg>
+        <div class="ak-stack">
+            <div class="ak-cluster">
+                <Badge tone=Tone::Info>{format!("Latest: {latest_text}")}</Badge>
+                <Badge tone=Tone::Neutral>{format!("Peak: {}", metric.display(peak))}</Badge>
+                <Badge tone=Tone::Neutral>{format!("{first_date} -> {last_date}")}</Badge>
             </div>
-            <div class="statistics-axis-dates" aria-hidden="true"><span>{first_date}</span><span>{last_date}</span></div>
-            <figcaption class="statistics-point">
-                <label>
-                    <span>"Inspect date"</span>
-                    <input
-                        type="range"
-                        min="0" max=last.to_string() prop:value=last.to_string()
-                        on:input=move |ev| {
-                            if let Ok(idx) = event_target_value(&ev).parse::<usize>() {
-                                selection.set(idx.min(last));
-                            }
-                        }
-                        aria-valuetext=selected_value
-                    />
-                </label>
-                <output>{selected_value}</output>
-            </figcaption>
-        </figure>
-    }.into_any()
+            <LineChart
+                label=format!("{} progression", metric.label())
+                points=Signal::derive(move || chart_points.clone())
+                options=Signal::derive(move || options.clone())
+            />
+        </div>
+    }
+    .into_any()
 }
 
 #[component]
 fn MinedWords() -> impl IntoView {
-    use miiru_shared::shinchoku::MiningPage;
-
     let input = RwSignal::new(String::new());
     let search = RwSignal::new(String::new());
     let offset = RwSignal::new(0_u64);
     let refresh = RwSignal::new(0_u64);
-    let status = RwSignal::new(None::<(bool, String)>);
     let busy = RwSignal::new(false);
-    let history = LocalResource::new(move || {
+    let status = RwSignal::new(None::<(bool, String)>);
+
+    let events = LocalResource::new(move || {
         refresh.track();
         let url = format!(
             "/api/shinchoku/mined?q={}&offset={}",
@@ -322,6 +456,7 @@ fn MinedWords() -> impl IntoView {
         );
         async move { api::get_json::<MiningPage>(&url).await }
     });
+
     let sync = move |action: &'static str| {
         if busy.get_untracked() {
             return;
@@ -335,74 +470,177 @@ fn MinedWords() -> impl IntoView {
                 Ok(0) => (true, "Nothing new to queue.".into()),
                 Ok(queued) => (
                     true,
-                    format!(
-                        "{queued} records queued for Shinchoku. Refresh after Miiru uploads them."
-                    ),
+                    format!("Queued {queued} records for background delivery to Shinchoku."),
                 ),
                 Err(error) => (false, error),
             }));
         });
     };
+
+    let table_opts = TableOptions {
+        header: TableHeader::Tinted,
+        density: TableDensity::Compact,
+        striped: true,
+        hover_rows: true,
+        framed: true,
+        ..Default::default()
+    };
+
     view! {
-        <section class="card">
-            <h2 class="section-title">"Mined words"</h2>
-            <form class="statistics-controls" on:submit=move |ev| {
-                ev.prevent_default();
-                offset.set(0);
-                search.set(input.get_untracked().trim().to_owned());
-                refresh.update(|n| *n += 1);
-            }>
-                <label class="field">
-                    <span class="field-label">"Word, phrase or exact source link"</span>
-                    <input class="input" type="search" maxlength="1200" prop:value=move || input.get()
-                        on:input=move |ev| input.set(event_target_value(&ev)) />
-                </label>
-                <button class="btn btn-primary" type="submit">"Search"</button>
-            </form>
-            <div class="action-row">
-                <button type="button" class="btn btn-secondary" disabled=move || busy.get()
-                    on:click=move |_| sync("history")>"Sync mining history"</button>
-                <button type="button" class="btn btn-secondary" disabled=move || busy.get()
-                    on:click=move |_| sync("retention")>"Sync Anki retention"</button>
-            </div>
-            <p class="text-sub">"Sync Anki retention while Anki is open. Shinchoku shows review results in Telemetry → Anime immersion."</p>
-            {move || status.get().map(|(ok, message)| view! {
-                <p role="status" class=if ok { "text-sub" } else { "alert alert-danger" }>{message}</p>
-            })}
-            <Suspense fallback=|| view! { <p role="status">"Loading mined words…"</p> }>
-                {move || Suspend::new(async move {
-                    match history.await {
-                        Err(error) => view! { <p class="alert alert-danger" role="alert">{error}</p> }.into_any(),
-                        Ok(page) => {
-                            let previous = offset.get_untracked().checked_sub(30);
-                            let next = page.next_offset;
-                            let empty = page.events.is_empty();
-                            let rows = page.events.into_iter().map(|event| {
-                                let date = event.occurred_at.split('T').next().unwrap_or_default().to_owned();
-                                let source = event.metadata.source_url.filter(|url| url.starts_with("http://") || url.starts_with("https://"));
-                                let title = event.metadata.anime_title.or_else(|| event.resource.map(|r| r.title));
-                                view! {
-                                    <li>
-                                        <strong>{event.term}</strong>
-                                        <div lang="ja">{event.metadata.sentence}</div>
-                                        <small class="text-sub">{format!("{} · {date} · {} later encounters in {} other titles",
-                                            title.unwrap_or_default(), event.later_encounters, event.later_titles)}</small>
-                                        {source.map(|url| view! { <div><a href=url>"Open source"</a></div> })}
-                                    </li>
-                                }
-                            }).collect_view();
-                            view! {
-                                {empty.then(|| view! { <p class="text-sub">"No mined words match this search."</p> })}
-                                <ul class="sentence-candidates">{rows}</ul>
-                                <div class="action-row">
-                                    {previous.map(|page| view! { <button type="button" class="btn btn-ghost" on:click=move |_| offset.set(page)>"Previous"</button> })}
-                                    {next.map(|page| view! { <button type="button" class="btn btn-ghost" on:click=move |_| offset.set(page)>"Next"</button> })}
-                                </div>
-                            }.into_any()
-                        }
+        <Section
+            title="Mined words"
+            description="Search synced terms or push mining history and Anki retention to Shinchoku while Anki is open."
+        >
+            <div class="ak-stack">
+                <form
+                    class="miiru-inline-form"
+                    on:submit=move |ev| {
+                        ev.prevent_default();
+                        offset.set(0);
+                        search.set(input.get_untracked().trim().to_owned());
+                        refresh.update(|n| *n += 1);
                     }
+                >
+                    <Field label="Word, phrase or exact source link">
+                        <input
+                            class="ak-input"
+                            type="search"
+                            maxlength="1200"
+                            placeholder="Search mined terms..."
+                            prop:value=move || input.get()
+                            on:input=move |ev| input.set(event_target_value(&ev))
+                        />
+                    </Field>
+                    <div class="miiru-form-actions">
+                        <Button kind=aikyatchi::ButtonType::Submit variant=ButtonVariant::Primary>
+                            "Search"
+                        </Button>
+                        <Button
+                            variant=ButtonVariant::Secondary
+                            disabled=Signal::derive(move || busy.get())
+                            on_press=Callback::new(move |_| sync("history"))
+                        >
+                            "Sync mining history"
+                        </Button>
+                        <Button
+                            variant=ButtonVariant::Secondary
+                            disabled=Signal::derive(move || busy.get())
+                            on_press=Callback::new(move |_| sync("retention"))
+                        >
+                            "Sync Anki retention"
+                        </Button>
+                    </div>
+                </form>
+
+                {move || status.get().map(|(ok, message)| {
+                    let tone = if ok { Tone::Success } else { Tone::Danger };
+                    view! { <Notice tone=tone announce=true>{message}</Notice> }
                 })}
-            </Suspense>
-        </section>
+
+                <Suspense fallback=|| view! { <LoadingSpinner label="Loading mined words…" /> }>
+                    {move || {
+                        let table_opts = table_opts.clone();
+                        Suspend::new(async move {
+                        match events.await {
+                            Err(error) => view! {
+                                <Notice tone=Tone::Danger announce=true>{error}</Notice>
+                            }.into_any(),
+                            Ok(page) => {
+                                let previous = offset.get_untracked().checked_sub(30);
+                                let next = page.next_offset;
+                                if page.events.is_empty() {
+                                    return view! {
+                                        <div class="ak-stack">
+                                            <EmptyState
+                                                title="No mined word events found"
+                                                description="Try clearing your search filter or sync existing mining history from Anki."
+                                            />
+                                            {previous.map(|prev_offset| view! {
+                                                <div class="ak-cluster">
+                                                    <Button
+                                                        variant=ButtonVariant::Ghost
+                                                        on_press=Callback::new(move |_| offset.set(prev_offset))
+                                                    >
+                                                        "Previous"
+                                                    </Button>
+                                                </div>
+                                            })}
+                                        </div>
+                                    }.into_any();
+                                }
+
+                                let rows = page.events.into_iter().map(|event| {
+                                    let date = event.occurred_at.split('T').next().unwrap_or_default().to_owned();
+                                    let source = event.metadata.source_url.filter(|url| {
+                                        url.starts_with("http://") || url.starts_with("https://")
+                                    });
+                                    let title = event.metadata.anime_title.or_else(|| event.resource.map(|r| r.title));
+                                    view! {
+                                        <tr>
+                                            <th scope="row">{event.term}</th>
+                                            <td>
+                                                <div class="ak-stack" style="gap: 4px;">
+                                                    {event.metadata.sentence.map(|s| view! { <span lang="ja">{s}</span> })}
+                                                    {source.map(|url| view! {
+                                                        <Link href=url>"Open source"</Link>
+                                                    })}
+                                                </div>
+                                            </td>
+                                            <td>{title.unwrap_or_default()}</td>
+                                            <td data-nowrap="">{date}</td>
+                                            <td data-align="end" data-nowrap="">
+                                                {format!("{} in {} titles", event.later_encounters, event.later_titles)}
+                                            </td>
+                                        </tr>
+                                    }
+                                }).collect_view();
+
+                                view! {
+                                    <div class="ak-stack">
+                                        <Table
+                                            label="Synced mined words"
+                                            options=table_opts.clone()
+                                            head=|| view! {
+                                                <tr>
+                                                    <th scope="col">"Term"</th>
+                                                    <th scope="col">"Context"</th>
+                                                    <th scope="col">"Title"</th>
+                                                    <th scope="col" data-nowrap="">"Date"</th>
+                                                    <th scope="col" data-align="end" data-nowrap="">"Encounters"</th>
+                                                </tr>
+                                            }
+                                        >
+                                            {rows}
+                                        </Table>
+                                        {(previous.is_some() || next.is_some()).then(|| view! {
+                                            <div class="ak-cluster">
+                                                {previous.map(|prev_offset| view! {
+                                                    <Button
+                                                        variant=ButtonVariant::Secondary
+                                                        size=ButtonSize::Small
+                                                        on_press=Callback::new(move |_| offset.set(prev_offset))
+                                                    >
+                                                        "Previous"
+                                                    </Button>
+                                                })}
+                                                {next.map(|next_offset| view! {
+                                                    <Button
+                                                        variant=ButtonVariant::Secondary
+                                                        size=ButtonSize::Small
+                                                        on_press=Callback::new(move |_| offset.set(next_offset))
+                                                    >
+                                                        "Next"
+                                                    </Button>
+                                                })}
+                                            </div>
+                                        })}
+                                    </div>
+                                }.into_any()
+                            }
+                        }
+                    })}}
+                </Suspense>
+            </div>
+        </Section>
     }
 }

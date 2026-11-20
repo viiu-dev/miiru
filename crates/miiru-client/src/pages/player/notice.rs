@@ -1,3 +1,4 @@
+use aikyatchi::{Button, ButtonSize, ButtonVariant, Notice as AkNotice, Tone};
 use leptos::prelude::*;
 use std::time::Duration;
 
@@ -54,14 +55,24 @@ pub fn PlayerNotice(notices: Notices) -> impl IntoView {
             <For each=move || notices.current.get().into_iter()
                 key=|(id, _)| *id
                 children=move |(_, notice)| view! {
-                    <div class="player-notice">
-                        <span>{notice.message}</span>
-                        {notice.action.map(|action| view! {
-                            <button class="btn btn-secondary btn-sm" type="button" on:click=move |_| {
-                                notices.clear();
-                                action.callback.run(());
-                            }>{action.label}</button>
-                        })}
+                    <div class="player-notice-card">
+                        <AkNotice tone=Tone::Info announce=true>
+                            <div class="miiru-notice-body">
+                                <span>{notice.message}</span>
+                                {notice.action.map(|action| view! {
+                                    <Button
+                                        variant=ButtonVariant::Secondary
+                                        size=ButtonSize::Small
+                                        on_press=Callback::new(move |_| {
+                                            notices.clear();
+                                            action.callback.run(());
+                                        })
+                                    >
+                                        {action.label}
+                                    </Button>
+                                })}
+                            </div>
+                        </AkNotice>
                         <div class="player-notice-timer" aria-hidden="true"></div>
                     </div>
                 }

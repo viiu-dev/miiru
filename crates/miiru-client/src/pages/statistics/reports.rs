@@ -1,3 +1,7 @@
+use aikyatchi::{
+    Badge, ButtonSize, Counter, EmptyState, LoadingSpinner, Notice, PickerItem, Section,
+    SegmentedPicker, Table, TableDensity, TableHeader, TableOptions, Tone,
+};
 use leptos::prelude::*;
 use miiru_shared::shinchoku::{Leaderboard, LearningRecap};
 
@@ -13,7 +17,7 @@ fn display_amount(amount: f64, unit: &str) -> String {
 
 #[component]
 pub(super) fn LearningWrapped(revision: RwSignal<u64>) -> impl IntoView {
-    let period = RwSignal::new("month".to_owned());
+    let period = RwSignal::new("month".to_string());
     let recap = LocalResource::new(move || {
         revision.track();
         let period = period.get();
@@ -22,72 +26,110 @@ pub(super) fn LearningWrapped(revision: RwSignal<u64>) -> impl IntoView {
                 .await
         }
     });
+
+    let period_items = vec![
+        PickerItem::new("day", "Today"),
+        PickerItem::new("week", "This week"),
+        PickerItem::new("month", "This month"),
+        PickerItem::new("year", "This year"),
+    ];
+
     view! {
-        <section class="card learning-wrapped">
-            <div class="learning-wrapped-heading">
-                <h2 class="section-title">"Learning Wrapped"</h2>
-                <label class="field">
-                    <span class="field-label">"Period"</span>
-                    <select class="select" prop:value=move || period.get() on:change=move |e| period.set(event_target_value(&e))>
-                        <option value="day">"Today"</option><option value="week">"This week"</option>
-                        <option value="month" selected=true>"This month"</option><option value="year">"This year"</option>
-                    </select>
-                </label>
+        <Section
+            title="Learning recap"
+            description="Highlights synced across your Shinchoku study activity."
+        >
+            <div class="miiru-section-toolbar">
+                <SegmentedPicker
+                    name="recap-period"
+                    label="Recap period"
+                    size=ButtonSize::Small
+                    items=period_items
+                    selected=Signal::derive(move || period.get())
+                    on_change=Callback::new(move |value: String| period.set(value))
+                />
             </div>
-            <Suspense fallback=|| view! { <p role="status">"Loading your recap…"</p> }>
+
+            <Suspense fallback=|| view! { <LoadingSpinner label="Loading your recap…" /> }>
                 {move || Suspend::new(async move {
                     match recap.await {
-                        Ok(data) => view! { <Wrapped data /> }.into_any(),
-                        Err(error) => view! { <p role="alert">{error}</p> }.into_any(),
+                        Err(error) => view! {
+                            <Notice tone=Tone::Danger announce=true>{error}</Notice>
+                        }.into_any(),
+                        Ok(data) => view! { <Wrapped data=data /> }.into_any(),
                     }
                 })}
             </Suspense>
-        </section>
+        </Section>
     }
 }
 
 #[component]
 fn Wrapped(data: LearningRecap) -> impl IntoView {
-    let watch = data
-        .metrics
-        .iter()
-        .find(|m| m.key == "watch_time")
-        .map_or(data.active_ms as f64 / 3_600_000.0, |m| m.amount);
-    let study = data
-        .metrics
-        .iter()
-        .find(|m| m.key == "study_time")
-        .map(|m| m.amount);
-    let dates = if data.since == data.through {
-        format!("{} · UTC", data.since)
-    } else {
-        format!("{} to {} · UTC", data.since, data.through)
-    };
-    let metrics = data
-        .metrics
-        .into_iter()
-        .filter(|m| !matches!(m.key.as_str(), "watch_time" | "study_time"))
-        .map(
-            |m| view! { <div><dt>{m.label}</dt><dd>{display_amount(m.amount, &m.unit)}</dd></div> },
-        )
-        .collect_view();
-    view! {
-        <p class="wrapped-period">{dates}</p>
-        <div class="wrapped-cards">
-            <article><strong>{display_amount(watch, "hours")}</strong><span>"Watching"</span></article>
-            <article><strong>{data.mined}</strong><span>"Words mined"</span></article>
-            <article><strong>{data.completed}</strong><span>"Episodes finished"</span></article>
-            {study.map(|hours| view! { <article><strong>{display_amount(hours, "hours")}</strong><span>"Studying"</span></article> })}
-        </div>
-        {data.top_title.map(|title| view! { <p class="wrapped-favourite"><span>"Most watched"</span><strong>{title}</strong></p> })}
-        <dl class="wrapped-metrics">{metrics}</dl>
+    let total_minutes = data.active_ms / 60_000;
+    let empty = data.mined == 0
+        && data.completed == 0
+        && data.active_ms == 0
+        && data.top_title.is_none()
+        && data.metrics.is_empty();
+    if empty {
+        return view! {
+            <EmptyState
+                title="No activity recorded for this period yet"
+                description="Watch an episode or mine vocabulary while Shinchoku sync is enabled."
+            />
+        }
+        .into_any();
     }
+
+    let range_text = format!("{} to {} · UTC", data.since, data.through);
+
+    view! {
+        <div class="ak-stack">
+            <div class="ak-cluster">
+                <Badge tone=Tone::Neutral>{range_text}</Badge>
+                {data.top_title.map(|title| view! {
+                    <Badge tone=Tone::Info>{format!("Top title: {title}")}</Badge>
+                })}
+            </div>
+
+            <div class="miiru-kpi-grid">
+                <div class="miiru-kpi-card">
+                    <span class="miiru-kpi-label">"Mined"</span>
+                    <strong class="miiru-kpi-value">
+                        <Counter value=data.mined as f64 />
+                    </strong>
+                </div>
+                <div class="miiru-kpi-card">
+                    <span class="miiru-kpi-label">"Episodes completed"</span>
+                    <strong class="miiru-kpi-value">
+                        <Counter value=data.completed as f64 />
+                    </strong>
+                </div>
+                <div class="miiru-kpi-card">
+                    <span class="miiru-kpi-label">"Active watch time"</span>
+                    <strong class="miiru-kpi-value">
+                        {format!("{}h {}m", total_minutes / 60, total_minutes % 60)}
+                    </strong>
+                </div>
+                {data.metrics.into_iter().map(|metric| view! {
+                    <div class="miiru-kpi-card">
+                        <span class="miiru-kpi-label">{metric.label}</span>
+                        <strong class="miiru-kpi-value">
+                            {display_amount(metric.amount, &metric.unit)}
+                        </strong>
+                    </div>
+                }).collect_view()}
+            </div>
+        </div>
+    }
+    .into_any()
 }
 
 #[component]
 pub(super) fn LeaderboardPanel(revision: RwSignal<u64>) -> impl IntoView {
-    let period = RwSignal::new("month".to_owned());
-    let metric = RwSignal::new("mined_words".to_owned());
+    let period = RwSignal::new("month".to_string());
+    let metric = RwSignal::new(String::new());
     let board = LocalResource::new(move || {
         revision.track();
         let path = format!(
@@ -97,50 +139,122 @@ pub(super) fn LeaderboardPanel(revision: RwSignal<u64>) -> impl IntoView {
         );
         async move { api::get_json::<Leaderboard>(&path).await }
     });
+
+    let period_items = vec![
+        PickerItem::new("day", "Daily"),
+        PickerItem::new("month", "Monthly"),
+        PickerItem::new("year", "Yearly"),
+    ];
+
+    let table_options = TableOptions {
+        header: TableHeader::Tinted,
+        density: TableDensity::Compact,
+        striped: true,
+        hover_rows: true,
+        framed: true,
+        ..Default::default()
+    };
+
     view! {
-        <section class="card statistics-leaderboard">
-            <div class="learning-wrapped-heading">
-                <h2 class="section-title">"Leaderboard"</h2>
-                <label class="field">
-                    <span class="field-label">"Period"</span>
-                    <select class="select" prop:value=move || period.get() on:change=move |e| period.set(event_target_value(&e))>
-                        <option value="day">"Daily"</option><option value="month" selected=true>"Monthly"</option><option value="year">"Yearly"</option>
-                    </select>
-                </label>
+        <Section
+            title="Leaderboard"
+            description="Optional community rankings managed on your Shinchoku account."
+        >
+            <div class="miiru-section-toolbar">
+                <SegmentedPicker
+                    name="leaderboard-period"
+                    label="Leaderboard period"
+                    size=ButtonSize::Small
+                    items=period_items
+                    selected=Signal::derive(move || period.get())
+                    on_change=Callback::new(move |value: String| period.set(value))
+                />
             </div>
-            <Suspense fallback=|| view! { <p role="status">"Loading rankings…"</p> }>
-                {move || Suspend::new(async move {
+
+            <Suspense fallback=|| view! { <LoadingSpinner label="Loading rankings…" /> }>
+                {move || {
+                    let table_options = table_options.clone();
+                    Suspend::new(async move {
                     match board.await {
-                        Err(error) => view! { <p role="alert">{error}</p> }.into_any(),
+                        Err(error) => view! {
+                            <Notice tone=Tone::Danger announce=true>{error}</Notice>
+                        }.into_any(),
                         Ok(board) => {
-                            let unit = board.metrics.iter().find(|m| m.key == board.metric)
-                                .map_or("count".into(), |m| m.unit.clone());
+                            let unit = board.metrics.iter()
+                                .find(|item| item.key == board.metric)
+                                .map(|item| item.unit.clone())
+                                .unwrap_or_default();
+                            let active_metric = board.metric.clone();
+                            let metric_items: Vec<PickerItem> = board.metrics.into_iter()
+                                .map(|item| PickerItem::new(
+                                    item.key,
+                                    format!("{} ({})", item.label, item.unit),
+                                ))
+                                .collect();
                             let empty = board.rows.is_empty();
+                            let rows = board.rows;
+
                             view! {
-                                <label class="field">
-                                    <span class="field-label">"Metric"</span>
-                                    <select class="select" on:change=move |e| metric.set(event_target_value(&e))>
-                                        {board.metrics.into_iter().map(|item| {
-                                            let selected = item.key == board.metric;
-                                            view! { <option value=item.key selected=selected>{format!("{} ({})",item.label,item.unit)}</option> }
-                                        }).collect_view()}
-                                    </select>
-                                </label>
-                                <p class="text-sub">{format!("{} to {} · UTC", board.since, board.through)}</p>
-                                {empty.then(|| view! { <p>"No shared activity for this period and metric."</p> })}
-                                <table>
-                                    <thead><tr><th>"Rank"</th><th>"Learner"</th><th>"Amount"</th></tr></thead>
-                                    <tbody>{board.rows.into_iter().map(|row| view! {
-                                        <tr><td>{row.place}</td><th scope="row">{row.name}</th>
-                                        <td>{display_amount(row.amount, &unit)}</td></tr>
-                                    }).collect_view()}</tbody>
-                                </table>
-                                <p class="text-sub">"Manage participation on Shinchoku’s Leaderboard page."</p>
+                                <div class="ak-stack">
+                                    {(!board.participating).then(|| view! {
+                                        <Notice tone=Tone::Info>
+                                            "Participation is disabled by default. Manage it from Shinchoku’s Leaderboard settings."
+                                        </Notice>
+                                    })}
+                                    {(!metric_items.is_empty()).then(|| view! {
+                                        <SegmentedPicker
+                                            name="leaderboard-metric"
+                                            label="Ranking metric"
+                                            size=ButtonSize::Small
+                                            items=metric_items
+                                            selected=Signal::derive(move || {
+                                                let current = metric.get();
+                                                if current.is_empty() { active_metric.clone() } else { current }
+                                            })
+                                            on_change=Callback::new(move |value: String| metric.set(value))
+                                        />
+                                    })}
+                                    <div class="ak-cluster">
+                                        <Badge tone=Tone::Neutral>
+                                            {format!("{} to {} · UTC", board.since, board.through)}
+                                        </Badge>
+                                    </div>
+                                    {if empty {
+                                        view! {
+                                            <EmptyState
+                                                title="No rankings yet"
+                                                description="No shared activity for this period and metric."
+                                            />
+                                        }.into_any()
+                                    } else {
+                                        view! {
+                                            <Table
+                                                label="Community leaderboard"
+                                                options=table_options.clone()
+                                                head=|| view! {
+                                                    <tr>
+                                                        <th scope="col" data-nowrap="">"Rank"</th>
+                                                        <th scope="col">"Learner"</th>
+                                                        <th scope="col" data-align="end">"Score"</th>
+                                                    </tr>
+                                                }
+                                            >
+                                                {rows.into_iter().map(|row| view! {
+                                                    <tr>
+                                                        <td data-nowrap="">{format!("#{}", row.place)}</td>
+                                                        <th scope="row">{row.name}</th>
+                                                        <td data-align="end">{display_amount(row.amount, &unit)}</td>
+                                                    </tr>
+                                                }).collect_view()}
+                                            </Table>
+                                        }.into_any()
+                                    }}
+                                </div>
                             }.into_any()
                         }
                     }
-                })}
+                })}}
             </Suspense>
-        </section>
+        </Section>
     }
 }

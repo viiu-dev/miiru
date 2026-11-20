@@ -1,113 +1,114 @@
+use aikyatchi::{Button, ButtonVariant, Checkbox, Field, Notice, Section, Tone};
 use leptos::prelude::*;
 use miiru_shared::AppSettings;
 
-use crate::api;
+use crate::{api, icons::IconCheck};
 
 #[component]
 pub(super) fn ShinchokuSettings(
     settings: RwSignal<AppSettings>,
-    save: Callback<()>,
-    saving: RwSignal<bool>,
+    on_save: Callback<()>,
 ) -> impl IntoView {
     let testing = RwSignal::new(false);
     let result = RwSignal::new(None::<Result<String, String>>);
 
     view! {
-        <section class="card">
-            <h2 class="section-title">"Shinchoku"</h2>
-            <p class="page-subtitle">"Connect your account to view learning statistics and choose the activity Miiru uploads."</p>
-
-            <div class="form-grid">
-                <label class="field field-wide">
-                    <span class="field-label">"Server URL"</span>
-                    <input
-                        class="input" type="url" placeholder="http://localhost:1040"
-                        prop:value=move || settings.get().shinchoku.url
-                        on:input=move |ev| {
-                            settings.update(|s| s.shinchoku.url = event_target_value(&ev));
-                            result.set(None);
-                        }
-                    />
-                </label>
-                <label class="field">
-                    <span class="field-label">"Username"</span>
-                    <input
-                        class="input" type="text" autocomplete="username"
-                        prop:value=move || settings.get().shinchoku.username
-                        on:input=move |ev| {
-                            settings.update(|s| s.shinchoku.username = event_target_value(&ev));
-                            result.set(None);
-                        }
-                    />
-                </label>
-                <label class="field">
-                    <span class="field-label">"Password"</span>
-                    <input
-                        class="input" type="password" autocomplete="current-password"
-                        prop:value=move || settings.get().shinchoku.password
-                        on:input=move |ev| {
-                            settings.update(|s| s.shinchoku.password = event_target_value(&ev));
-                            result.set(None);
-                        }
-                    />
-                </label>
-                <label class="field field-wide">
-                    <span class="checkbox-label">
+        <Section
+            title="Shinchoku"
+            description="Connect Miiru to your Shinchoku study tracker to sync watch time, vocabulary coverage, and mined card events."
+        >
+            <div class="ak-stack">
+                <div class="miiru-form-grid">
+                    <Field label="Server URL">
                         <input
-                            type="checkbox"
-                            prop:checked=move || settings.get().shinchoku.send_telemetry
-                            on:change=move |ev| settings.update(|s| s.shinchoku.send_telemetry = event_target_checked(&ev))
-                        />
-                        "Send playback and mining telemetry"
-                    </span>
-                    <span class="page-subtitle">"Includes playback settings, subtitle word and kanji counts, pauses, and mined terms with example sentences and source links."</span>
-                </label>
-                <label class="field field-wide">
-                    <span class="checkbox-label">
-                        <input
-                            type="checkbox"
-                            prop:checked=move || settings.get().shinchoku.send_watch_time
-                            on:change=move |ev| settings.update(|s| s.shinchoku.send_watch_time = event_target_checked(&ev))
-                        />
-                        "Send the watch-time metric"
-                    </span>
-                    <span class="page-subtitle">"Adds Miiru watching hours to Japanese learning progress. Enable this if Miiru is your only tracker for those hours."</span>
-                </label>
-            </div>
-            <div class="action-row">
-                <button
-                    type="button" class="btn btn-secondary"
-                    disabled=move || testing.get()
-                    on:click=move |_| {
-                        let config = settings.get_untracked().shinchoku;
-                        testing.set(true);
-                        result.set(None);
-                        leptos::task::spawn_local(async move {
-                            let response = api::test_shinchoku(&config).await;
-                            if settings.try_get_untracked().is_some_and(|saved| saved.shinchoku == config) {
-                                result.try_set(Some(response.map(|name| format!("Connected as {name}."))));
+                            class="ak-input"
+                            type="url"
+                            placeholder="http://localhost:1040"
+                            prop:value=move || settings.get().shinchoku.url
+                            on:input=move |ev| {
+                                settings.update(|s| s.shinchoku.url = event_target_value(&ev));
+                                result.set(None);
                             }
-                            testing.try_set(false);
-                        });
-                    }
-                >
-                    {move || if testing.get() { "Testing…" } else { "Test Connection" }}
-                </button>
-                <button
-                    type="button" class="btn btn-primary"
-                    disabled=move || saving.get()
-                    on:click=move |_| save.run(())
-                >
-                    "Save Shinchoku Settings"
-                </button>
+                        />
+                    </Field>
+                    <Field label="Username">
+                        <input
+                            class="ak-input"
+                            type="text"
+                            autocomplete="username"
+                            prop:value=move || settings.get().shinchoku.username
+                            on:input=move |ev| {
+                                settings.update(|s| s.shinchoku.username = event_target_value(&ev));
+                                result.set(None);
+                            }
+                        />
+                    </Field>
+                    <Field label="Password">
+                        <input
+                            class="ak-input"
+                            type="password"
+                            autocomplete="current-password"
+                            prop:value=move || settings.get().shinchoku.password
+                            on:input=move |ev| {
+                                settings.update(|s| s.shinchoku.password = event_target_value(&ev));
+                                result.set(None);
+                            }
+                        />
+                    </Field>
+                </div>
+
+                <div class="ak-stack" style="gap: 8px;">
+                    <Checkbox
+                        label="Send playback and mining telemetry"
+                        checked=Signal::derive(move || settings.get().shinchoku.send_telemetry)
+                        on_change=Callback::new(move |checked| {
+                            settings.update(|s| s.shinchoku.send_telemetry = checked);
+                        })
+                    />
+                    <Checkbox
+                        label="Send the watch-time metric"
+                        checked=Signal::derive(move || settings.get().shinchoku.send_watch_time)
+                        on_change=Callback::new(move |checked| {
+                            settings.update(|s| s.shinchoku.send_watch_time = checked);
+                        })
+                    />
+                </div>
+
+                <div class="ak-cluster">
+                    <Button
+                        variant=ButtonVariant::Secondary
+                        disabled=Signal::derive(move || {
+                            testing.get() || !settings.get().shinchoku.is_configured()
+                        })
+                        on_press=Callback::new(move |_| {
+                            let config = settings.get_untracked().shinchoku;
+                            testing.set(true);
+                            result.set(None);
+                            leptos::task::spawn_local(async move {
+                                let response = api::test_shinchoku(&config).await;
+                                if settings.try_get_untracked().is_some_and(|s| s.shinchoku == config) {
+                                    result.try_set(Some(response.map(|name| format!("Connected as {name}."))));
+                                }
+                                testing.try_set(false);
+                            });
+                        })
+                    >
+                        {move || if testing.get() { "Testing…" } else { "Test Connection" }}
+                    </Button>
+                    <Button
+                        variant=ButtonVariant::Primary
+                        on_press=Callback::new(move |_| on_save.run(()))
+                    >
+                        <IconCheck size=15 />
+                        <span>"Save Shinchoku Settings"</span>
+                    </Button>
+                </div>
+
+                {move || result.get().map(|status| match status {
+                    Ok(msg) => view! { <Notice tone=Tone::Success announce=true>{msg}</Notice> },
+                    Err(msg) => view! { <Notice tone=Tone::Danger announce=true>{msg}</Notice> },
+                })}
             </div>
-            {move || result.get().map(|response| {
-                let (class, message) = match response {
-                    Ok(message) => ("alert alert-success", message),
-                    Err(message) => ("alert alert-danger", message),
-                };
-                view! { <p class=class role="status">{message}</p> }
-            })}
-        </section>
+        </Section>
     }
 }

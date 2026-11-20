@@ -44,6 +44,10 @@ use pip::SubtitlePip;
 use wasm_bindgen::{JsCast, closure::Closure};
 use web_sys::{FileReader, HtmlElement, HtmlInputElement};
 
+use aikyatchi::{
+    Badge, Button, ButtonSize, ButtonVariant, Checkbox, EmptyState,
+    Notice as AkNotice, PickerItem, Section, SegmentedPicker, Tone,
+};
 use crate::{
     api,
     icons::{
@@ -3356,245 +3360,255 @@ pub fn PlayerPage(
             <Show
                 when=move || stream_info.get().is_some()
                 fallback=move || view! {
-                    <div class="card empty-state">
-                        <h2>"No active media stream"</h2>
-                        <p>"Search a configured source or paste a magnet link on the main page to start playback."</p>
-                        <button class="btn btn-primary" type="button" on:click=move |_| on_back_home.run(())>
-                            "Back to Search"
-                        </button>
-                    </div>
+                    <Section>
+                        <EmptyState
+                            title="No active media stream"
+                            description="Search a configured source or paste a magnet link on the Search page to start playback."
+                        >
+                            <Button
+                                variant=ButtonVariant::Primary
+                                on_press=Callback::new(move |_| on_back_home.run(()))
+                            >
+                                "Back to Search"
+                            </Button>
+                        </EmptyState>
+                    </Section>
                 }
             >
-                <div class="player-topbar card">
-                    <div class="player-topbar-left">
-                        <button
-                            class="btn btn-ghost btn-sm"
-                            type="button"
-                            title="Back to Search"
-                            on:click=move |_| on_back_home.run(())
-                        >
-                            <IconArrowLeft size=15 />
-                            <span>"Search"</span>
-                        </button>
-                        <div class="player-title-wrap">
-                            <div class="player-torrent-title">
-                                {move || stream_info.get().map(|s| s.name).unwrap_or_default()}
-                            </div>
-                            <div class="player-file-sub">
-                                {move || active_file_name.get()}
+                <Section class="player-topbar">
+                    <div class="player-topbar-inner">
+                        <div class="player-topbar-left">
+                            <Button
+                                variant=ButtonVariant::Ghost
+                                size=ButtonSize::Small
+                                accessible_label="Back to Search"
+                                on_press=Callback::new(move |_| on_back_home.run(()))
+                            >
+                                <IconArrowLeft size=15 />
+                                <span>"Search"</span>
+                            </Button>
+                            <div class="player-title-wrap">
+                                <div class="player-torrent-title">
+                                    {move || stream_info.get().map(|s| s.name).unwrap_or_default()}
+                                </div>
+                                <div class="player-file-sub">
+                                    {move || active_file_name.get()}
+                                </div>
                             </div>
                         </div>
-                    </div>
 
-                    <div class="player-topbar-right">
-                        {move || {
-                            stream_info.get().map(|s| {
-                                let speed = format_bytes(s.download_speed_bps);
-                                let dl = format_bytes(s.downloaded_bytes);
-                                view! {
-                                    <div class="swarm-stats">
-                                        {if s.state_label == "Offline" {
-                                            view! { <span class="badge badge-surface">"Offline playback"</span> }.into_any()
-                                        } else {
-                                            view! {
-                                                <span class="badge badge-surface">{format!("{} peers", s.connected_peers)}</span>
-                                                <span class="badge badge-surface">{format!("{speed}/s")}</span>
-                                                <span class="badge badge-surface">{format!("{dl} buffered")}</span>
-                                            }.into_any()
-                                        }}
-                                    </div>
-                                }
-                            })
-                        }}
+                        <div class="player-topbar-right">
+                            {move || {
+                                stream_info.get().map(|s| {
+                                    let speed = format_bytes(s.download_speed_bps);
+                                    let dl = format_bytes(s.downloaded_bytes);
+                                    view! {
+                                        <div class="swarm-stats">
+                                            {if s.state_label == "Offline" {
+                                                view! { <Badge tone=Tone::Success>"Offline playback"</Badge> }.into_any()
+                                            } else {
+                                                view! {
+                                                    <Badge tone=Tone::Neutral>{format!("{} peers", s.connected_peers)}</Badge>
+                                                    <Badge tone=Tone::Neutral>{format!("{speed}/s")}</Badge>
+                                                    <Badge tone=Tone::Neutral>{format!("{dl} buffered")}</Badge>
+                                                }.into_any()
+                                            }}
+                                        </div>
+                                    }
+                                })
+                            }}
 
-                        <Show when=move || { video_groups.get().len() > 1 }>
-                            <select
-                                class="select season-select"
-                                title="Select Season / Section"
-                                prop:value=move || active_group_key.get()
-                                on:change=move |ev| {
-                                    let el: HtmlElement = event_target(&ev);
-                                    let _ = el.blur();
-                                    let next_key = event_target_value(&ev);
-                                    if let Some(group) = video_groups.get_untracked().into_iter().find(|g| g.key == next_key) {
-                                        if let Some(first) = group.files.first() {
+                            <Show when=move || { video_groups.get().len() > 1 }>
+                                <select
+                                    class="ak-input season-select"
+                                    title="Select Season / Section"
+                                    prop:value=move || active_group_key.get()
+                                    on:change=move |ev| {
+                                        let el: HtmlElement = event_target(&ev);
+                                        let _ = el.blur();
+                                        let next_key = event_target_value(&ev);
+                                        if let Some(group) = video_groups.get_untracked().into_iter().find(|g| g.key == next_key)
+                                            && let Some(first) = group.files.first()
+                                        {
                                             switch_episode(first.file_id);
                                         }
                                     }
-                                }
+                                >
+                                    <For
+                                        each=move || video_groups.get()
+                                        key=|g| g.key.clone()
+                                        children=move |group| {
+                                            let label = format!("{} ({})", group.label, group.files.len());
+                                            view! {
+                                                <option value=group.key>{label}</option>
+                                            }
+                                        }
+                                    />
+                                </select>
+                            </Show>
+
+                            <Show when=move || {
+                                active_group_files.get().len() > 1
+                                    || stream_info.get().map(|s| s.files.len() > 1).unwrap_or(false)
+                            }>
+                                <select
+                                    class="ak-input file-select"
+                                    title="Select Episode"
+                                    prop:value=move || selected_file_id.get().to_string()
+                                    on:change=move |ev| {
+                                        let el: HtmlElement = event_target(&ev);
+                                        let _ = el.blur();
+                                        if let Ok(fid) = event_target_value(&ev).parse::<usize>() {
+                                            switch_episode(fid);
+                                        }
+                                    }
+                                >
+                                    <For
+                                        each=move || active_group_files.get()
+                                        key=|f| f.file_id
+                                        children=move |file| {
+                                            let label = short_episode_label(&file.name, file.length);
+                                            view! {
+                                                <option value=file.file_id.to_string()>{label}</option>
+                                            }
+                                        }
+                                    />
+                                </select>
+                            </Show>
+
+                            <Button
+                                variant=ButtonVariant::Ghost
+                                size=ButtonSize::Small
+                                accessible_label="View mined vocabulary"
+                                on_press=Callback::new(move |_| show_mined_modal.set(true))
                             >
-                                <For
-                                    each=move || video_groups.get()
-                                    key=|g| g.key.clone()
-                                    children=move |group| {
-                                        let label = format!("{} ({})", group.label, group.files.len());
-                                        view! {
-                                            <option value=group.key>{label}</option>
-                                        }
-                                    }
-                                />
-                            </select>
-                        </Show>
+                                <IconBookOpen size=14 />
+                                <span>{move || format!("Mined ({})", episode_mined_words.get().len())}</span>
+                            </Button>
 
-                        <Show when=move || {
-                            active_group_files.get().len() > 1
-                                || stream_info.get().map(|s| s.files.len() > 1).unwrap_or(false)
-                        }>
-                            <select
-                                class="select file-select"
-                                title="Select Episode"
-                                prop:value=move || selected_file_id.get().to_string()
-                                on:change=move |ev| {
-                                    let el: HtmlElement = event_target(&ev);
-                                    let _ = el.blur();
-                                    if let Ok(fid) = event_target_value(&ev).parse::<usize>() {
-                                        switch_episode(fid);
-                                    }
-                                }
+                            <Button
+                                variant=ButtonVariant::Ghost
+                                size=ButtonSize::Small
+                                accessible_label="View bookmarked subtitle cues"
+                                on_press=Callback::new(move |_| show_bookmarks_modal.set(true))
                             >
-                                <For
-                                    each=move || active_group_files.get()
-                                    key=|f| f.file_id
-                                    children=move |file| {
-                                        let label = short_episode_label(&file.name, file.length);
-                                        view! {
-                                            <option value=file.file_id.to_string()>{label}</option>
-                                        }
-                                    }
-                                />
-                            </select>
-                        </Show>
+                                <IconBookmark size=14 filled=Signal::derive(move || !episode_bookmarks.get().is_empty()) />
+                                <span>{move || format!("Bookmarks ({})", episode_bookmarks.get().len())}</span>
+                            </Button>
 
-                        <button
-                            class="btn btn-ghost btn-sm"
-                            type="button"
-                            title="View vocabulary mined in this episode and anime"
-                            on:click=move |_| show_mined_modal.set(true)
-                        >
-                            <IconBookOpen size=14 />
-                            <span>{move || format!("Mined ({})", episode_mined_words.get().len())}</span>
-                        </button>
-
-                        <button
-                            class="btn btn-ghost btn-sm"
-                            type="button"
-                            title="View bookmarked subtitle cues"
-                            on:click=move |_| show_bookmarks_modal.set(true)
-                        >
-                            <IconBookmark size=14 filled=Signal::derive(move || !episode_bookmarks.get().is_empty()) />
-                            <span>{move || format!("Bookmarks ({})", episode_bookmarks.get().len())}</span>
-                        </button>
-
-                        <button
-                            class=move || if is_current_favourited.get() { "btn btn-secondary btn-sm" } else { "btn btn-ghost btn-sm" }
-                            type="button"
-                            title=move || if is_current_favourited.get() { "Remove from Favourites" } else { "Save anime to Favourites" }
-                            on:click=move |_| {
-                                let Some(info) = stream_info.get_untracked() else {
-                                    return;
-                                };
-                                let key = normalize_anime_group_key(&info.name);
-                                let existing_id = favourites
-                                    .get_untracked()
-                                    .into_iter()
-                                    .find(|f| f.anime_key == key)
-                                    .map(|f| f.id);
-                                if let Some(fid_del) = existing_id {
-                                    leptos::task::spawn_local(async move {
-                                        if api::delete_favourite(fid_del).await.is_ok() {
-                                            favourites.try_update(|list| list.retain(|f| f.id != fid_del));
-                                        }
-                                    });
-                                } else {
-                                    let mag = magnet_or_url.get_untracked();
-                                    let fallback_magnet = if mag.is_empty() {
-                                        format!("magnet:?xt=urn:btih:{}", info.info_hash)
+                            <Button
+                                variant=ButtonVariant::Secondary
+                                size=ButtonSize::Small
+                                pressed=is_current_favourited
+                                accessible_label="Toggle favourite"
+                                on_press=Callback::new(move |_| {
+                                    let Some(info) = stream_info.get_untracked() else {
+                                        return;
+                                    };
+                                    let key = normalize_anime_group_key(&info.name);
+                                    let existing_id = favourites
+                                        .get_untracked()
+                                        .into_iter()
+                                        .find(|f| f.anime_key == key)
+                                        .map(|f| f.id);
+                                    if let Some(fid_del) = existing_id {
+                                        leptos::task::spawn_local(async move {
+                                            if api::delete_favourite(fid_del).await.is_ok() {
+                                                favourites.try_update(|list| list.retain(|f| f.id != fid_del));
+                                            }
+                                        });
                                     } else {
-                                        mag
-                                    };
-                                    let req = UpsertFavouriteRequest {
-                                        torrent_title: info.name,
-                                        magnet_or_url: fallback_magnet,
-                                        tracker_id: None,
-                                        page_url: None,
-                                        size_formatted: None,
-                                    };
-                                    leptos::task::spawn_local(async move {
-                                        if let Ok(saved) = api::save_favourite(&req).await {
-                                            favourites.try_update(|list| {
-                                                list.retain(|f| f.anime_key != saved.anime_key);
-                                                list.insert(0, saved);
-                                            });
-                                        }
-                                    });
-                                }
-                            }
-                        >
-                            <IconHeart size=14 filled=is_current_favourited />
-                            <span>{move || if is_current_favourited.get() { "Saved" } else { "Favourite" }}</span>
-                        </button>
-
-                        <Show when=move || settings.with(|s| s.atsumaru.is_configured()) || wt_room_id.get().is_some()>
-                            <button
-                                class=move || if wt_room_id.get().is_some() { "btn btn-secondary btn-sm" } else { "btn btn-ghost btn-sm" }
-                                type="button"
-                                title="Start or manage Watch Together session on Atsumaru"
-                                on:click=move |_| {
-                                    wt_modal_open.set(true);
-                                    if wt_room_id.get_untracked().is_none() {
-                                        let _ = push_wt_room_cb.try_run((wt_use_pin.get_untracked(), false));
-                                    }
-                                }
-                            >
-                                <IconUsers size=14 />
-                                <span>
-                                    {move || {
-                                        if wt_room_id.get().is_some() {
-                                            format!("Watch together ({})", wt_participant_count.get())
+                                        let mag = magnet_or_url.get_untracked();
+                                        let fallback_magnet = if mag.is_empty() {
+                                            format!("magnet:?xt=urn:btih:{}", info.info_hash)
                                         } else {
-                                            "Watch together".to_string()
-                                        }
-                                    }}
-                                </span>
-                            </button>
-                        </Show>
+                                            mag
+                                        };
+                                        let req = UpsertFavouriteRequest {
+                                            torrent_title: info.name,
+                                            magnet_or_url: fallback_magnet,
+                                            tracker_id: None,
+                                            page_url: None,
+                                            size_formatted: None,
+                                        };
+                                        leptos::task::spawn_local(async move {
+                                            if let Ok(saved) = api::save_favourite(&req).await {
+                                                favourites.try_update(|list| {
+                                                    list.retain(|f| f.anime_key != saved.anime_key);
+                                                    list.insert(0, saved);
+                                                });
+                                            }
+                                        });
+                                    }
+                                })
+                            >
+                                <IconHeart size=14 filled=is_current_favourited />
+                                <span>{move || if is_current_favourited.get() { "Saved" } else { "Favourite" }}</span>
+                            </Button>
 
-                        <button
-                            class="btn btn-danger btn-sm"
-                            type="button"
-                            title="Stop Stream"
-                            on:click=move |_| {
-                                send_heartbeat_now();
-                                if let Some(rid) = wt_room_id.try_get_untracked().flatten() {
-                                    wt_room_id.try_set(None);
-                                    wt_participants.try_set(Vec::new());
-                                    let cid = api::effective_atsumaru_client_id(&settings.get_untracked().atsumaru.client_id);
-                                    leptos::task::spawn_local(async move {
-                                        let _ = api::leave_atsumaru_room(&rid, Some(&cid)).await;
-                                    });
-                                }
-                                if let Some(info) = stream_info.get_untracked() {
-                                    let tid = info.torrent_id;
-                                    leptos::task::spawn_local(async move {
-                                        let _ = api::stop_stream(tid).await;
-                                        launch.try_set(None);
-                                        on_back_home.run(());
-                                    });
-                                }
-                            }
-                        >
-                            <IconSquare size=14 />
-                            <span>"Stop"</span>
-                        </button>
-                        <EpisodeDownload
-                            episode=episode open=download_open
-                            subtitles=Signal::derive(move || EpisodeSubtitles {
-                                primary: subtitle_track.get(), primary_offset_ms: subtitle_offset_ms.get(),
-                                secondary: secondary_subtitle_track.get(), secondary_offset_ms: secondary_subtitle_offset_ms.get(),
-                            })
-                        />
+                            <Show when=move || settings.with(|s| s.atsumaru.is_configured()) || wt_room_id.get().is_some()>
+                                <Button
+                                    variant=ButtonVariant::Secondary
+                                    size=ButtonSize::Small
+                                    pressed=Signal::derive(move || wt_room_id.get().is_some())
+                                    accessible_label="Watch Together on Atsumaru"
+                                    on_press=Callback::new(move |_| {
+                                        wt_modal_open.set(true);
+                                        if wt_room_id.get_untracked().is_none() {
+                                            let _ = push_wt_room_cb.try_run((wt_use_pin.get_untracked(), false));
+                                        }
+                                    })
+                                >
+                                    <IconUsers size=14 />
+                                    <span>
+                                        {move || {
+                                            if wt_room_id.get().is_some() {
+                                                format!("Watch together ({})", wt_participant_count.get())
+                                            } else {
+                                                "Watch together".to_string()
+                                            }
+                                        }}
+                                    </span>
+                                </Button>
+                            </Show>
+
+                            <Button
+                                variant=ButtonVariant::Danger
+                                size=ButtonSize::Small
+                                accessible_label="Stop stream"
+                                on_press=Callback::new(move |_| {
+                                    send_heartbeat_now();
+                                    if let Some(rid) = wt_room_id.try_get_untracked().flatten() {
+                                        wt_room_id.try_set(None);
+                                        wt_participants.try_set(Vec::new());
+                                        let cid = api::effective_atsumaru_client_id(&settings.get_untracked().atsumaru.client_id);
+                                        leptos::task::spawn_local(async move {
+                                            let _ = api::leave_atsumaru_room(&rid, Some(&cid)).await;
+                                        });
+                                    }
+                                    if let Some(info) = stream_info.get_untracked() {
+                                        let tid = info.torrent_id;
+                                        leptos::task::spawn_local(async move {
+                                            let _ = api::stop_stream(tid).await;
+                                            launch.try_set(None);
+                                            on_back_home.run(());
+                                        });
+                                    }
+                                })
+                            >
+                                <IconSquare size=14 />
+                                <span>"Stop"</span>
+                            </Button>
+                            <EpisodeDownload
+                                episode=episode open=download_open
+                                subtitles=Signal::derive(move || EpisodeSubtitles {
+                                    primary: subtitle_track.get(), primary_offset_ms: subtitle_offset_ms.get(),
+                                    secondary: secondary_subtitle_track.get(), secondary_offset_ms: secondary_subtitle_offset_ms.get(),
+                                })
+                            />
+                        </div>
                     </div>
-                </div>
+                </Section>
 
                 <div class="player-layout">
                     <div
@@ -3760,37 +3774,38 @@ pub fn PlayerPage(
                                         class="skip-segment-overlay"
                                         on:click=move |ev| ev.stop_propagation()
                                     >
-                                        <button
-                                            type="button"
-                                            class="btn btn-primary btn-sm"
-                                            on:click=move |_| {
-                                                if matches!(kind, SkipKind::Ending) && is_fallback {
-                                                    if let Some(next_fid) = next_episode_fid.get_untracked() {
-                                                        switch_episode(next_fid);
-                                                        return;
-                                                    }
+                                        <Button
+                                            variant=ButtonVariant::Primary
+                                            size=ButtonSize::Small
+                                            on_press=Callback::new(move |_| {
+                                                if matches!(kind, SkipKind::Ending) && is_fallback
+                                                    && let Some(next_fid) = next_episode_fid.get_untracked()
+                                                {
+                                                    switch_episode(next_fid);
+                                                    return;
                                                 }
                                                 seek_to(target_ms as f64 / 1000.0);
                                                 match kind {
                                                     SkipKind::Opening => dismissed_op_skip.set(true),
                                                     SkipKind::Ending => dismissed_ed_skip.set(true),
                                                 }
-                                            }
+                                            })
                                         >
                                             <IconSkipForward size=12 />
                                             <span>{label}</span>
-                                        </button>
-                                        <button
-                                            type="button"
-                                            class="btn btn-ghost btn-sm skip-segment-dismiss"
-                                            title="Dismiss"
-                                            on:click=move |_| match kind {
+                                        </Button>
+                                        <Button
+                                            variant=ButtonVariant::Ghost
+                                            size=ButtonSize::Small
+                                            class="skip-segment-dismiss"
+                                            accessible_label="Dismiss skip button"
+                                            on_press=Callback::new(move |_| match kind {
                                                 SkipKind::Opening => dismissed_op_skip.set(true),
                                                 SkipKind::Ending => dismissed_ed_skip.set(true),
-                                            }
+                                            })
                                         >
                                             "×"
-                                        </button>
+                                        </Button>
                                     </div>
                                 }
                             })
@@ -3880,114 +3895,116 @@ pub fn PlayerPage(
                                 class="episode-end-overlay"
                                 on:click=move |ev| ev.stop_propagation()
                             >
-                                <div class="episode-end-card card">
-                                    <div class="episode-end-header">
-                                        <div>
-                                            <span class="badge badge-accent">"Episode Complete"</span>
-                                            <h3>{move || active_file_name.get()}</h3>
-                                        </div>
-                                        <button
-                                            type="button"
-                                            class="btn btn-ghost btn-sm"
-                                            on:click=move |_| episode_ended.set(false)
-                                        >
-                                            "Close"
-                                        </button>
-                                    </div>
-
-                                    {move || episode_observation.get().map(|(words, uninterrupted, viewed)| view! {
-                                        <p class="text-sub">
-                                            {if words > 0 { format!("{words} subtitle words") } else { "Subtitle word count unavailable".into() }}
-                                            {(viewed > 0).then(|| format!(" · {:.0}% free-flow ({uninterrupted}/{viewed} lines)", 100.0 * f64::from(uninterrupted) / f64::from(viewed)))}
-                                        </p>
-                                    })}
-                                    <Show when=move || next_timer.get().is_some()>
-                                        <p class="text-sub" role="status">"Autoplaying the next episode · Close to cancel"</p>
-                                    </Show>
-                                    <div class="episode-end-actions">
-                                        {move || {
-                                            next_episode_fid.get().map(|next_fid| {
-                                                view! {
-                                                    <button
-                                                        type="button"
-                                                        class="btn btn-primary"
-                                                        on:click=move |_| switch_episode(next_fid)
-                                                    >
-                                                        <IconSkipForward size=15 />
-                                                        <span>"Next Episode"</span>
-                                                    </button>
-                                                }
-                                            })
-                                        }}
-                                        <button
-                                            type="button"
-                                            class="btn btn-secondary"
-                                            on:click=move |_| {
-                                                episode_ended.set(false);
-                                                seek_to(0.0);
-                                                if let Some(Some(v)) = video_ref.try_get_untracked() {
-                                                    let _ = v.play();
-                                                }
-                                            }
-                                        >
-                                            <IconRotateCcw size=15 />
-                                            <span>"Replay Episode"</span>
-                                        </button>
-                                    </div>
-
-                                    <div class="episode-end-mined">
-                                        <h4>
-                                            {move || format!("Words Mined in This Episode ({})", episode_mined_words.get().len())}
-                                        </h4>
-                                        <Show
-                                            when=move || !episode_mined_words.get().is_empty()
-                                            fallback=move || view! {
-                                                <p class="text-sub">
-                                                    "No words mined during this episode yet."
-                                                </p>
-                                            }
-                                        >
-                                            <div class="mined-words-list">
-                                                <For
-                                                    each=move || episode_mined_words.get()
-                                                    key=|w| w.id
-                                                    children=move |item| {
-                                                        let seek_sec = item.timestamp_ms as f64 / 1000.0;
-                                                        let ts = format_duration_sec(seek_sec);
-                                                        view! {
-                                                            <div class="mined-word-item">
-                                                                <div class="mined-word-top">
-                                                                    <button
-                                                                        type="button"
-                                                                        class="btn btn-ghost btn-sm"
-                                                                        title="Jump to this line in the video"
-                                                                        on:click=move |_| {
-                                                                            episode_ended.set(false);
-                                                                            seek_to(seek_sec);
-                                                                            if let Some(Some(v)) = video_ref.try_get_untracked() {
-                                                                                let _ = v.play();
-                                                                            }
-                                                                        }
-                                                                    >
-                                                                        {ts}
-                                                                    </button>
-                                                                    <div class="mined-word-head">
-                                                                        <strong>{item.word.clone()}</strong>
-                                                                        {item.reading.clone().map(|r| view! {
-                                                                            <span class="mined-word-reading">{format!(" ({r})")}</span>
-                                                                        })}
-                                                                    </div>
-                                                                </div>
-                                                                {(!item.sentence.trim().is_empty()).then(|| view! {
-                                                                    <div class="mined-word-sentence">{item.sentence.clone()}</div>
-                                                                })}
-                                                            </div>
-                                                        }
-                                                    }
-                                                />
+                                <div class="episode-end-card">
+                                    <Section>
+                                        <div class="episode-end-header">
+                                            <div>
+                                                <Badge tone=Tone::Info>"Episode Complete"</Badge>
+                                                <h3>{move || active_file_name.get()}</h3>
                                             </div>
+                                            <Button
+                                                variant=ButtonVariant::Ghost
+                                                size=ButtonSize::Small
+                                                on_press=Callback::new(move |_| episode_ended.set(false))
+                                            >
+                                                "Close"
+                                            </Button>
+                                        </div>
+
+                                        {move || episode_observation.get().map(|(words, uninterrupted, viewed)| view! {
+                                            <p class="miiru-muted-note">
+                                                {if words > 0 { format!("{words} subtitle words") } else { "Subtitle word count unavailable".into() }}
+                                                {(viewed > 0).then(|| format!(" · {:.0}% free-flow ({uninterrupted}/{viewed} lines)", 100.0 * f64::from(uninterrupted) / f64::from(viewed)))}
+                                            </p>
+                                        })}
+                                        <Show when=move || next_timer.get().is_some()>
+                                            <AkNotice tone=Tone::Info>
+                                                "Autoplaying the next episode · Close to cancel"
+                                            </AkNotice>
                                         </Show>
-                                    </div>
+                                        <div class="episode-end-actions">
+                                            {move || {
+                                                next_episode_fid.get().map(|next_fid| {
+                                                    view! {
+                                                        <Button
+                                                            variant=ButtonVariant::Primary
+                                                            on_press=Callback::new(move |_| switch_episode(next_fid))
+                                                        >
+                                                            <IconSkipForward size=15 />
+                                                            <span>"Next Episode"</span>
+                                                        </Button>
+                                                    }
+                                                })
+                                            }}
+                                            <Button
+                                                variant=ButtonVariant::Secondary
+                                                on_press=Callback::new(move |_| {
+                                                    episode_ended.set(false);
+                                                    seek_to(0.0);
+                                                    if let Some(Some(v)) = video_ref.try_get_untracked() {
+                                                        let _ = v.play();
+                                                    }
+                                                })
+                                            >
+                                                <IconRotateCcw size=15 />
+                                                <span>"Replay Episode"</span>
+                                            </Button>
+                                        </div>
+
+                                        <div class="episode-end-mined">
+                                            <h4>
+                                                {move || format!("Words Mined in This Episode ({})", episode_mined_words.get().len())}
+                                            </h4>
+                                            <Show
+                                                when=move || !episode_mined_words.get().is_empty()
+                                                fallback=move || view! {
+                                                    <p class="miiru-muted-note">
+                                                        "No words mined during this episode yet."
+                                                    </p>
+                                                }
+                                            >
+                                                <div class="mined-words-list">
+                                                    <For
+                                                        each=move || episode_mined_words.get()
+                                                        key=|w| w.id
+                                                        children=move |item| {
+                                                            let seek_sec = item.timestamp_ms as f64 / 1000.0;
+                                                            let ts = format_duration_sec(seek_sec);
+                                                            view! {
+                                                                <div class="mined-word-item">
+                                                                    <div class="mined-word-top">
+                                                                        <Button
+                                                                            variant=ButtonVariant::Ghost
+                                                                            size=ButtonSize::Small
+                                                                            accessible_label="Jump to this line in the video"
+                                                                            on_press=Callback::new(move |_| {
+                                                                                episode_ended.set(false);
+                                                                                seek_to(seek_sec);
+                                                                                if let Some(Some(v)) = video_ref.try_get_untracked() {
+                                                                                    let _ = v.play();
+                                                                                }
+                                                                            })
+                                                                        >
+                                                                            {ts}
+                                                                        </Button>
+                                                                        <div class="mined-word-head">
+                                                                            <strong>{item.word.clone()}</strong>
+                                                                            {item.reading.clone().map(|r| view! {
+                                                                                <span class="mined-word-reading">{format!(" ({r})")}</span>
+                                                                            })}
+                                                                        </div>
+                                                                    </div>
+                                                                    {(!item.sentence.trim().is_empty()).then(|| view! {
+                                                                        <div class="mined-word-sentence">{item.sentence.clone()}</div>
+                                                                    })}
+                                                                </div>
+                                                            }
+                                                        }
+                                                    />
+                                                </div>
+                                            </Show>
+                                        </div>
+                                    </Section>
                                 </div>
                             </div>
                         </Show>
@@ -4469,12 +4486,12 @@ pub fn PlayerPage(
                     </div>
 
                     <Show when=move || show_transcript.get()>
-                        <aside class="card transcript-sidebar">
+                        <aside class="transcript-sidebar">
                             <div class="section-header">
                                 <h3>"Subtitle Cues"</h3>
-                                <span class="badge badge-surface">
+                                <Badge tone=Tone::Neutral>
                                     {move || subtitle_track.get().map(|t| format!("{} cues", t.cues.len())).unwrap_or_else(|| "None".to_string())}
-                                </span>
+                                </Badge>
                             </div>
                             <Show
                                 when=move || subtitle_track.get().is_some()
@@ -4558,9 +4575,9 @@ pub fn PlayerPage(
                 </div>
 
                 <Show when=move || video_error.get().is_some()>
-                    <div class="alert alert-danger">
+                    <AkNotice tone=Tone::Danger announce=true>
                         {move || video_error.get().unwrap_or_default()}
-                    </div>
+                    </AkNotice>
                 </Show>
 
                 <EpisodeStatistics
@@ -4568,11 +4585,13 @@ pub fn PlayerPage(
                     seek=Callback::new(move |sec| { episode_ended.try_set(false); seek_to(sec); })
                 />
 
-                <section class="card subtitle-drawer">
-                    <div class="section-header">
+                <Section
+                    title="Subtitles"
+                    class="subtitle-drawer"
+                >
+                    <div class="miiru-section-toolbar">
                         <div>
-                            <h2>"Subtitles"</h2>
-                            <p class="page-subtitle">
+                            <p class="miiru-muted-note">
                                 {move || {
                                     subtitle_track
                                         .get()
@@ -4582,7 +4601,7 @@ pub fn PlayerPage(
                             </p>
                             {move || {
                                 secondary_subtitle_track.get().map(|t| view! {
-                                    <p class="page-subtitle secondary-sub-summary">
+                                    <p class="miiru-muted-note secondary-sub-summary">
                                         {format!("Secondary: {} ({} cues) · {}", t.label, t.cues.len(), key_hint(Action::Peek))}
                                     </p>
                                 })
@@ -4591,137 +4610,133 @@ pub fn PlayerPage(
 
                         <div class="sub-drawer-controls">
                             <div class="sub-offset-box">
-                                <span class="field-label">"Timing Offset:"</span>
-                                <button
-                                    class="btn btn-secondary btn-sm"
-                                    type="button"
-                                    title="Delay subtitles -0.5s"
-                                    on:click=move |_| {
+                                <span class="ak-field-label">"Timing Offset:"</span>
+                                <Button
+                                    variant=ButtonVariant::Secondary
+                                    size=ButtonSize::Small
+                                    accessible_label="Delay subtitles -0.5s"
+                                    on_press=Callback::new(move |_| {
                                         subtitle_offset_ms.update(|o| *o -= 500);
                                         send_heartbeat_now();
-                                    }
+                                    })
                                 >
                                     "-0.5s"
-                                </button>
-                                <span class="offset-pill">
+                                </Button>
+                                <Badge tone=Tone::Neutral>
                                     {move || format!("{:+.1}s", subtitle_offset_ms.get() as f64 / 1000.0)}
-                                </span>
-                                <button
-                                    class="btn btn-secondary btn-sm"
-                                    type="button"
-                                    title="Advance subtitles +0.5s"
-                                    on:click=move |_| {
+                                </Badge>
+                                <Button
+                                    variant=ButtonVariant::Secondary
+                                    size=ButtonSize::Small
+                                    accessible_label="Advance subtitles +0.5s"
+                                    on_press=Callback::new(move |_| {
                                         subtitle_offset_ms.update(|o| *o += 500);
                                         send_heartbeat_now();
-                                    }
+                                    })
                                 >
                                     "+0.5s"
-                                </button>
+                                </Button>
                                 <Show when=move || subtitle_track.get().is_some()>
-                                    <button
-                                        class="btn btn-secondary btn-sm"
-                                        type="button"
-                                        title="Align current / nearest subtitle cue to current playback time"
-                                        on:click=move |_| sync_current_or_nearest_cue()
+                                    <Button
+                                        variant=ButtonVariant::Secondary
+                                        size=ButtonSize::Small
+                                        accessible_label="Align subtitle cue to current playback time"
+                                        on_press=Callback::new(move |_| sync_current_or_nearest_cue())
                                     >
                                         "Sync to Now"
-                                    </button>
+                                    </Button>
                                 </Show>
                                 <Show when=move || subtitle_offset_ms.get() != 0>
-                                    <button
-                                        class="btn btn-ghost btn-sm"
-                                        type="button"
-                                        title="Reset subtitle timing offset to 0s"
-                                        on:click=move |_| {
+                                    <Button
+                                        variant=ButtonVariant::Ghost
+                                        size=ButtonSize::Small
+                                        on_press=Callback::new(move |_| {
                                             subtitle_offset_ms.set(0);
                                             send_heartbeat_now();
-                                        }
+                                        })
                                     >
                                         "Reset"
-                                    </button>
+                                    </Button>
                                 </Show>
                             </div>
 
                             <Show when=move || secondary_subtitle_track.get().is_some()>
                                 <div class="sub-offset-box">
-                                    <span class="field-label">"2nd Offset:"</span>
-                                    <button
-                                        class="btn btn-secondary btn-sm"
-                                        type="button"
-                                        title="Delay secondary subtitle -0.5s"
-                                        on:click=move |_| {
+                                    <span class="ak-field-label">"2nd Offset:"</span>
+                                    <Button
+                                        variant=ButtonVariant::Secondary
+                                        size=ButtonSize::Small
+                                        accessible_label="Delay secondary subtitle -0.5s"
+                                        on_press=Callback::new(move |_| {
                                             secondary_subtitle_offset_ms.update(|o| *o -= 500);
                                             send_heartbeat_now();
-                                        }
+                                        })
                                     >
                                         "-0.5s"
-                                    </button>
-                                    <span class="offset-pill">
+                                    </Button>
+                                    <Badge tone=Tone::Neutral>
                                         {move || format!("{:+.1}s", secondary_subtitle_offset_ms.get() as f64 / 1000.0)}
-                                    </span>
-                                    <button
-                                        class="btn btn-secondary btn-sm"
-                                        type="button"
-                                        title="Advance secondary subtitle +0.5s"
-                                        on:click=move |_| {
+                                    </Badge>
+                                    <Button
+                                        variant=ButtonVariant::Secondary
+                                        size=ButtonSize::Small
+                                        accessible_label="Advance secondary subtitle +0.5s"
+                                        on_press=Callback::new(move |_| {
                                             secondary_subtitle_offset_ms.update(|o| *o += 500);
                                             send_heartbeat_now();
-                                        }
+                                        })
                                     >
                                         "+0.5s"
-                                    </button>
+                                    </Button>
                                     <Show when=move || secondary_subtitle_offset_ms.get() != 0>
-                                        <button
-                                            class="btn btn-ghost btn-sm"
-                                            type="button"
-                                            title="Reset secondary subtitle timing offset to 0s"
-                                            on:click=move |_| {
+                                        <Button
+                                            variant=ButtonVariant::Ghost
+                                            size=ButtonSize::Small
+                                            on_press=Callback::new(move |_| {
                                                 secondary_subtitle_offset_ms.set(0);
                                                 send_heartbeat_now();
-                                            }
+                                            })
                                         >
                                             "Reset"
-                                        </button>
+                                        </Button>
                                     </Show>
-                                    <button
-                                        class="btn btn-ghost btn-sm"
-                                        type="button"
-                                        title="Unload secondary translation subtitle"
-                                        on:click=move |_| {
+                                    <Button
+                                        variant=ButtonVariant::Ghost
+                                        size=ButtonSize::Small
+                                        on_press=Callback::new(move |_| {
                                             secondary_subtitle_track.set(None);
                                             secondary_subtitle_offset_ms.set(0);
                                             secondary_pinned.set(false);
                                             send_heartbeat_now();
-                                        }
+                                        })
                                     >
                                         "Clear 2nd"
-                                    </button>
+                                    </Button>
                                 </div>
                             </Show>
 
-                            <div class="tab-strip">
-                                <button
-                                    type="button"
-                                    class=move || if sub_drawer_tab.get() == SubtitleDrawerTab::Jimaku { "btn btn-primary btn-sm" } else { "btn btn-ghost btn-sm" }
-                                    on:click=move |_| sub_drawer_tab.set(SubtitleDrawerTab::Jimaku)
-                                >
-                                    "Jimaku.cc"
-                                </button>
-                                <button
-                                    type="button"
-                                    class=move || if sub_drawer_tab.get() == SubtitleDrawerTab::Embedded { "btn btn-primary btn-sm" } else { "btn btn-ghost btn-sm" }
-                                    on:click=move |_| sub_drawer_tab.set(SubtitleDrawerTab::Embedded)
-                                >
-                                    "Embedded MKV"
-                                </button>
-                                <button
-                                    type="button"
-                                    class=move || if sub_drawer_tab.get() == SubtitleDrawerTab::LocalFile { "btn btn-primary btn-sm" } else { "btn btn-ghost btn-sm" }
-                                    on:click=move |_| sub_drawer_tab.set(SubtitleDrawerTab::LocalFile)
-                                >
-                                    "Local File (.srt/.ass/.vtt)"
-                                </button>
-                            </div>
+                            <SegmentedPicker
+                                name="player-sub-source"
+                                label="Subtitle source"
+                                size=ButtonSize::Small
+                                items=vec![
+                                    PickerItem::new("jimaku", "Jimaku.cc"),
+                                    PickerItem::new("embedded", "Embedded MKV"),
+                                    PickerItem::new("local", "Local File (.srt/.ass/.vtt)"),
+                                ]
+                                selected=Signal::derive(move || match sub_drawer_tab.get() {
+                                    SubtitleDrawerTab::Jimaku => "jimaku".to_string(),
+                                    SubtitleDrawerTab::Embedded => "embedded".to_string(),
+                                    SubtitleDrawerTab::LocalFile => "local".to_string(),
+                                })
+                                on_change=Callback::new(move |val: String| {
+                                    sub_drawer_tab.set(match val.as_str() {
+                                        "embedded" => SubtitleDrawerTab::Embedded,
+                                        "local" => SubtitleDrawerTab::LocalFile,
+                                        _ => SubtitleDrawerTab::Jimaku,
+                                    });
+                                })
+                            />
                         </div>
                     </div>
 
@@ -4729,34 +4744,33 @@ pub fn PlayerPage(
                         <div class="jimaku-panel">
                             <div class="jimaku-search-row">
                                 <input
-                                    class="input"
+                                    class="ak-input miiru-flex-1"
                                     type="text"
-                                    placeholder="Anime title on Jimaku.cc..."
+                                    placeholder="Title on Jimaku.cc..."
                                     prop:value=move || jimaku_query.get()
                                     on:input=move |ev| jimaku_query.set(event_target_value(&ev))
                                 />
                                 <input
-                                    class="input episode-input"
+                                    class="ak-input episode-input"
                                     type="number"
                                     min="1"
                                     placeholder="Episode #"
                                     prop:value=move || jimaku_episode.get()
                                     on:input=move |ev| jimaku_episode.set(event_target_value(&ev))
                                 />
-                                <button
-                                    class="btn btn-primary"
-                                    type="button"
-                                    disabled=move || jimaku_busy.get()
-                                    on:click=move |_| do_jimaku_search()
+                                <Button
+                                    variant=ButtonVariant::Primary
+                                    disabled=Signal::derive(move || jimaku_busy.get())
+                                    on_press=Callback::new(move |_| do_jimaku_search())
                                 >
                                     {move || if jimaku_busy.get() { "Searching..." } else { "Search Jimaku" }}
-                                </button>
+                                </Button>
                             </div>
 
                             <Show when=move || jimaku_status.get().is_some()>
-                                <div class="alert alert-warning">
+                                <AkNotice tone=Tone::Info announce=true>
                                     {move || jimaku_status.get().unwrap_or_default()}
-                                </div>
+                                </AkNotice>
                             </Show>
 
                             <div class="jimaku-columns">
@@ -4804,12 +4818,12 @@ pub fn PlayerPage(
                                                     {is_zip.then(|| {
                                                         let zip_file = file_browse.clone();
                                                         view! {
-                                                            <button
-                                                                class="btn btn-secondary btn-sm"
-                                                                type="button"
-                                                                title="Open and choose any subtitle file inside this .zip pack"
-                                                                disabled=move || jimaku_archive_busy.get()
-                                                                on:click=move |_| {
+                                                            <Button
+                                                                variant=ButtonVariant::Secondary
+                                                                size=ButtonSize::Small
+                                                                accessible_label="Open and choose any subtitle file inside this archive"
+                                                                disabled=Signal::derive(move || jimaku_archive_busy.get())
+                                                                on_press=Callback::new(move |_| {
                                                                     let zf = zip_file.clone();
                                                                     jimaku_archive_source.set(Some(zf.clone()));
                                                                     jimaku_archive_entries.set(Vec::new());
@@ -4827,16 +4841,16 @@ pub fn PlayerPage(
                                                                         }
                                                                         jimaku_archive_busy.try_set(false);
                                                                     });
-                                                                }
+                                                                })
                                                             >
                                                                 "Browse Pack"
-                                                            </button>
+                                                            </Button>
                                                         }
                                                     })}
-                                                    <button
-                                                        class="btn btn-primary btn-sm"
-                                                        type="button"
-                                                        on:click=move |_| {
+                                                    <Button
+                                                        variant=ButtonVariant::Primary
+                                                        size=ButtonSize::Small
+                                                        on_press=Callback::new(move |_| {
                                                             let u = furl.clone();
                                                             let n = fname.clone();
                                                             let ep = jimaku_episode.get_untracked().trim().parse::<u32>().ok();
@@ -4870,15 +4884,15 @@ pub fn PlayerPage(
                                                                 }
                                                                 jimaku_busy.try_set(false);
                                                             });
-                                                        }
+                                                        })
                                                     >
                                                         {if is_zip { "Auto-Load Ep" } else { "Load" }}
-                                                    </button>
-                                                    <button
-                                                        class="btn btn-secondary btn-sm"
-                                                        type="button"
-                                                        title=move || format!("Load as hidden translation · {}", key_hint(Action::Peek))
-                                                        on:click=move |_| {
+                                                    </Button>
+                                                    <Button
+                                                        variant=ButtonVariant::Secondary
+                                                        size=ButtonSize::Small
+                                                        accessible_label="Load as hidden secondary translation"
+                                                        on_press=Callback::new(move |_| {
                                                             let u = furl_sec.clone();
                                                             let n = fname_sec.clone();
                                                             let ep = jimaku_episode.get_untracked().trim().parse::<u32>().ok();
@@ -4912,10 +4926,10 @@ pub fn PlayerPage(
                                                                 }
                                                                 jimaku_busy.try_set(false);
                                                             });
-                                                        }
+                                                        })
                                                     >
                                                         "Load 2nd"
-                                                    </button>
+                                                    </Button>
                                                 </div>
                                             }
                                         }
@@ -4928,39 +4942,40 @@ pub fn PlayerPage(
                                     let zip_url = zip_src.url.clone();
                                     let zip_name = zip_src.name.clone();
                                     view! {
-                                        <div class="archive-browser card">
-                                            <div class="section-header">
-                                                <div>
-                                                    <h4>{format!("Archive Contents: {}", zip_name)}</h4>
-                                                    <p class="text-sub">
-                                                        {move || {
-                                                            if jimaku_archive_busy.get() {
-                                                                "Extracting subtitle list from archive...".to_string()
-                                                            } else {
-                                                                format!("{} subtitle files inside pack — choose any file to load", jimaku_archive_entries.get().len())
-                                                            }
-                                                        }}
-                                                    </p>
+                                        <div class="archive-browser">
+                                            <Section>
+                                                <div class="miiru-section-toolbar">
+                                                    <div>
+                                                        <h4>{format!("Archive Contents: {}", zip_name)}</h4>
+                                                        <p class="miiru-muted-note">
+                                                            {move || {
+                                                                if jimaku_archive_busy.get() {
+                                                                    "Extracting subtitle list from archive...".to_string()
+                                                                } else {
+                                                                    format!("{} subtitle files inside pack — choose any file to load", jimaku_archive_entries.get().len())
+                                                                }
+                                                            }}
+                                                        </p>
+                                                    </div>
+                                                    <Button
+                                                        variant=ButtonVariant::Ghost
+                                                        size=ButtonSize::Small
+                                                        on_press=Callback::new(move |_| {
+                                                            jimaku_archive_source.set(None);
+                                                            jimaku_archive_entries.set(Vec::new());
+                                                        })
+                                                    >
+                                                        "Close"
+                                                    </Button>
                                                 </div>
-                                                <button
-                                                    type="button"
-                                                    class="btn btn-ghost btn-sm"
-                                                    on:click=move |_| {
-                                                        jimaku_archive_source.set(None);
-                                                        jimaku_archive_entries.set(Vec::new());
-                                                    }
-                                                >
-                                                    "Close"
-                                                </button>
-                                            </div>
 
-                                            <input
-                                                class="input"
-                                                type="text"
-                                                placeholder="Filter inside pack (e.g. S02, 05, WebRip)..."
-                                                prop:value=move || jimaku_archive_filter.get()
-                                                on:input=move |ev| jimaku_archive_filter.set(event_target_value(&ev))
-                                            />
+                                                <input
+                                                    class="ak-input"
+                                                    type="text"
+                                                    placeholder="Filter inside pack (e.g. S02, 05, WebRip)..."
+                                                    prop:value=move || jimaku_archive_filter.get()
+                                                    on:input=move |ev| jimaku_archive_filter.set(event_target_value(&ev))
+                                                />
 
                                             <div class="archive-entry-list">
                                                 <For
@@ -4988,14 +5003,14 @@ pub fn PlayerPage(
                                                         };
                                                         view! {
                                                             <div class="jimaku-file-row">
-                                                                {tag.map(|t| view! { <span class="badge badge-accent">{t}</span> })}
+                                                                {tag.map(|t| view! { <Badge tone=Tone::Info>{t}</Badge> })}
                                                                 <span class="jimaku-file-name">{entry.path.clone()}</span>
-                                                                <span class="text-sub">{format_bytes(entry.size)}</span>
-                                                                <button
-                                                                    type="button"
-                                                                    class="btn btn-primary btn-sm"
-                                                                    disabled=move || jimaku_busy.get()
-                                                                    on:click=move |_| {
+                                                                <span class="miiru-muted-note">{format_bytes(entry.size)}</span>
+                                                                <Button
+                                                                    variant=ButtonVariant::Primary
+                                                                    size=ButtonSize::Small
+                                                                    disabled=Signal::derive(move || jimaku_busy.get())
+                                                                    on_press=Callback::new(move |_| {
                                                                         let u2 = u.clone();
                                                                         let n2 = n.clone();
                                                                         let p2 = e_path.clone();
@@ -5027,16 +5042,16 @@ pub fn PlayerPage(
                                                                             }
                                                                             jimaku_busy.try_set(false);
                                                                         });
-                                                                    }
+                                                                    })
                                                                 >
                                                                     "Load"
-                                                                </button>
-                                                                <button
-                                                                    type="button"
-                                                                    class="btn btn-secondary btn-sm"
-                                                                    title=move || format!("Load as hidden translation · {}", key_hint(Action::Peek))
-                                                                    disabled=move || jimaku_busy.get()
-                                                                    on:click=move |_| {
+                                                                </Button>
+                                                                <Button
+                                                                    variant=ButtonVariant::Secondary
+                                                                    size=ButtonSize::Small
+                                                                    accessible_label="Load as hidden secondary translation"
+                                                                    disabled=Signal::derive(move || jimaku_busy.get())
+                                                                    on_press=Callback::new(move |_| {
                                                                         let u2 = u_sec.clone();
                                                                         let n2 = n_sec.clone();
                                                                         let p2 = e_path_sec.clone();
@@ -5068,15 +5083,16 @@ pub fn PlayerPage(
                                                                             }
                                                                             jimaku_busy.try_set(false);
                                                                         });
-                                                                    }
+                                                                    })
                                                                 >
                                                                     "Load 2nd"
-                                                                </button>
+                                                                </Button>
                                                             </div>
                                                         }
                                                     }
                                                 />
                                             </div>
+                                        </Section>
                                         </div>
                                     }
                                 })
@@ -5086,29 +5102,27 @@ pub fn PlayerPage(
 
                     <Show when=move || sub_drawer_tab.get() == SubtitleDrawerTab::Embedded>
                         <div class="embedded-panel">
-                            <div class="action-row">
-                                <button
-                                    class="btn btn-primary"
-                                    type="button"
-                                    disabled=move || embedded_busy.get()
-                                    on:click=move |_| load_embedded_subs(None, false)
+                            <div class="ak-cluster">
+                                <Button
+                                    variant=ButtonVariant::Primary
+                                    disabled=Signal::derive(move || embedded_busy.get())
+                                    on_press=Callback::new(move |_| load_embedded_subs(None, false))
                                 >
                                     {move || if embedded_busy.get() { "Scanning MKV..." } else { "Scan & Auto-Extract Japanese Track" }}
-                                </button>
-                                <button
-                                    class="btn btn-secondary"
-                                    type="button"
-                                    disabled=move || embedded_busy.get()
-                                    on:click=move |_| auto_extract_secondary_embedded()
+                                </Button>
+                                <Button
+                                    variant=ButtonVariant::Secondary
+                                    disabled=Signal::derive(move || embedded_busy.get())
+                                    on_press=Callback::new(move |_| auto_extract_secondary_embedded())
                                 >
                                     "Scan & Auto-Extract Secondary Track"
-                                </button>
+                                </Button>
                             </div>
 
                             <Show when=move || embedded_status.get().is_some()>
-                                <div class="alert alert-surface">
+                                <AkNotice tone=Tone::Info announce=true>
                                     {move || embedded_status.get().unwrap_or_default()}
-                                </div>
+                                </AkNotice>
                             </Show>
 
                             <div class="embedded-list">
@@ -5127,23 +5141,23 @@ pub fn PlayerPage(
                                         view! {
                                             <div class="embedded-track-chip">
                                                 <span class="embedded-track-label">{label}</span>
-                                                <button
-                                                    class="btn btn-primary btn-sm"
-                                                    type="button"
-                                                    disabled=move || embedded_busy.get()
-                                                    on:click=move |_| load_embedded_subs(Some(sidx), false)
+                                                <Button
+                                                    variant=ButtonVariant::Primary
+                                                    size=ButtonSize::Small
+                                                    disabled=Signal::derive(move || embedded_busy.get())
+                                                    on_press=Callback::new(move |_| load_embedded_subs(Some(sidx), false))
                                                 >
                                                     "Primary"
-                                                </button>
-                                                <button
-                                                    class="btn btn-secondary btn-sm"
-                                                    type="button"
-                                                    title=move || format!("Load as hidden translation · {}", key_hint(Action::Peek))
-                                                    disabled=move || embedded_busy.get()
-                                                    on:click=move |_| load_embedded_subs(Some(sidx), true)
+                                                </Button>
+                                                <Button
+                                                    variant=ButtonVariant::Secondary
+                                                    size=ButtonSize::Small
+                                                    accessible_label="Load as hidden translation"
+                                                    disabled=Signal::derive(move || embedded_busy.get())
+                                                    on_press=Callback::new(move |_| load_embedded_subs(Some(sidx), true))
                                                 >
                                                     "2nd"
-                                                </button>
+                                                </Button>
                                             </div>
                                         }
                                     }
@@ -5156,11 +5170,11 @@ pub fn PlayerPage(
                         <div class="local-sub-grid">
                             <div class="local-sub-panel">
                                 <strong>"Primary Subtitle File"</strong>
-                                <p class="text-sub">
+                                <p class="miiru-muted-note">
                                     "Select a .srt, .ass, .ssa, or .vtt file for your main subtitles."
                                 </p>
                                 <input
-                                    class="input"
+                                    class="ak-input"
                                     type="file"
                                     accept=".srt,.ass,.ssa,.vtt"
                                     on:change=move |ev| load_local_file(ev, false)
@@ -5168,11 +5182,11 @@ pub fn PlayerPage(
                             </div>
                             <div class="local-sub-panel">
                                 <strong>"Secondary Translation File (Hidden until T)"</strong>
-                                <p class="text-sub">
+                                <p class="miiru-muted-note">
                                     "Load a translated .srt, .ass, .ssa, or .vtt file. Use the translation button to reveal it."
                                 </p>
                                 <input
-                                    class="input"
+                                    class="ak-input"
                                     type="file"
                                     accept=".srt,.ass,.ssa,.vtt"
                                     on:change=move |ev| load_local_file(ev, true)
@@ -5180,7 +5194,7 @@ pub fn PlayerPage(
                             </div>
                         </div>
                     </Show>
-                </section>
+                </Section>
 
                 <Show when=move || show_mined_modal.get()>
                     {move || {
@@ -5222,158 +5236,157 @@ pub fn PlayerPage(
                         });
                         view! {
                             <div
-                                class="modal-backdrop"
+                                class="miiru-modal-backdrop"
                                 on:click=move |_| show_mined_modal.set(false)
                             >
                                 <div
-                                    class="modal-card card mined-modal-card"
+                                    class="miiru-modal-card miiru-modal-wide"
                                     role="dialog"
                                     aria-modal="true"
                                     on:click=move |ev| ev.stop_propagation()
                                 >
-                                    <div class="section-header">
-                                        <div class="modal-header">
-                                            <IconBookOpen size=18 />
-                                            <h3>"Mined Vocabulary"</h3>
-                                        </div>
-                                        <div class="tab-strip">
-                                            <button
-                                                type="button"
-                                                class=move || if !mined_modal_all_anime.get() { "btn btn-primary btn-sm" } else { "btn btn-ghost btn-sm" }
-                                                on:click=move |_| mined_modal_all_anime.set(false)
-                                            >
-                                                {move || format!("This Episode ({})", episode_mined_words.get().len())}
-                                            </button>
-                                            <button
-                                                type="button"
-                                                class=move || if mined_modal_all_anime.get() { "btn btn-primary btn-sm" } else { "btn btn-ghost btn-sm" }
-                                                on:click=move |_| mined_modal_all_anime.set(true)
-                                            >
-                                                {move || format!("Whole Anime ({})", anime_mined_words.get().len())}
-                                            </button>
-                                            <button
-                                                type="button"
-                                                class="btn btn-ghost btn-sm"
-                                                on:click=move |_| show_mined_modal.set(false)
-                                            >
-                                                "Close"
-                                            </button>
-                                        </div>
-                                    </div>
+                                    <Section title="Mined Vocabulary">
+                                        <div class="ak-stack">
+                                            <div class="miiru-section-toolbar">
+                                                <SegmentedPicker
+                                                    name="player-mined-scope"
+                                                    label="Scope"
+                                                    size=ButtonSize::Small
+                                                    items=vec![
+                                                        PickerItem::new(
+                                                            "episode",
+                                                            format!("This Episode ({})", episode_mined_words.get_untracked().len()),
+                                                        ),
+                                                        PickerItem::new(
+                                                            "all",
+                                                            format!("All Episodes ({})", anime_mined_words.get_untracked().len()),
+                                                        ),
+                                                    ]
+                                                    selected=Signal::derive(move || {
+                                                        if mined_modal_all_anime.get() { "all".to_string() } else { "episode".to_string() }
+                                                    })
+                                                    on_change=Callback::new(move |val: String| {
+                                                        mined_modal_all_anime.set(val == "all");
+                                                    })
+                                                />
+                                                <Button
+                                                    variant=ButtonVariant::Ghost
+                                                    size=ButtonSize::Small
+                                                    on_press=Callback::new(move |_| show_mined_modal.set(false))
+                                                >
+                                                    "Close"
+                                                </Button>
+                                            </div>
 
-                                    <Show when=move || !base_words.get().is_empty()>
-                                        <div class="mined-toolbar">
-                                            <input
-                                                type="text"
-                                                class="input input-sm mined-search-input"
-                                                placeholder="Filter word, reading, or sentence…"
-                                                prop:value=move || mined_modal_search.get()
-                                                on:input=move |ev| mined_modal_search.set(event_target_value(&ev))
-                                            />
-                                            <select
-                                                class="select select-sm"
-                                                prop:value=move || mined_modal_sort.get()
-                                                on:change=move |ev| mined_modal_sort.set(event_target_value(&ev))
-                                            >
-                                                <option value="newest">"Newest First"</option>
-                                                <option value="oldest">"Oldest First"</option>
-                                                <option value="episode">"Episode & Time"</option>
-                                                <option value="alpha">"Word (A-Z)"</option>
-                                            </select>
-                                        </div>
-                                    </Show>
+                                            <Show when=move || !base_words.get().is_empty()>
+                                                <div class="mined-toolbar">
+                                                    <input
+                                                        type="text"
+                                                        class="ak-input miiru-flex-1"
+                                                        placeholder="Filter word, reading, or sentence…"
+                                                        prop:value=move || mined_modal_search.get()
+                                                        on:input=move |ev| mined_modal_search.set(event_target_value(&ev))
+                                                    />
+                                                    <select
+                                                        class="ak-input"
+                                                        prop:value=move || mined_modal_sort.get()
+                                                        on:change=move |ev| mined_modal_sort.set(event_target_value(&ev))
+                                                    >
+                                                        <option value="newest">"Newest First"</option>
+                                                        <option value="oldest">"Oldest First"</option>
+                                                        <option value="episode">"Episode & Time"</option>
+                                                        <option value="alpha">"Word (A-Z)"</option>
+                                                    </select>
+                                                </div>
+                                            </Show>
 
-                                    <Show
-                                        when=move || !filtered_modal_words.get().is_empty()
-                                        fallback=move || view! {
-                                            <p class="text-sub">
-                                                {move || {
-                                                    if base_words.get().is_empty() {
-                                                        "No words mined here yet. Add a card with Yomitan or use Update Anki on a subtitle."
-                                                    } else {
-                                                        "No mined words match your filter."
-                                                    }
-                                                }}
-                                            </p>
-                                        }
-                                    >
-                                        <div class="mined-words-list">
-                                            <For
-                                                each=move || filtered_modal_words.get()
-                                                key=|w| w.id
-                                                children=move |item| {
-                                                    let wid = item.id;
-                                                    let item_hash = item.info_hash.clone();
-                                                    let item_fid = item.file_id;
-                                                    let cur_hash = stream_info.get_untracked().map(|s| s.info_hash).unwrap_or_default();
-                                                    let can_jump = item_hash == cur_hash;
-                                                    let seek_sec = item.timestamp_ms as f64 / 1000.0;
-                                                    let ts = format_duration_sec(seek_sec);
-                                                    let ep_tag = item
-                                                        .episode_number
-                                                        .map(|ep| format!("Ep {ep}"))
-                                                        .unwrap_or_else(|| "Episode".to_string());
-                                                    view! {
-                                                        <div class="mined-word-item">
-                                                            <div class="mined-word-top">
-                                                                <div class="mined-word-badges">
-                                                                    <span class="badge badge-accent">{ep_tag}</span>
-                                                                    <span class="badge badge-surface">{ts}</span>
-                                                                </div>
-                                                                <div class="mined-word-actions">
-                                                                    {can_jump.then(|| view! {
-                                                                        <button
-                                                                            type="button"
-                                                                            class="btn btn-primary btn-sm"
-                                                                            title="Play from this exact moment"
-                                                                            on:click=move |_| {
-                                                                                show_mined_modal.set(false);
-                                                                                if selected_file_id.try_get_untracked() == Some(item_fid) {
-                                                                                    episode_ended.set(false);
-                                                                                    seek_to(seek_sec);
-                                                                                    if let Some(Some(v)) = video_ref.try_get_untracked() {
-                                                                                        let _ = v.play();
-                                                                                    }
-                                                                                } else {
-                                                                                    switch_episode_at(item_fid, Some(seek_sec));
-                                                                                }
-                                                                            }
-                                                                        >
-                                                                            <IconPlay size=12 />
-                                                                            <span>"Play"</span>
-                                                                        </button>
-                                                                    })}
-                                                                    <button
-                                                                        type="button"
-                                                                        class="btn btn-ghost btn-sm"
-                                                                        title="Remove word from list"
-                                                                        on:click=move |_| {
-                                                                            leptos::task::spawn_local(async move {
-                                                                                if api::delete_mined_word(wid).await.is_ok() {
-                                                                                    mined_words.try_update(|l| l.retain(|w| w.id != wid));
-                                                                                }
-                                                                            });
-                                                                        }
-                                                                    >
-                                                                        <IconTrash2 size=13 />
-                                                                    </button>
-                                                                </div>
-                                                            </div>
-                                                            <div class="mined-word-head">
-                                                                <strong>{item.word.clone()}</strong>
-                                                                {item.reading.clone().map(|r| view! {
-                                                                    <span class="mined-word-reading">{format!(" ({r})")}</span>
-                                                                })}
-                                                            </div>
-                                                            {(!item.sentence.trim().is_empty()).then(|| view! {
-                                                                <div class="mined-word-sentence">{item.sentence.clone()}</div>
-                                                            })}
-                                                        </div>
-                                                    }
+                                            <Show
+                                                when=move || !filtered_modal_words.get().is_empty()
+                                                fallback=move || view! {
+                                                    <EmptyState
+                                                        title="No mined vocabulary yet"
+                                                        description="Add a card with Yomitan or click Mine on any subtitle cue."
+                                                    />
                                                 }
-                                            />
+                                            >
+                                                <div class="mined-words-list">
+                                                    <For
+                                                        each=move || filtered_modal_words.get()
+                                                        key=|w| w.id
+                                                        children=move |item| {
+                                                            let wid = item.id;
+                                                            let item_hash = item.info_hash.clone();
+                                                            let item_fid = item.file_id;
+                                                            let cur_hash = stream_info.get_untracked().map(|s| s.info_hash).unwrap_or_default();
+                                                            let can_jump = item_hash == cur_hash;
+                                                            let seek_sec = item.timestamp_ms as f64 / 1000.0;
+                                                            let ts = format_duration_sec(seek_sec);
+                                                            let ep_tag = item
+                                                                .episode_number
+                                                                .map(|ep| format!("Ep {ep}"))
+                                                                .unwrap_or_else(|| "Episode".to_string());
+                                                            view! {
+                                                                <div class="mined-word-item">
+                                                                    <div class="mined-word-top">
+                                                                        <div class="ak-cluster">
+                                                                            <Badge tone=Tone::Info>{ep_tag}</Badge>
+                                                                            <Badge tone=Tone::Neutral>{ts}</Badge>
+                                                                        </div>
+                                                                        <div class="ak-cluster">
+                                                                            {can_jump.then(|| view! {
+                                                                                <Button
+                                                                                    variant=ButtonVariant::Primary
+                                                                                    size=ButtonSize::Small
+                                                                                    on_press=Callback::new(move |_| {
+                                                                                        show_mined_modal.set(false);
+                                                                                        if selected_file_id.try_get_untracked() == Some(item_fid) {
+                                                                                            episode_ended.set(false);
+                                                                                            seek_to(seek_sec);
+                                                                                            if let Some(Some(v)) = video_ref.try_get_untracked() {
+                                                                                                let _ = v.play();
+                                                                                            }
+                                                                                        } else {
+                                                                                            switch_episode_at(item_fid, Some(seek_sec));
+                                                                                        }
+                                                                                    })
+                                                                                >
+                                                                                    <IconPlay size=12 />
+                                                                                    <span>"Play"</span>
+                                                                                </Button>
+                                                                            })}
+                                                                            <Button
+                                                                                variant=ButtonVariant::Ghost
+                                                                                size=ButtonSize::Small
+                                                                                accessible_label="Remove mined word"
+                                                                                on_press=Callback::new(move |_| {
+                                                                                    leptos::task::spawn_local(async move {
+                                                                                        if api::delete_mined_word(wid).await.is_ok() {
+                                                                                            mined_words.try_update(|l| l.retain(|w| w.id != wid));
+                                                                                        }
+                                                                                    });
+                                                                                })
+                                                                            >
+                                                                                <IconTrash2 size=13 />
+                                                                            </Button>
+                                                                        </div>
+                                                                    </div>
+                                                                    <div class="mined-word-head">
+                                                                        <strong>{item.word.clone()}</strong>
+                                                                        {item.reading.clone().map(|r| view! {
+                                                                            <span class="mined-word-reading">{format!(" ({r})")}</span>
+                                                                        })}
+                                                                    </div>
+                                                                    {(!item.sentence.trim().is_empty()).then(|| view! {
+                                                                        <div class="mined-word-sentence">{item.sentence.clone()}</div>
+                                                                    })}
+                                                                </div>
+                                                            }
+                                                        }
+                                                    />
+                                                </div>
+                                            </Show>
                                         </div>
-                                    </Show>
+                                    </Section>
                                 </div>
                             </div>
                         }
@@ -5418,232 +5431,231 @@ pub fn PlayerPage(
                         });
                         view! {
                             <div
-                                class="modal-backdrop"
+                                class="miiru-modal-backdrop"
                                 on:click=move |_| show_bookmarks_modal.set(false)
                             >
                                 <div
-                                    class="modal-card card mined-modal-card"
+                                    class="miiru-modal-card miiru-modal-wide"
                                     role="dialog"
                                     aria-modal="true"
                                     on:click=move |ev| ev.stop_propagation()
                                 >
-                                    <div class="section-header">
-                                        <div class="modal-header">
-                                            <IconBookmark size=18 filled=Signal::derive(|| true) />
-                                            <h3>"Bookmarked Cues"</h3>
-                                        </div>
-                                        <div class="tab-strip">
-                                            <button
-                                                type="button"
-                                                class=move || if !bookmarks_modal_all_anime.get() { "btn btn-primary btn-sm" } else { "btn btn-ghost btn-sm" }
-                                                on:click=move |_| bookmarks_modal_all_anime.set(false)
-                                            >
-                                                {move || format!("This Episode ({})", episode_bookmarks.get().len())}
-                                            </button>
-                                            <button
-                                                type="button"
-                                                class=move || if bookmarks_modal_all_anime.get() { "btn btn-primary btn-sm" } else { "btn btn-ghost btn-sm" }
-                                                on:click=move |_| bookmarks_modal_all_anime.set(true)
-                                            >
-                                                {move || format!("Whole Anime ({})", anime_bookmarks.get().len())}
-                                            </button>
-                                            <button
-                                                type="button"
-                                                class="btn btn-ghost btn-sm"
-                                                on:click=move |_| show_bookmarks_modal.set(false)
-                                            >
-                                                "Close"
-                                            </button>
-                                        </div>
-                                    </div>
+                                    <Section title="Bookmarked Cues">
+                                        <div class="ak-stack">
+                                            <div class="miiru-section-toolbar">
+                                                <SegmentedPicker
+                                                    name="player-bm-scope"
+                                                    label="Scope"
+                                                    size=ButtonSize::Small
+                                                    items=vec![
+                                                        PickerItem::new(
+                                                            "episode",
+                                                            format!("This Episode ({})", episode_bookmarks.get_untracked().len()),
+                                                        ),
+                                                        PickerItem::new(
+                                                            "all",
+                                                            format!("All Episodes ({})", anime_bookmarks.get_untracked().len()),
+                                                        ),
+                                                    ]
+                                                    selected=Signal::derive(move || {
+                                                        if bookmarks_modal_all_anime.get() { "all".to_string() } else { "episode".to_string() }
+                                                    })
+                                                    on_change=Callback::new(move |val: String| {
+                                                        bookmarks_modal_all_anime.set(val == "all");
+                                                    })
+                                                />
+                                                <Button
+                                                    variant=ButtonVariant::Ghost
+                                                    size=ButtonSize::Small
+                                                    on_press=Callback::new(move |_| show_bookmarks_modal.set(false))
+                                                >
+                                                    "Close"
+                                                </Button>
+                                            </div>
 
-                                    <Show when=move || !base_bms.get().is_empty()>
-                                        <div class="mined-toolbar">
-                                            <input
-                                                type="text"
-                                                class="input input-sm mined-search-input"
-                                                placeholder="Filter bookmarked sentence or translation…"
-                                                prop:value=move || bm_search.get()
-                                                on:input=move |ev| bm_search.set(event_target_value(&ev))
-                                            />
-                                            <select
-                                                class="select select-sm"
-                                                prop:value=move || bm_sort.get()
-                                                on:change=move |ev| bm_sort.set(event_target_value(&ev))
-                                            >
-                                                <option value="newest">"Newest First"</option>
-                                                <option value="oldest">"Oldest First"</option>
-                                                <option value="episode">"Episode & Time"</option>
-                                            </select>
-                                        </div>
-                                    </Show>
+                                            <Show when=move || !base_bms.get().is_empty()>
+                                                <div class="mined-toolbar">
+                                                    <input
+                                                        type="text"
+                                                        class="ak-input miiru-flex-1"
+                                                        placeholder="Filter bookmarked sentence or translation…"
+                                                        prop:value=move || bm_search.get()
+                                                        on:input=move |ev| bm_search.set(event_target_value(&ev))
+                                                    />
+                                                    <select
+                                                        class="ak-input"
+                                                        prop:value=move || bm_sort.get()
+                                                        on:change=move |ev| bm_sort.set(event_target_value(&ev))
+                                                    >
+                                                        <option value="newest">"Newest First"</option>
+                                                        <option value="oldest">"Oldest First"</option>
+                                                        <option value="episode">"Episode & Time"</option>
+                                                    </select>
+                                                </div>
+                                            </Show>
 
-                                    <Show
-                                        when=move || !filtered_bms.get().is_empty()
-                                        fallback=move || view! {
-                                            <p class="text-sub">
-                                                {move || {
-                                                    if base_bms.get().is_empty() {
-                                                        "No cues bookmarked yet. Use Bookmark Cue while watching to save a line without pausing."
-                                                    } else {
-                                                        "No bookmarked cues match your filter."
-                                                    }
-                                                }}
-                                            </p>
-                                        }
-                                    >
-                                        <div class="mined-words-list">
-                                            <For
-                                                each=move || filtered_bms.get()
-                                                key=|b| b.id
-                                                children=move |item| {
-                                                    let bid = item.id;
-                                                    let item_hash = item.info_hash.clone();
-                                                    let item_fid = item.file_id;
-                                                    let cur_hash = stream_info.get_untracked().map(|s| s.info_hash).unwrap_or_default();
-                                                    let cur_tid = stream_info.get_untracked().map(|s| s.torrent_id).unwrap_or(0);
-                                                    let can_jump = item_hash == cur_hash;
-                                                    let seek_sec = item.start_ms as f64 / 1000.0;
-                                                    let ts = format_duration_sec(seek_sec);
-                                                    let ep_tag = item
-                                                        .episode_number
-                                                        .map(|ep| format!("Ep {ep}"))
-                                                        .unwrap_or_else(|| "Episode".to_string());
-                                                    let mine_req = MiningCaptureRequest {
-                                                        torrent_id: cur_tid,
-                                                        file_id: item.file_id,
-                                                        start_ms: item.start_ms,
-                                                        end_ms: item.end_ms,
-                                                        screenshot_ms: item.timestamp_ms,
-                                                        sentence: item.sentence.clone(),
-                                                        word: None,
-                                                        note_id: None,
-                                                        speaker: miiru_shared::subtitles::subtitle_speaker(&item.sentence),
-                                                        refresh_leech_media: false,
-                                                        local_hour: None,
-                                                    };
-                                                    view! {
-                                                        <div class="mined-word-item">
-                                                            <div class="mined-word-top">
-                                                                <div class="mined-word-badges">
-                                                                    <span class="badge badge-accent">{ep_tag}</span>
-                                                                    <span class="badge badge-surface">{ts}</span>
-                                                                </div>
-                                                                <div class="mined-word-actions">
-                                                                    {can_jump.then(|| view! {
-                                                                        <button
-                                                                            type="button"
-                                                                            class="btn btn-primary btn-sm"
-                                                                            title="Jump to this bookmarked cue"
-                                                                            on:click=move |_| {
-                                                                                show_bookmarks_modal.set(false);
-                                                                                if selected_file_id.try_get_untracked() == Some(item_fid) {
-                                                                                    episode_ended.set(false);
-                                                                                    seek_to(seek_sec);
-                                                                                    if let Some(Some(v)) = video_ref.try_get_untracked() {
-                                                                                        let _ = v.play();
-                                                                                    }
-                                                                                } else {
-                                                                                    switch_episode_at(item_fid, Some(seek_sec));
-                                                                                }
-                                                                            }
-                                                                        >
-                                                                            <IconPlay size=12 />
-                                                                            <span>"Play"</span>
-                                                                        </button>
-                                                                    })}
-                                                                    {can_jump.then(|| {
-                                                                        let req = mine_req.clone();
-                                                                        view! {
-                                                                            <button
-                                                                                type="button"
-                                                                                class="btn btn-secondary btn-sm"
-                                                                                title="Send audio & screenshot from this bookmarked cue to the latest Anki card"
-                                                                                disabled=move || mining_busy.get()
-                                                                                on:click=move |_| {
-                                                                                    let mut req = req.clone();
-                                                                                    req.local_hour = Some(js_sys::Date::new_0().get_hours());
-                                                                                    mining_busy.try_set(true);
-                                                                                    mining_status.try_set(None);
-                                                                                    if selected_file_id.get_untracked() == req.file_id {
-                                                                                        observe.run(ObservationEvent::Mining(req.screenshot_ms as f64 / 1000.0));
-                                                                                    }
-                                                                                    leptos::task::spawn_local(async move {
-                                                                                        let status = match api::request_mining_capture(&req).await {
-                                                                                            Ok(result) => {
-                                                                                                if let Some(mw) = result.mined_word.clone() {
-                                                                                                    mined_words.try_update(|list| {
-                                                                                                        list.retain(|item| item.id != mw.id && item.note_id != mw.note_id);
-                                                                                                        list.insert(0, mw);
-                                                                                                    });
-                                                                                                }
-                                                                                                if let (Some(rid), Some(card)) = (
-                                                                                                    wt_room_id.try_get_untracked().flatten(),
-                                                                                                    result.shared_card.clone(),
-                                                                                                ) {
-                                                                                                    let cfg_wt = settings.get_untracked().atsumaru;
-                                                                                                    if cfg_wt.is_configured() {
-                                                                                                        leptos::task::spawn_local(async move {
-                                                                                                            let _ = api::share_atsumaru_mined_word(
-                                                                                                                &rid,
-                                                                                                                &ShareMinedWordRequest {
-                                                                                                                    client_id: api::effective_atsumaru_client_id(&cfg_wt.client_id),
-                                                                                                                    miner_name: cfg_wt.display_name,
-                                                                                                                    card,
-                                                                                                                },
-                                                                                                            )
-                                                                                                            .await;
-                                                                                                        });
-                                                                                                    }
-                                                                                                }
-                                                                                                if result.updated_fields == 0 {
-                                                                                                    (true, "Anki unchanged".to_string())
-                                                                                                } else {
-                                                                                                    (true, format!("Anki updated ({} fields)", result.updated_fields))
-                                                                                                }
+                                            <Show
+                                                when=move || !filtered_bms.get().is_empty()
+                                                fallback=move || view! {
+                                                    <EmptyState
+                                                        title="No bookmarked cues yet"
+                                                        description="Use Bookmark Cue while watching to save a line without pausing."
+                                                    />
+                                                }
+                                            >
+                                                <div class="mined-words-list">
+                                                    <For
+                                                        each=move || filtered_bms.get()
+                                                        key=|b| b.id
+                                                        children=move |item| {
+                                                            let bid = item.id;
+                                                            let item_hash = item.info_hash.clone();
+                                                            let item_fid = item.file_id;
+                                                            let cur_hash = stream_info.get_untracked().map(|s| s.info_hash).unwrap_or_default();
+                                                            let cur_tid = stream_info.get_untracked().map(|s| s.torrent_id).unwrap_or(0);
+                                                            let can_jump = item_hash == cur_hash;
+                                                            let seek_sec = item.start_ms as f64 / 1000.0;
+                                                            let ts = format_duration_sec(seek_sec);
+                                                            let ep_tag = item
+                                                                .episode_number
+                                                                .map(|ep| format!("Ep {ep}"))
+                                                                .unwrap_or_else(|| "Episode".to_string());
+                                                            let mine_req = MiningCaptureRequest {
+                                                                torrent_id: cur_tid,
+                                                                file_id: item.file_id,
+                                                                start_ms: item.start_ms,
+                                                                end_ms: item.end_ms,
+                                                                screenshot_ms: item.timestamp_ms,
+                                                                sentence: item.sentence.clone(),
+                                                                word: None,
+                                                                note_id: None,
+                                                                speaker: miiru_shared::subtitles::subtitle_speaker(&item.sentence),
+                                                                refresh_leech_media: false,
+                                                                local_hour: None,
+                                                            };
+                                                            view! {
+                                                                <div class="mined-word-item">
+                                                                    <div class="mined-word-top">
+                                                                        <div class="ak-cluster">
+                                                                            <Badge tone=Tone::Info>{ep_tag}</Badge>
+                                                                            <Badge tone=Tone::Neutral>{ts}</Badge>
+                                                                        </div>
+                                                                        <div class="ak-cluster">
+                                                                            {can_jump.then(|| view! {
+                                                                                <Button
+                                                                                    variant=ButtonVariant::Primary
+                                                                                    size=ButtonSize::Small
+                                                                                    on_press=Callback::new(move |_| {
+                                                                                        show_bookmarks_modal.set(false);
+                                                                                        if selected_file_id.try_get_untracked() == Some(item_fid) {
+                                                                                            episode_ended.set(false);
+                                                                                            seek_to(seek_sec);
+                                                                                            if let Some(Some(v)) = video_ref.try_get_untracked() {
+                                                                                                let _ = v.play();
                                                                                             }
-                                                                                            Err(msg) => (false, msg),
-                                                                                        };
-                                                                                        if !mining_busy.is_disposed() {
-                                                                                            mining_busy.try_set(false);
-                                                                                            let _ = show_mining_toast.try_run(status);
+                                                                                        } else {
+                                                                                            switch_episode_at(item_fid, Some(seek_sec));
+                                                                                        }
+                                                                                    })
+                                                                                >
+                                                                                    <IconPlay size=12 />
+                                                                                    <span>"Play"</span>
+                                                                                </Button>
+                                                                            })}
+                                                                            {can_jump.then(|| {
+                                                                                let req = mine_req.clone();
+                                                                                view! {
+                                                                                    <Button
+                                                                                        variant=ButtonVariant::Secondary
+                                                                                        size=ButtonSize::Small
+                                                                                        accessible_label="Send audio and screenshot from this bookmarked cue to Anki"
+                                                                                        disabled=Signal::derive(move || mining_busy.get())
+                                                                                        on_press=Callback::new(move |_| {
+                                                                                            let mut req = req.clone();
+                                                                                            req.local_hour = Some(js_sys::Date::new_0().get_hours());
+                                                                                            mining_busy.try_set(true);
+                                                                                            mining_status.try_set(None);
+                                                                                            if selected_file_id.get_untracked() == req.file_id {
+                                                                                                observe.run(ObservationEvent::Mining(req.screenshot_ms as f64 / 1000.0));
+                                                                                            }
+                                                                                            leptos::task::spawn_local(async move {
+                                                                                                let status = match api::request_mining_capture(&req).await {
+                                                                                                    Ok(result) => {
+                                                                                                        if let Some(mw) = result.mined_word.clone() {
+                                                                                                            mined_words.try_update(|list| {
+                                                                                                                list.retain(|item| item.id != mw.id && item.note_id != mw.note_id);
+                                                                                                                list.insert(0, mw);
+                                                                                                            });
+                                                                                                        }
+                                                                                                        if let (Some(rid), Some(card)) = (
+                                                                                                            wt_room_id.try_get_untracked().flatten(),
+                                                                                                            result.shared_card.clone(),
+                                                                                                        ) {
+                                                                                                            let cfg_wt = settings.get_untracked().atsumaru;
+                                                                                                            if cfg_wt.is_configured() {
+                                                                                                                leptos::task::spawn_local(async move {
+                                                                                                                    let _ = api::share_atsumaru_mined_word(
+                                                                                                                        &rid,
+                                                                                                                        &ShareMinedWordRequest {
+                                                                                                                            client_id: api::effective_atsumaru_client_id(&cfg_wt.client_id),
+                                                                                                                            miner_name: cfg_wt.display_name,
+                                                                                                                            card,
+                                                                                                                        },
+                                                                                                                    )
+                                                                                                                    .await;
+                                                                                                                });
+                                                                                                            }
+                                                                                                        }
+                                                                                                        if result.updated_fields == 0 {
+                                                                                                            (true, "Anki unchanged".to_string())
+                                                                                                        } else {
+                                                                                                            (true, format!("Anki updated ({} fields)", result.updated_fields))
+                                                                                                        }
+                                                                                                    }
+                                                                                                    Err(msg) => (false, msg),
+                                                                                                };
+                                                                                                if !mining_busy.is_disposed() {
+                                                                                                    mining_busy.try_set(false);
+                                                                                                    let _ = show_mining_toast.try_run(status);
+                                                                                                }
+                                                                                            });
+                                                                                        })
+                                                                                    >
+                                                                                        <IconSparkles size=12 />
+                                                                                        <span>"Mine"</span>
+                                                                                    </Button>
+                                                                                }
+                                                                            })}
+                                                                            <Button
+                                                                                variant=ButtonVariant::Ghost
+                                                                                size=ButtonSize::Small
+                                                                                accessible_label="Remove bookmark"
+                                                                                on_press=Callback::new(move |_| {
+                                                                                    leptos::task::spawn_local(async move {
+                                                                                        if api::delete_bookmark(bid).await.is_ok() {
+                                                                                            bookmarks.try_update(|l| l.retain(|b| b.id != bid));
                                                                                         }
                                                                                     });
-                                                                                }
+                                                                                })
                                                                             >
-                                                                                <IconSparkles size=12 />
-                                                                                <span>"Mine"</span>
-                                                                            </button>
-                                                                        }
+                                                                                <IconTrash2 size=13 />
+                                                                            </Button>
+                                                                        </div>
+                                                                    </div>
+                                                                    <div class="mined-word-head">
+                                                                        <strong>{item.sentence.clone()}</strong>
+                                                                    </div>
+                                                                    {item.secondary_text.clone().filter(|t| !t.trim().is_empty()).map(|sec| view! {
+                                                                        <div class="mined-word-sentence">{sec}</div>
                                                                     })}
-                                                                    <button
-                                                                        type="button"
-                                                                        class="btn btn-ghost btn-sm"
-                                                                        title="Remove bookmark"
-                                                                        on:click=move |_| {
-                                                                            leptos::task::spawn_local(async move {
-                                                                                if api::delete_bookmark(bid).await.is_ok() {
-                                                                                    bookmarks.try_update(|l| l.retain(|b| b.id != bid));
-                                                                                }
-                                                                            });
-                                                                        }
-                                                                    >
-                                                                        <IconTrash2 size=13 />
-                                                                    </button>
                                                                 </div>
-                                                            </div>
-                                                            <div class="mined-word-head">
-                                                                <strong>{item.sentence.clone()}</strong>
-                                                            </div>
-                                                            {item.secondary_text.clone().filter(|t| !t.trim().is_empty()).map(|sec| view! {
-                                                                <div class="mined-word-sentence">{sec}</div>
-                                                            })}
-                                                        </div>
-                                                    }
-                                                }
-                                            />
+                                                            }
+                                                        }
+                                                    />
+                                                </div>
+                                            </Show>
                                         </div>
-                                    </Show>
+                                    </Section>
                                 </div>
                             </div>
                         }
@@ -5652,116 +5664,104 @@ pub fn PlayerPage(
 
                 <Show when=move || wt_modal_open.get()>
                     <div
-                        class="modal-backdrop"
+                        class="miiru-modal-backdrop"
                         on:click=move |_| wt_modal_open.set(false)
                     >
                         <div
-                            class="modal-card card"
+                            class="miiru-modal-card"
                             role="dialog"
                             aria-modal="true"
                             aria-labelledby="wt-host-modal-title"
                             on:click=move |ev| ev.stop_propagation()
                         >
-                            <div class="section-header">
-                                <div class="modal-header">
-                                    <IconUsers size=18 />
-                                    <h3 id="wt-host-modal-title">"Watch Together — Atsumaru"</h3>
+                            <Section
+                                title="Watch Together — Atsumaru"
+                                description="Peers connected to the same Atsumaru server see this title in Currently Watching. Pausing lets you mine words without stopping others, and resuming speeds up playback until you catch up."
+                            >
+                                <div id="wt-host-modal-title" class="ak-visually-hidden">
+                                    "Watch Together — Atsumaru"
                                 </div>
-                                <button
-                                    type="button"
-                                    class="btn btn-ghost btn-sm"
-                                    on:click=move |_| wt_modal_open.set(false)
-                                >
-                                    "Close"
-                                </button>
-                            </div>
+                                <div class="ak-stack">
+                                    <Show when=move || wt_room_id.get().is_some()>
+                                        <div class="ak-cluster">
+                                            <Badge tone=Tone::Info>
+                                                {move || format!("{} watching", wt_participant_count.get())}
+                                            </Badge>
+                                            <Badge tone=Tone::Neutral>
+                                                {move || format!("Room: {}", wt_room_id.get().unwrap_or_default())}
+                                            </Badge>
+                                        </div>
+                                    </Show>
 
-                            <p class="page-subtitle">
-                                "Peers connected to the same Atsumaru server will see this title in Currently Watching with a Watching together tag. Pausing lets you mine words without stopping others, and resuming speeds up playback until you catch up."
-                            </p>
+                                    <Checkbox
+                                        label="Enable random 6-character PIN code to join"
+                                        disabled=Signal::derive(move || wt_busy.get())
+                                        checked=Signal::derive(move || wt_use_pin.get())
+                                        on_change=Callback::new(move |checked| {
+                                            wt_use_pin.set(checked);
+                                            let _ = push_wt_room_cb.try_run((checked, false));
+                                        })
+                                    />
 
-                            <Show when=move || wt_room_id.get().is_some()>
-                                <div class="wt-status-row">
-                                    <span class="badge badge-accent">
-                                        {move || format!("{} watching", wt_participant_count.get())}
-                                    </span>
-                                    <span class="text-sub">
-                                        {move || format!("Room: {}", wt_room_id.get().unwrap_or_default())}
-                                    </span>
-                                </div>
-                            </Show>
+                                    <Show when=move || wt_use_pin.get() && wt_pin_code.get().is_some()>
+                                        <div class="wt-pin-display">
+                                            <div class="ak-cluster">
+                                                <IconLock size=15 />
+                                                <span>"Room PIN Code:"</span>
+                                                <code class="wt-pin-code">{move || wt_pin_code.get().unwrap_or_default()}</code>
+                                            </div>
+                                            <Button
+                                                variant=ButtonVariant::Ghost
+                                                size=ButtonSize::Small
+                                                disabled=Signal::derive(move || wt_busy.get())
+                                                on_press=Callback::new(move |_| {
+                                                    let _ = push_wt_room_cb.try_run((true, true));
+                                                })
+                                            >
+                                                "New Code"
+                                            </Button>
+                                        </div>
+                                    </Show>
 
-                            <label class="checkbox-label">
-                                <input
-                                    type="checkbox"
-                                    disabled=move || wt_busy.get()
-                                    prop:checked=move || wt_use_pin.get()
-                                    on:change=move |ev| {
-                                        let checked = event_target_checked(&ev);
-                                        wt_use_pin.set(checked);
-                                        let _ = push_wt_room_cb.try_run((checked, false));
-                                    }
-                                />
-                                <span>"Enable random 6-character PIN code to join"</span>
-                            </label>
+                                    <Show when=move || wt_error.get().is_some()>
+                                        <AkNotice tone=Tone::Danger announce=true>
+                                            {move || wt_error.get().unwrap_or_default()}
+                                        </AkNotice>
+                                    </Show>
 
-                            <Show when=move || wt_use_pin.get() && wt_pin_code.get().is_some()>
-                                <div class="wt-pin-display card">
-                                    <div class="wt-pin-meta">
-                                        <IconLock size=15 />
-                                        <span>"Room PIN Code:"</span>
+                                    <div class="miiru-modal-actions">
+                                        <Show when=move || wt_room_id.get().is_some()>
+                                            <Button
+                                                variant=ButtonVariant::Danger
+                                                size=ButtonSize::Small
+                                                on_press=Callback::new(move |_| {
+                                                    if let Some(rid) = wt_room_id.get_untracked() {
+                                                        let cid = api::effective_atsumaru_client_id(&settings.get_untracked().atsumaru.client_id);
+                                                        wt_room_id.set(None);
+                                                        wt_pin_code.set(None);
+                                                        wt_participants.set(Vec::new());
+                                                        wt_catchup_rate.set(None);
+                                                        wt_modal_open.set(false);
+                                                        leptos::task::spawn_local(async move {
+                                                            let _ = api::leave_atsumaru_room(&rid, Some(&cid)).await;
+                                                        });
+                                                    }
+                                                })
+                                            >
+                                                "End Watch Together"
+                                            </Button>
+                                        </Show>
+                                        <Button
+                                            variant=ButtonVariant::Primary
+                                            size=ButtonSize::Small
+                                            disabled=Signal::derive(move || wt_busy.get())
+                                            on_press=Callback::new(move |_| wt_modal_open.set(false))
+                                        >
+                                            "Done"
+                                        </Button>
                                     </div>
-                                    <code class="wt-pin-code">{move || wt_pin_code.get().unwrap_or_default()}</code>
-                                    <button
-                                        type="button"
-                                        class="btn btn-ghost btn-sm"
-                                        disabled=move || wt_busy.get()
-                                        on:click=move |_| {
-                                            let _ = push_wt_room_cb.try_run((true, true));
-                                        }
-                                    >
-                                        "New Code"
-                                    </button>
                                 </div>
-                            </Show>
-
-                            <Show when=move || wt_error.get().is_some()>
-                                <div class="alert alert-danger">
-                                    {move || wt_error.get().unwrap_or_default()}
-                                </div>
-                            </Show>
-
-                            <div class="modal-actions">
-                                <Show when=move || wt_room_id.get().is_some()>
-                                    <button
-                                        type="button"
-                                        class="btn btn-danger btn-sm"
-                                        on:click=move |_| {
-                                            if let Some(rid) = wt_room_id.get_untracked() {
-                                                let cid = api::effective_atsumaru_client_id(&settings.get_untracked().atsumaru.client_id);
-                                                wt_room_id.set(None);
-                                                wt_pin_code.set(None);
-                                                wt_participants.set(Vec::new());
-                                                wt_catchup_rate.set(None);
-                                                wt_modal_open.set(false);
-                                                leptos::task::spawn_local(async move {
-                                                    let _ = api::leave_atsumaru_room(&rid, Some(&cid)).await;
-                                                });
-                                            }
-                                        }
-                                    >
-                                        "End Watch Together"
-                                    </button>
-                                </Show>
-                                <button
-                                    type="button"
-                                    class="btn btn-primary btn-sm"
-                                    disabled=move || wt_busy.get()
-                                    on:click=move |_| wt_modal_open.set(false)
-                                >
-                                    "Done"
-                                </button>
-                            </div>
+                            </Section>
                         </div>
                     </div>
                 </Show>
