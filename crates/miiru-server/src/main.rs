@@ -113,6 +113,11 @@ async fn main() -> anyhow::Result<()> {
     streams.set_server_port(port);
 
     let flaresolverr_mgr = FlareSolverrProcessManager::new(data_dir.clone());
+    let flaresolverr_shutdown = flaresolverr_mgr.clone();
+    // Reap chrome/chromedriver processes leaked by earlier runs before anything new starts.
+    if flaresolverr_mgr.binary_path().exists() {
+        flaresolverr_mgr.terminate_all().await;
+    }
 
     if initial_settings.flaresolverr.enabled
         && initial_settings.flaresolverr.auto_start
@@ -282,8 +287,30 @@ async fn main() -> anyhow::Result<()> {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     tracing::info!("Miiru server listening on http://{addr}");
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+    // Closing Miiru must not leave FlareSolverr's chrome processes behind.
+    flaresolverr_shutdown.terminate_all().await;
     Ok(())
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate()).ok();
+        let mut hup = signal(SignalKind::hangup()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async { match term.as_mut() { Some(s) => { s.recv().await; } None => std::future::pending::<()>().await } } => {}
+            _ = async { match hup.as_mut() { Some(s) => { s.recv().await; } None => std::future::pending::<()>().await } } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 fn resolve_assets_dir() -> PathBuf {
