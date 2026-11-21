@@ -302,7 +302,13 @@ pub async fn queue_episode(
         entries.push((id.clone(), payload(&id, "episode_started", metadata)));
     }
     match state.db.queue_telemetry_batch(config, &entries) {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(()) => {
+            state
+                .stats_cache
+                .mark_stale(crate::stats_cache::NS_SHINCHOKU, None);
+            state.shinchoku_wake.notify_one();
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(error) => json_error(StatusCode::INTERNAL_SERVER_ERROR, error),
     }
 }

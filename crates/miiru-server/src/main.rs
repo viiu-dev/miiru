@@ -6,6 +6,7 @@ mod mining;
 mod releases;
 mod shinchoku;
 mod shinchoku_episode;
+mod stats_cache;
 mod stream;
 mod trackers;
 
@@ -43,6 +44,8 @@ struct AppState {
     db: Arc<Database>,
     http: reqwest::Client,
     shinchoku_http: reqwest::Client,
+    stats_cache: stats_cache::StatsCache,
+    shinchoku_wake: Arc<tokio::sync::Notify>,
     flaresolverr: FlareSolverrClient,
     flaresolverr_mgr: FlareSolverrProcessManager,
     jimaku: JimakuClient,
@@ -139,10 +142,14 @@ async fn main() -> anyhow::Result<()> {
         initial_mined.first().map(|w| w.word.clone()),
     );
 
+    let stats_cache = stats_cache::StatsCache::new(db.clone());
+    let shinchoku_wake = Arc::new(tokio::sync::Notify::new());
     let state = AppState {
         db,
         http: http.clone(),
         shinchoku_http: shinchoku::client()?,
+        stats_cache,
+        shinchoku_wake,
         flaresolverr: FlareSolverrClient::with_data_dir(http.clone(), data_dir.clone()),
         flaresolverr_mgr,
         jimaku: JimakuClient::new(http),
@@ -155,7 +162,12 @@ async fn main() -> anyhow::Result<()> {
     };
 
     tokio::spawn(releases::monitor(state.clone()));
-    tokio::spawn(shinchoku::deliver(state.db.clone(), state.shinchoku_http.clone()));
+    tokio::spawn(shinchoku::deliver(
+        state.db.clone(),
+        state.shinchoku_http.clone(),
+        state.stats_cache.clone(),
+        state.shinchoku_wake.clone(),
+    ));
 
     let pkg_dir = assets_dir.join("pkg");
 
@@ -381,11 +393,29 @@ async fn put_settings(
     if let Err(error) = shinchoku::validate_settings(&payload.shinchoku) {
         return json_error(StatusCode::BAD_REQUEST, error);
     }
+    let old_settings = state.db.get_settings(None).ok();
     state
         .streams
         .update_cache_mb(payload.general.stream_cache_mb);
     match state.db.save_settings(None, payload) {
         Ok(saved) => {
+            if old_settings
+                .as_ref()
+                .is_none_or(|old| old.shinchoku != saved.shinchoku)
+            {
+                state
+                    .stats_cache
+                    .clear_namespace(stats_cache::NS_SHINCHOKU);
+            }
+            if old_settings.as_ref().is_none_or(|old| {
+                old.mining != saved.mining
+                    || old.general.ankiconnect_url != saved.general.ankiconnect_url
+            }) {
+                state
+                    .stats_cache
+                    .clear_namespace(stats_cache::NS_ANKI_KNOWN_WORDS);
+                state.stats_cache.mark_stale(stats_cache::NS_SHINCHOKU, None);
+            }
             state.discord.update_config(saved.discord.clone());
             Json(saved).into_response()
         }
@@ -759,7 +789,12 @@ async fn post_playback_heartbeat(
         .discord
         .set_watching_state(Some(title), episode_num, !hb.is_playing);
     match state.db.upsert_playback_heartbeat(&hb) {
-        Ok(rec) => Json(rec).into_response(),
+        Ok(rec) => {
+            state
+                .stats_cache
+                .mark_stale_if_fresh(stats_cache::NS_SHINCHOKU, None);
+            Json(rec).into_response()
+        }
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
@@ -960,7 +995,10 @@ async fn delete_watch_session(
     Path(session_id): Path<i64>,
 ) -> Response {
     match state.db.delete_watch_session(None, session_id) {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(()) => {
+            state.stats_cache.mark_stale(stats_cache::NS_SHINCHOKU, None);
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
@@ -1113,12 +1151,20 @@ async fn mining_catalog(
     }
 }
 
-async fn mining_latest_note(State(state): State<AppState>) -> Response {
+#[derive(Deserialize, Default)]
+struct LatestNoteQuery {
+    after: Option<u64>,
+}
+
+async fn mining_latest_note(
+    State(state): State<AppState>,
+    Query(query): Query<LatestNoteQuery>,
+) -> Response {
     let settings = match state.db.get_settings(None) {
         Ok(settings) => settings,
         Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
-    match mining::latest_note(&state.http, &settings).await {
+    match mining::latest_note(&state.http, &settings, query.after).await {
         Ok(note) => Json(note).into_response(),
         Err(e) => json_error(StatusCode::BAD_GATEWAY, format!("{e:#}")),
     }
@@ -1126,18 +1172,25 @@ async fn mining_latest_note(State(state): State<AppState>) -> Response {
 
 async fn mining_capture(
     State(state): State<AppState>,
-    Json(req): Json<MiningCaptureRequest>,
+    Json(mut req): Json<MiningCaptureRequest>,
 ) -> Response {
-    let Ok(_job) = state.mining_job.try_lock() else {
-        return json_error(StatusCode::CONFLICT, "A mining update is already in progress.");
-    };
     let settings = match state.db.get_settings(None) {
         Ok(settings) => settings,
         Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
+    // Pin any un-addressed manual capture to the note currently at the head of the deck before waiting on the queue.
+    if req.note_id.is_none()
+        && let Ok(Some(id)) = mining::resolve_latest_note_id(&state.http, &settings).await
+    {
+        req.note_id = Some(id);
+    }
+    let _job = state.mining_job.lock().await;
     match mining::update_latest(&state.db, &state.http, &state.streams, &settings, req).await {
         Ok(result) => {
+            invalidate_and_refresh_anki_words(&state, &settings);
             if result.mined_word.is_some() {
+                state.stats_cache.mark_stale(stats_cache::NS_SHINCHOKU, None);
+                state.shinchoku_wake.notify_one();
                 if let Ok(all) = state.db.list_mined_words(None, None, None, None) {
                     state
                         .discord
@@ -1154,15 +1207,16 @@ async fn mining_steal(
     State(state): State<AppState>,
     Json(req): Json<MiningStealRequest>,
 ) -> Response {
-    let Ok(_job) = state.mining_job.try_lock() else {
-        return json_error(StatusCode::CONFLICT, "A mining update is already in progress.");
-    };
+    let _job = state.mining_job.lock().await;
     let settings = match state.db.get_settings(None) {
         Ok(settings) => settings,
         Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
     match mining::steal_card(&state.db, &state.http, &settings, req.card).await {
         Ok(result) => {
+            invalidate_and_refresh_anki_words(&state, &settings);
+            state.stats_cache.mark_stale(stats_cache::NS_SHINCHOKU, None);
+            state.shinchoku_wake.notify_one();
             if let Ok(all) = state.db.list_mined_words(None, None, None, None) {
                 state
                     .discord
@@ -1198,19 +1252,103 @@ async fn get_mined_words(
 
 async fn delete_mined_word(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
     match state.db.delete_mined_word(None, id) {
-        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Ok(deleted) => {
+            if deleted {
+                state.stats_cache.mark_stale(stats_cache::NS_SHINCHOKU, None);
+                state
+                    .stats_cache
+                    .mark_stale(stats_cache::NS_ANKI_KNOWN_WORDS, None);
+            }
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
 
-async fn get_known_anki_words(State(state): State<AppState>) -> Response {
+#[derive(Deserialize, Default)]
+struct KnownWordsQuery {
+    refresh: Option<String>,
+    wait_refresh: Option<String>,
+}
+
+fn anki_known_words_scope(settings: &AppSettings) -> String {
+    let encoded = serde_json::to_string(&(
+        settings.general.ankiconnect_url.trim(),
+        &settings.mining.deck,
+        &settings.mining.reference_decks,
+        &settings.mining.fields,
+    ))
+    .unwrap_or_default();
+    stats_cache::sha256_hex(&encoded)
+}
+
+async fn load_known_anki_words(
+    http: &reqwest::Client,
+    cache: &stats_cache::StatsCache,
+    settings: &AppSettings,
+    mode: stats_cache::CacheMode,
+) -> anyhow::Result<
+    (
+        Vec<miiru_shared::mining::AnkiWord>,
+        stats_cache::CacheStatus,
+    ),
+    stats_cache::FetchError,
+> {
+    let key = stats_cache::CacheKey::new(
+        stats_cache::NS_ANKI_KNOWN_WORDS,
+        anki_known_words_scope(settings),
+        "known_words",
+    );
+    let http = http.clone();
+    let settings = settings.clone();
+    cache
+        .get_or_fetch(key, mode, move || async move {
+            mining::deck_words(&http, &settings)
+                .await
+                .map_err(stats_cache::FetchError::internal)
+        })
+        .await
+}
+
+fn invalidate_and_refresh_anki_words(state: &AppState, settings: &AppSettings) {
+    state
+        .stats_cache
+        .mark_stale(stats_cache::NS_ANKI_KNOWN_WORDS, None);
+    let key = stats_cache::CacheKey::new(
+        stats_cache::NS_ANKI_KNOWN_WORDS,
+        anki_known_words_scope(settings),
+        "known_words",
+    );
+    if state.stats_cache.has_cached_key(&key) {
+        let http = state.http.clone();
+        let settings = settings.clone();
+        state.stats_cache.trigger_refresh(key, move || async move {
+            mining::deck_words(&http, &settings)
+                .await
+                .map_err(stats_cache::FetchError::internal)
+        });
+    }
+}
+
+async fn get_known_anki_words(
+    State(state): State<AppState>,
+    Query(query): Query<KnownWordsQuery>,
+) -> Response {
     let settings = match state.db.get_settings(None) {
         Ok(settings) => settings,
         Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
-    match mining::deck_words(&state.http, &settings).await {
-        Ok(words) => Json(words).into_response(),
-        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    let mode = stats_cache::cache_mode(query.refresh.as_deref(), query.wait_refresh.as_deref());
+    match load_known_anki_words(&state.http, &state.stats_cache, &settings, mode).await {
+        Ok((words, status)) => (
+            [(
+                axum::http::header::HeaderName::from_static(stats_cache::CACHE_STATUS_HEADER),
+                status.as_header_value(),
+            )],
+            Json(words),
+        )
+            .into_response(),
+        Err(e) => json_error(e.status, e.message),
     }
 }
 
@@ -1560,4 +1698,217 @@ async fn atsumaru_leave_room(
         Err(resp) => return resp,
     };
     forward_atsumaru_json(&state.http, reqwest::Method::DELETE, &url, &cfg.api_key, None).await
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    struct MockAnkiState {
+        find_hits: AtomicUsize,
+        words: parking_lot::RwLock<Vec<&'static str>>,
+        delay: Duration,
+    }
+
+    async fn spawn_mock_anki(delay: Duration) -> (SocketAddr, Arc<MockAnkiState>) {
+        let state = Arc::new(MockAnkiState {
+            find_hits: AtomicUsize::new(0),
+            words: parking_lot::RwLock::new(vec!["覚悟"]),
+            delay,
+        });
+
+        let app = Router::new()
+            .route(
+                "/",
+                post(
+                    |State(st): State<Arc<MockAnkiState>>, Json(req): Json<Value>| async move {
+                        let action = req["action"].as_str().unwrap_or_default();
+                        if !st.delay.is_zero() {
+                            tokio::time::sleep(st.delay).await;
+                        }
+                        let result = match action {
+                            "findNotes" => {
+                                st.find_hits.fetch_add(1, Ordering::SeqCst);
+                                let count = st.words.read().len() as u64;
+                                json!((1..=count).map(|i| 100 + i).collect::<Vec<_>>())
+                            }
+                            "notesInfo" => {
+                                let words = st.words.read().clone();
+                                let notes: Vec<_> = words
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(idx, word)| {
+                                        let id = 101 + idx as u64;
+                                        json!({
+                                            "noteId": id,
+                                            "modelName": "Lapis",
+                                            "cards": [200 + id],
+                                            "tags": [],
+                                            "fields": {
+                                                "Word": { "value": word }
+                                            }
+                                        })
+                                    })
+                                    .collect();
+                                json!(notes)
+                            }
+                            "cardsInfo" => {
+                                let words = st.words.read().len();
+                                let cards: Vec<_> = (0..words)
+                                    .map(|idx| {
+                                        let note_id = 101 + idx as u64;
+                                        json!({
+                                            "note": note_id,
+                                            "deckName": "Japanese",
+                                            "type": 2,
+                                            "interval": 30,
+                                            "lapses": 0,
+                                        })
+                                    })
+                                    .collect();
+                                json!(cards)
+                            }
+                            _ => json!(null),
+                        };
+                        Json(json!({ "result": result, "error": null }))
+                    },
+                ),
+            )
+            .with_state(state.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (addr, state)
+    }
+
+    #[tokio::test]
+    async fn known_anki_words_caches_coalesces_persists_and_invalidates_after_mining() {
+        use miiru_shared::mining::{FieldMapping, MiningField};
+
+        let (addr, mock) = spawn_mock_anki(Duration::from_millis(50)).await;
+        let http = reqwest::Client::new();
+        let mut settings = AppSettings::default();
+        settings.general.ankiconnect_url = format!("http://{addr}");
+        settings.mining.deck = "Japanese".into();
+        settings.mining.model = "Lapis".into();
+        settings.mining.fields.insert(
+            MiningField::Word,
+            FieldMapping {
+                field: "Word".into(),
+                overwrite: true,
+            },
+        );
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "miiru-anki-cache-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let db_path = temp_dir.join("miiru.db");
+        let db = Arc::new(Database::open(&db_path).unwrap());
+
+        {
+            let cache = stats_cache::StatsCache::new(db.clone());
+            // 1. Concurrent cold requests coalesce into a single AnkiConnect round-trip sequence.
+            let tasks: Vec<_> = (0..6)
+                .map(|_| {
+                    let http = http.clone();
+                    let cache = cache.clone();
+                    let settings = settings.clone();
+                    tokio::spawn(async move {
+                        load_known_anki_words(
+                            &http,
+                            &cache,
+                            &settings,
+                            stats_cache::CacheMode::Standard,
+                        )
+                        .await
+                    })
+                })
+                .collect();
+            for task in tasks {
+                let (words, _) = task.await.unwrap().unwrap();
+                assert_eq!(words.len(), 1);
+                assert_eq!(words[0].word, "覚悟");
+            }
+            assert_eq!(mock.find_hits.load(Ordering::SeqCst), 1);
+
+            // 2. Subsequent load hits memory instantaneously.
+            let started = Instant::now();
+            let (cached, status) = load_known_anki_words(
+                &http,
+                &cache,
+                &settings,
+                stats_cache::CacheMode::Standard,
+            )
+            .await
+            .unwrap();
+            assert_eq!(status, stats_cache::CacheStatus::Hit);
+            assert!(started.elapsed() < Duration::from_millis(20));
+            assert_eq!(cached.len(), 1);
+            assert_eq!(mock.find_hits.load(Ordering::SeqCst), 1);
+        }
+
+        // 3. Simulated restart hydrates from SQLite near-instantly.
+        drop(db);
+        let reopened_db = Arc::new(Database::open(&db_path).unwrap());
+        let restarted_cache = stats_cache::StatsCache::new(reopened_db.clone());
+        let restart_start = Instant::now();
+        let (reloaded, status) = load_known_anki_words(
+            &http,
+            &restarted_cache,
+            &settings,
+            stats_cache::CacheMode::Standard,
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, stats_cache::CacheStatus::Hit);
+        assert!(restart_start.elapsed() < Duration::from_millis(20));
+        assert_eq!(reloaded.len(), 1);
+        assert_eq!(mock.find_hits.load(Ordering::SeqCst), 1);
+
+        // 4. Mining invalidates and warms background refresh; WaitRefresh observes new word once.
+        mock.words.write().push("単語");
+        restarted_cache.mark_stale(stats_cache::NS_ANKI_KNOWN_WORDS, None);
+        let key = stats_cache::CacheKey::new(
+            stats_cache::NS_ANKI_KNOWN_WORDS,
+            anki_known_words_scope(&settings),
+            "known_words",
+        );
+        let bg_http = http.clone();
+        let bg_settings = settings.clone();
+        restarted_cache.trigger_refresh(key.clone(), move || async move {
+            mining::deck_words(&bg_http, &bg_settings)
+                .await
+                .map_err(stats_cache::FetchError::internal)
+        });
+
+        let (updated, updated_status) = load_known_anki_words(
+            &http,
+            &restarted_cache,
+            &settings,
+            stats_cache::CacheMode::WaitRefresh,
+        )
+        .await
+        .unwrap();
+        assert_eq!(updated_status, stats_cache::CacheStatus::Refresh);
+        assert_eq!(updated.len(), 2);
+        assert_eq!(mock.find_hits.load(Ordering::SeqCst), 2);
+
+        // 5. Mining settings change clears namespace cleanly.
+        restarted_cache.clear_namespace(stats_cache::NS_ANKI_KNOWN_WORDS);
+        assert!(!restarted_cache.has_cached_key(&key));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
 }
