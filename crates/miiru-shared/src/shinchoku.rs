@@ -113,11 +113,22 @@ pub struct MetricPoint {
     pub value: Option<f64>,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProgressMetric {
+    pub current: f64,
+    pub target: u32,
+    pub weight: u8,
+    #[serde(rename = "type")]
+    pub unit: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct JapaneseProgress {
     pub percentage: f64,
     pub preset: String,
     pub stage: ProgressStage,
+    #[serde(default)]
+    pub metrics: std::collections::BTreeMap<String, ProgressMetric>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

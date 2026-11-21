@@ -8,7 +8,7 @@ mod session;
 mod telemetry;
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
@@ -27,7 +27,8 @@ use miiru_shared::{
     episode::{Chapter, EpisodeSubtitles},
     format_bytes, group_torrent_videos, is_archive_filename,
     mining::{
-        AnkiWord, CardKind, MiningCaptureRequest, MiningField, MiningStealRequest, SharedMinedCard,
+        AnkiWord, CardKind, MiningCaptureRequest, MiningField, MiningStealRequest, PendingAnkiNote,
+        SharedMinedCard,
     },
     normalize_anime_group_key, parse_episode_number, parse_season_number, rank_jimaku_entries,
     rank_jimaku_files_with_season, step_auto_pause_at_cue_end,
@@ -499,14 +500,14 @@ pub fn PlayerPage(
         })
     });
     let deck_in_flight = RwSignal::new(false);
-    let fetch_deck = move || {
+    let fetch_deck = move |wait_refresh: bool| {
         if deck_in_flight.try_get_untracked().unwrap_or(true) {
             return;
         }
         deck_in_flight.try_set(true);
         let query = deck_query.get_untracked();
         leptos::task::spawn_local(async move {
-            let result = api::fetch_known_anki_words().await.map(Some);
+            let result = api::fetch_known_anki_words(wait_refresh).await.map(Some);
             deck_in_flight.try_set(false);
             if deck_query.try_get_untracked().as_ref() == Some(&query) {
                 anki_words.try_set(result);
@@ -516,15 +517,16 @@ pub fn PlayerPage(
     Effect::new(move |_| {
         deck_query.track();
         anki_words.set(Ok(None));
-        fetch_deck();
-        if let Ok(timer) = set_interval_with_handle(fetch_deck, std::time::Duration::from_secs(60))
+        fetch_deck(false);
+        if let Ok(timer) =
+            set_interval_with_handle(move || fetch_deck(false), std::time::Duration::from_secs(60))
         {
             on_cleanup(move || timer.clear());
         }
     });
     Effect::new(move |_| {
         if deck_refetch.get() > 0 {
-            fetch_deck();
+            fetch_deck(true);
         }
     });
     let known_word_index = Memo::new(move |_| {
@@ -1447,6 +1449,8 @@ pub fn PlayerPage(
     let mining_busy = RwSignal::new(false);
     let mining_status = RwSignal::new(Option::<(bool, String)>::None);
     let mining_status_seq = Arc::new(AtomicU64::new(0));
+    let mining_queue = Arc::new(Mutex::new(VecDeque::<MiningCaptureRequest>::new()));
+    let enqueued_auto_notes = Arc::new(Mutex::new(BTreeSet::<u64>::new()));
     let show_mining_toast = {
         let mining_status_seq = mining_status_seq.clone();
         Callback::new(move |(ok, msg): (bool, String)| {
@@ -1462,6 +1466,80 @@ pub fn PlayerPage(
             });
         })
     };
+    // Drain mining requests one at a time in strict FIFO order so back-to-back cards never race.
+    let enqueue_mining_request = {
+        let mining_queue = mining_queue.clone();
+        Callback::new(move |req: MiningCaptureRequest| {
+            let was_idle = mining_busy.try_get_untracked() == Some(false);
+            mining_queue.lock().unwrap().push_back(req);
+            if !was_idle {
+                return;
+            }
+            mining_busy.try_set(true);
+            mining_status.try_set(None);
+            let queue_task = mining_queue.clone();
+            leptos::task::spawn_local(async move {
+                loop {
+                    if mining_busy.is_disposed() {
+                        return;
+                    }
+                    let next = queue_task.lock().unwrap().pop_front();
+                    let Some(req) = next else {
+                        break;
+                    };
+                    let status = match api::request_mining_capture(&req).await {
+                        Ok(result) => {
+                            deck_refetch.try_update(|n| *n += 1);
+                            let word_label = result
+                                .mined_word
+                                .as_ref()
+                                .map(|mw| mw.word.clone())
+                                .filter(|w| !w.trim().is_empty());
+                            if let Some(mw) = result.mined_word.clone() {
+                                mined_words.try_update(|list| {
+                                    list.retain(|item| item.id != mw.id && item.note_id != mw.note_id);
+                                    list.insert(0, mw);
+                                });
+                            }
+                            if let (Some(rid), Some(card)) =
+                                (wt_room_id.try_get_untracked().flatten(), result.shared_card.clone())
+                            {
+                                let cfg_wt = settings.get_untracked().atsumaru;
+                                if cfg_wt.is_configured() {
+                                    leptos::task::spawn_local(async move {
+                                        let _ = api::share_atsumaru_mined_word(
+                                            &rid,
+                                            &ShareMinedWordRequest {
+                                                client_id: api::effective_atsumaru_client_id(&cfg_wt.client_id),
+                                                miner_name: cfg_wt.display_name,
+                                                card,
+                                            },
+                                        )
+                                        .await;
+                                    });
+                                }
+                            }
+                            if result.updated_fields == 0 {
+                                (true, "Anki unchanged".to_string())
+                            } else if let Some(w) = word_label {
+                                (true, format!("Anki synced: {w}"))
+                            } else {
+                                (true, format!("Anki updated ({} fields)", result.updated_fields))
+                            }
+                        }
+                        Err(message) => (false, message),
+                    };
+                    if mining_busy.is_disposed() {
+                        return;
+                    }
+                    let _ = show_mining_toast.try_run(status);
+                }
+                if !mining_busy.is_disposed() {
+                    mining_busy.try_set(false);
+                }
+            });
+        })
+    };
     let mine_cue_cb = Callback::new(
         move |(cue, at_ms, target_note_id, is_auto, refresh_leech_media): (
             SubtitleCue,
@@ -1472,9 +1550,6 @@ pub fn PlayerPage(
         )| {
             if !is_auto {
                 bump_controls();
-            }
-            if mining_busy.try_get_untracked().unwrap_or(true) {
-                return;
             }
             let Some(Some(info)) = stream_info.try_get_untracked() else {
                 return;
@@ -1495,7 +1570,8 @@ pub fn PlayerPage(
             let screenshot_ms = at_ms
                 .unwrap_or_else(|| start_ms + (end_ms - start_ms) / 2)
                 .clamp(start_ms, end_ms - 1);
-            let word = (!refresh_leech_media)
+            // Auto-enrichment inspects notes directly rather than trusting whatever browser text happens to be selected.
+            let word = (!is_auto && !refresh_leech_media)
                 .then(selected_subtitle_text)
                 .flatten()
                 .filter(|text| cue.text.contains(text.as_str()));
@@ -1514,57 +1590,7 @@ pub fn PlayerPage(
             };
 
             observe.run(ObservationEvent::Mining(screenshot_ms as f64 / 1000.0));
-            mining_busy.try_set(true);
-            mining_status.try_set(None);
-            leptos::task::spawn_local(async move {
-                let status = match api::request_mining_capture(&req).await {
-                    Ok(result) => {
-                        deck_refetch.try_update(|n| *n += 1);
-                        let word_label = result
-                            .mined_word
-                            .as_ref()
-                            .map(|mw| mw.word.clone())
-                            .filter(|w| !w.trim().is_empty());
-                        if let Some(mw) = result.mined_word.clone() {
-                            mined_words.try_update(|list| {
-                                list.retain(|item| item.id != mw.id && item.note_id != mw.note_id);
-                                list.insert(0, mw);
-                            });
-                        }
-                        if let (Some(rid), Some(card)) =
-                            (wt_room_id.try_get_untracked().flatten(), result.shared_card.clone())
-                        {
-                            let cfg_wt = settings.get_untracked().atsumaru;
-                            if cfg_wt.is_configured() {
-                                leptos::task::spawn_local(async move {
-                                    let _ = api::share_atsumaru_mined_word(
-                                        &rid,
-                                        &ShareMinedWordRequest {
-                                            client_id: api::effective_atsumaru_client_id(&cfg_wt.client_id),
-                                            miner_name: cfg_wt.display_name,
-                                            card,
-                                        },
-                                    )
-                                    .await;
-                                });
-                            }
-                        }
-                        if result.updated_fields == 0 {
-                            (true, "Anki unchanged".to_string())
-                        } else if let Some(w) = word_label {
-                            (true, format!("Anki synced: {w}"))
-                        } else {
-                            (true, format!("Anki updated ({} fields)", result.updated_fields))
-                        }
-                    }
-                    Err(message) => (false, message),
-                };
-                if mining_busy.is_disposed() {
-                    return;
-                }
-                mining_busy.try_set(false);
-                let _ = show_mining_toast.try_run(status);
-            });
+            enqueue_mining_request.run(req);
         },
     );
 
@@ -1915,6 +1941,7 @@ pub fn PlayerPage(
         let alive_bg = alive.clone();
         let last_activity_bg = last_activity_ms.clone();
         let anki_baseline_bg = anki_baseline.clone();
+        let enqueued_auto_notes_bg = enqueued_auto_notes.clone();
         let recent_cues_bg = recent_cues.clone();
         let switching_ep_bg = switching_episode.clone();
         leptos::task::spawn_local(async move {
@@ -1957,16 +1984,21 @@ pub fn PlayerPage(
                         && has_mappings
                         && stream_info.try_get_untracked().flatten().is_some()
                         && subtitle_track.try_get_untracked().flatten().is_some()
-                        && mining_busy.try_get_untracked() == Some(false)
                         && anki_check_in_flight.try_get_untracked() == Some(false)
                     {
                         anki_check_in_flight.try_set(true);
                         let deck_snap = mining_cfg.deck.clone();
                         let model_snap = mining_cfg.model.clone();
+                        let after_id = anki_baseline_bg
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .and_then(|(d, id)| (d == &deck_snap && *id > 0).then_some(*id));
                         let anki_baseline_task = anki_baseline_bg.clone();
+                        let enqueued_auto_notes_task = enqueued_auto_notes_bg.clone();
                         let recent_cues_task = recent_cues_bg.clone();
                         leptos::task::spawn_local(async move {
-                            let res = api::fetch_latest_anki_note().await;
+                            let res = api::fetch_latest_anki_note(after_id).await;
                             if anki_check_in_flight.is_disposed() {
                                 return;
                             }
@@ -1975,6 +2007,7 @@ pub fn PlayerPage(
                                 let cfg_now = settings.get_untracked().mining;
                                 if cfg_now.deck != deck_snap {
                                     *anki_baseline_task.lock().unwrap() = None;
+                                    enqueued_auto_notes_task.lock().unwrap().clear();
                                     return;
                                 }
                                 let nid = latest.note_id.unwrap_or(0);
@@ -1982,17 +2015,39 @@ pub fn PlayerPage(
                                 match prev {
                                     None => {
                                         *anki_baseline_task.lock().unwrap() = Some((deck_snap, nid));
+                                        enqueued_auto_notes_task.lock().unwrap().clear();
                                     }
                                     Some((ref d, _)) if d != &deck_snap => {
                                         *anki_baseline_task.lock().unwrap() = Some((deck_snap, nid));
+                                        enqueued_auto_notes_task.lock().unwrap().clear();
                                     }
-                                    Some((_, prev_id)) if nid > prev_id => {
-                                        *anki_baseline_task.lock().unwrap() = Some((deck_snap, nid));
-                                        if !latest.already_enriched
-                                            && latest.model_name.as_deref()
-                                                == Some(model_snap.as_str())
-                                            && mining_busy.try_get_untracked() == Some(false)
-                                        {
+                                    Some((_, prev_id)) => {
+                                        let candidates = if !latest.new_notes.is_empty() {
+                                            latest.new_notes
+                                        } else if nid > prev_id {
+                                            latest
+                                                .model_name
+                                                .clone()
+                                                .map(|model_name| {
+                                                    vec![PendingAnkiNote {
+                                                        note_id: nid,
+                                                        model_name,
+                                                        already_enriched: latest.already_enriched,
+                                                        field_texts: latest.field_texts.clone(),
+                                                    }]
+                                                })
+                                                .unwrap_or_default()
+                                        } else {
+                                            Vec::new()
+                                        };
+                                        let max_seen = candidates
+                                            .iter()
+                                            .map(|n| n.note_id)
+                                            .fold(nid, u64::max)
+                                            .max(prev_id);
+                                        *anki_baseline_task.lock().unwrap() =
+                                            Some((deck_snap, max_seen));
+                                        if !candidates.is_empty() {
                                             let cur_ms = (current_time
                                                 .try_get_untracked()
                                                 .unwrap_or(0.0)
@@ -2006,24 +2061,38 @@ pub fn PlayerPage(
                                                 .try_get_untracked()
                                                 .unwrap_or_default();
                                             let recent = recent_cues_task.lock().unwrap().clone();
-                                            if let Some((cue, matched_ms)) = pick_cue_for_note(
-                                                &latest.field_texts,
-                                                hovered.as_ref(),
-                                                &active,
-                                                &recent,
-                                                cur_ms,
-                                            ) {
-                                                let _ = mine_cue_cb.try_run((
-                                                    cue,
-                                                    matched_ms,
-                                                    Some(nid),
-                                                    true,
-                                                    false,
-                                                ));
+                                            for note in candidates {
+                                                if note.note_id <= prev_id
+                                                    || note.already_enriched
+                                                    || note.model_name != model_snap
+                                                {
+                                                    continue;
+                                                }
+                                                let first_seen = enqueued_auto_notes_task
+                                                    .lock()
+                                                    .unwrap()
+                                                    .insert(note.note_id);
+                                                if !first_seen {
+                                                    continue;
+                                                }
+                                                if let Some((cue, matched_ms)) = pick_cue_for_note(
+                                                    &note.field_texts,
+                                                    hovered.as_ref(),
+                                                    &active,
+                                                    &recent,
+                                                    cur_ms,
+                                                ) {
+                                                    let _ = mine_cue_cb.try_run((
+                                                        cue,
+                                                        matched_ms,
+                                                        Some(note.note_id),
+                                                        true,
+                                                        false,
+                                                    ));
+                                                }
                                             }
                                         }
                                     }
-                                    _ => {}
                                 }
                             }
                         });
@@ -4448,7 +4517,6 @@ pub fn PlayerPage(
                                         type="button"
                                         title=move || key_hint(Action::Mine)
                                         aria-keyshortcuts=move || settings.with(|s| Action::Mine.keys(&s.binds).join(" "))
-                                        disabled=move || mining_busy.get()
                                         on:mousedown=move |ev| {
                                             if selected_subtitle_text().is_some() {
                                                 ev.prevent_default();
@@ -4553,7 +4621,6 @@ pub fn PlayerPage(
                                                             class="ctrl-btn ctrl-icon cue-action-btn"
                                                             title="Update the latest Anki card from this cue"
                                                             aria-label="Mine this cue to Anki"
-                                                            disabled=move || mining_busy.get()
                                                             on:mousedown=move |ev| {
                                                                 if selected_subtitle_text().is_some() {
                                                                     ev.prevent_default();
@@ -5569,56 +5636,13 @@ pub fn PlayerPage(
                                                                                         variant=ButtonVariant::Secondary
                                                                                         size=ButtonSize::Small
                                                                                         accessible_label="Send audio and screenshot from this bookmarked cue to Anki"
-                                                                                        disabled=Signal::derive(move || mining_busy.get())
                                                                                         on_press=Callback::new(move |_| {
                                                                                             let mut req = req.clone();
                                                                                             req.local_hour = Some(js_sys::Date::new_0().get_hours());
-                                                                                            mining_busy.try_set(true);
-                                                                                            mining_status.try_set(None);
                                                                                             if selected_file_id.get_untracked() == req.file_id {
                                                                                                 observe.run(ObservationEvent::Mining(req.screenshot_ms as f64 / 1000.0));
                                                                                             }
-                                                                                            leptos::task::spawn_local(async move {
-                                                                                                let status = match api::request_mining_capture(&req).await {
-                                                                                                    Ok(result) => {
-                                                                                                        if let Some(mw) = result.mined_word.clone() {
-                                                                                                            mined_words.try_update(|list| {
-                                                                                                                list.retain(|item| item.id != mw.id && item.note_id != mw.note_id);
-                                                                                                                list.insert(0, mw);
-                                                                                                            });
-                                                                                                        }
-                                                                                                        if let (Some(rid), Some(card)) = (
-                                                                                                            wt_room_id.try_get_untracked().flatten(),
-                                                                                                            result.shared_card.clone(),
-                                                                                                        ) {
-                                                                                                            let cfg_wt = settings.get_untracked().atsumaru;
-                                                                                                            if cfg_wt.is_configured() {
-                                                                                                                leptos::task::spawn_local(async move {
-                                                                                                                    let _ = api::share_atsumaru_mined_word(
-                                                                                                                        &rid,
-                                                                                                                        &ShareMinedWordRequest {
-                                                                                                                            client_id: api::effective_atsumaru_client_id(&cfg_wt.client_id),
-                                                                                                                            miner_name: cfg_wt.display_name,
-                                                                                                                            card,
-                                                                                                                        },
-                                                                                                                    )
-                                                                                                                    .await;
-                                                                                                                });
-                                                                                                            }
-                                                                                                        }
-                                                                                                        if result.updated_fields == 0 {
-                                                                                                            (true, "Anki unchanged".to_string())
-                                                                                                        } else {
-                                                                                                            (true, format!("Anki updated ({} fields)", result.updated_fields))
-                                                                                                        }
-                                                                                                    }
-                                                                                                    Err(msg) => (false, msg),
-                                                                                                };
-                                                                                                if !mining_busy.is_disposed() {
-                                                                                                    mining_busy.try_set(false);
-                                                                                                    let _ = show_mining_toast.try_run(status);
-                                                                                                }
-                                                                                            });
+                                                                                            enqueue_mining_request.run(req);
                                                                                         })
                                                                                     >
                                                                                         <IconSparkles size=12 />

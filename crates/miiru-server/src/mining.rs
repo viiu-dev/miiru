@@ -13,7 +13,7 @@ use miiru_shared::{
     mining::{
         AnkiWord, CardKind, FieldMapping, LatestAnkiNoteResponse, MiningCaptureRequest,
         MiningCaptureResponse, MiningCatalog, MiningCatalogRequest, MiningField, MiningSettings,
-        MiningStealResponse, SharedMinedCard,
+        MiningStealResponse, PendingAnkiNote, SharedMinedCard,
     },
     AppSettings,
 };
@@ -43,20 +43,8 @@ pub async fn catalog(http: &reqwest::Client, req: MiningCatalogRequest) -> Resul
     })
 }
 
-pub async fn latest_note(
-    http: &reqwest::Client,
-    settings: &AppSettings,
-) -> Result<LatestAnkiNoteResponse> {
-    let config = &settings.mining;
-    if config.deck.is_empty() || config.model.is_empty() {
-        return Ok(LatestAnkiNoteResponse::default());
-    }
-    let anki = AnkiConnect::new(http, &settings.general.ankiconnect_url)?;
-    let Some(note_id) = anki.latest_note_id_opt(&config.deck).await? else {
-        return Ok(LatestAnkiNoteResponse::default());
-    };
-    let note = anki.note(note_id).await?;
-    let marker = format!("miiru-{note_id}-");
+fn note_to_pending(note: Note) -> PendingAnkiNote {
+    let marker = format!("miiru-{}-", note.id);
     let already_enriched = note.fields.values().any(|f| f.value.contains(&marker));
     let field_texts = note
         .fields
@@ -64,12 +52,74 @@ pub async fn latest_note(
         .map(|f| strip_html_plain(&f.value))
         .filter(|s| !s.is_empty() && !s.starts_with("[sound:"))
         .collect();
-
-    Ok(LatestAnkiNoteResponse {
-        note_id: Some(note_id),
-        model_name: Some(note.model),
+    PendingAnkiNote {
+        note_id: note.id,
+        model_name: note.model,
         already_enriched,
         field_texts,
+    }
+}
+
+pub async fn resolve_latest_note_id(
+    http: &reqwest::Client,
+    settings: &AppSettings,
+) -> Result<Option<u64>> {
+    let config = &settings.mining;
+    if config.deck.is_empty() || config.model.is_empty() {
+        return Ok(None);
+    }
+    let anki = AnkiConnect::new(http, &settings.general.ankiconnect_url)?;
+    anki.latest_note_id_opt(&config.deck).await
+}
+
+pub async fn latest_note(
+    http: &reqwest::Client,
+    settings: &AppSettings,
+    after_note_id: Option<u64>,
+) -> Result<LatestAnkiNoteResponse> {
+    let config = &settings.mining;
+    if config.deck.is_empty() || config.model.is_empty() {
+        return Ok(LatestAnkiNoteResponse::default());
+    }
+    let anki = AnkiConnect::new(http, &settings.general.ankiconnect_url)?;
+    let ids = anki.deck_note_ids(&config.deck).await?;
+    let Some(max_id) = ids.iter().copied().max() else {
+        return Ok(LatestAnkiNoteResponse::default());
+    };
+
+    if let Some(after) = after_note_id {
+        let mut newer: Vec<u64> = ids.into_iter().filter(|&id| id > after).collect();
+        newer.sort_unstable();
+        if newer.len() > 20 {
+            let excess = newer.len() - 20;
+            newer.drain(0..excess);
+        }
+        if newer.is_empty() {
+            return Ok(LatestAnkiNoteResponse {
+                note_id: Some(max_id),
+                ..Default::default()
+            });
+        }
+        let mut notes = anki.notes_batch(&newer).await?;
+        notes.sort_by_key(|n| n.id);
+        let new_notes: Vec<PendingAnkiNote> = notes.into_iter().map(note_to_pending).collect();
+        let latest = new_notes.last().cloned();
+        return Ok(LatestAnkiNoteResponse {
+            note_id: latest.as_ref().map(|n| n.note_id).or(Some(max_id)),
+            model_name: latest.as_ref().map(|n| n.model_name.clone()),
+            already_enriched: latest.as_ref().is_some_and(|n| n.already_enriched),
+            field_texts: latest.map(|n| n.field_texts).unwrap_or_default(),
+            new_notes,
+        });
+    }
+
+    let pending = note_to_pending(anki.note(max_id).await?);
+    Ok(LatestAnkiNoteResponse {
+        note_id: Some(pending.note_id),
+        model_name: Some(pending.model_name),
+        already_enriched: pending.already_enriched,
+        field_texts: pending.field_texts,
+        new_notes: Vec::new(),
     })
 }
 
@@ -166,7 +216,7 @@ pub async fn update_latest(
     let mut captured_source: Option<String> = None;
     let mut values = Vec::new();
     for &(&kind, mapping) in &mappings {
-        if !req.refresh_leech_media && !can_write(&note, mapping) {
+        if !req.refresh_leech_media && !can_write_field(kind, &note, mapping) {
             continue;
         }
         let value = match kind {
@@ -212,7 +262,7 @@ pub async fn update_latest(
             }
             MiningField::Sentence => continue,
         };
-        values.push((mapping, value));
+        values.push((kind, mapping, value));
     }
 
     let mut captured_audio: Option<(String, String)> = None;
@@ -229,8 +279,8 @@ pub async fn update_latest(
                 .as_millis();
             prefix.push_str(&format!("-refresh-{now}"));
         }
-        for (mapping, value) in values {
-            if !req.refresh_leech_media && !can_write(&fresh_note, mapping) {
+        for (kind, mapping, value) in values {
+            if !req.refresh_leech_media && !can_write_field(kind, &fresh_note, mapping) {
                 continue;
             }
             let html = match value {
@@ -555,8 +605,13 @@ fn validate_note(
     Ok(())
 }
 
-fn can_write(note: &Note, mapping: &FieldMapping) -> bool {
-    mapping.overwrite || note.fields[&mapping.field].value.trim().is_empty()
+fn can_write_field(kind: MiningField, note: &Note, mapping: &FieldMapping) -> bool {
+    let is_empty = note.fields[&mapping.field].value.trim().is_empty();
+    match kind {
+        // Never overwrite a note's existing front/word field (e.g. written by Yomitan).
+        MiningField::Word => is_empty,
+        _ => mapping.overwrite || is_empty,
+    }
 }
 
 fn escape_html(value: &str) -> String {
@@ -631,25 +686,21 @@ fn extract_word_and_reading_from_note(
     sentence: &str,
     note_id: u64,
 ) -> (String, Option<String>, bool) {
-    let mut word = req_word
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
+    let mut word: Option<String> = None;
     let mut ruby_reading: Option<String> = None;
 
-    if word.is_none() {
-        if let Some(word_map) = settings
-            .fields
-            .get(&MiningField::Word)
-            .map(|m| m.field.as_str())
-            .filter(|f| !f.is_empty())
-        {
-            if let Some(field) = note_fields.get(word_map) {
-                let (w, r) = strip_ruby_field(&field.value);
-                if !w.is_empty() {
-                    word = Some(w);
-                    ruby_reading = r;
-                }
+    // Prefer the note's own headword/front field so an outdated request word never overrides the card.
+    if let Some(word_map) = settings
+        .fields
+        .get(&MiningField::Word)
+        .map(|m| m.field.as_str())
+        .filter(|f| !f.is_empty())
+    {
+        if let Some(field) = note_fields.get(word_map) {
+            let (w, r) = strip_ruby_field(&field.value);
+            if !w.is_empty() {
+                word = Some(w);
+                ruby_reading = r;
             }
         }
     }
@@ -680,6 +731,13 @@ fn extract_word_and_reading_from_note(
                 }
             }
         }
+    }
+
+    if word.is_none() {
+        word = req_word
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
     }
 
     let identified_term = word.is_some();
@@ -2373,6 +2431,152 @@ mod tests {
             .expect("addNote called");
         let fields = &add_note["params"]["note"]["fields"];
         assert!(fields["Slot4"].as_str().unwrap().contains("-word.mp3]"));
+    }
+
+    #[test]
+    fn can_write_field_never_overwrites_existing_word_even_when_overwrite_enabled() {
+        let mut note = Note {
+            id: 202,
+            model: "Lapis".into(),
+            ..Default::default()
+        };
+        note.fields.insert("Word".into(), Field { value: "魔法".into() });
+        note.fields.insert("Sentence".into(), Field { value: "古い文".into() });
+        note.fields.insert("EmptyWord".into(), Field { value: "   ".into() });
+
+        let overwrite_word = FieldMapping { field: "Word".into(), overwrite: true };
+        let empty_word = FieldMapping { field: "EmptyWord".into(), overwrite: false };
+        let overwrite_sentence = FieldMapping { field: "Sentence".into(), overwrite: true };
+
+        assert!(!can_write_field(MiningField::Word, &note, &overwrite_word));
+        assert!(can_write_field(MiningField::Word, &note, &empty_word));
+        assert!(can_write_field(MiningField::Sentence, &note, &overwrite_sentence));
+    }
+
+    #[test]
+    fn extract_word_prefers_note_field_over_stale_request_word() {
+        let mut settings = MiningSettings::default();
+        settings.fields.insert(
+            MiningField::Word,
+            FieldMapping { field: "Expression".into(), overwrite: true },
+        );
+
+        let mut fields = BTreeMap::new();
+        fields.insert("Expression".into(), Field { value: "魔法[まほう]".into() });
+
+        let (word, reading, identified) = extract_word_and_reading_from_note(
+            Some("剣"),
+            &fields,
+            &settings,
+            "魔法を使う。",
+            202,
+        );
+        assert!(identified);
+        assert_eq!(word, "魔法[まほう]");
+        assert_eq!(reading, None);
+
+        // Falls back to request word when the note's own word field is empty.
+        let mut empty_fields = BTreeMap::new();
+        empty_fields.insert("Expression".into(), Field { value: " ".into() });
+        let (fallback_word, _, fallback_id) = extract_word_and_reading_from_note(
+            Some("剣"),
+            &empty_fields,
+            &settings,
+            "剣を抜く。",
+            203,
+        );
+        assert!(fallback_id);
+        assert_eq!(fallback_word, "剣");
+    }
+
+    #[tokio::test]
+    async fn latest_note_with_after_returns_all_new_notes_in_ascending_order() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        let Ok(n) = stream.read(&mut chunk).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let hdr = String::from_utf8_lossy(&buf[..hdr_end]);
+                            let content_len: usize = hdr
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            if buf.len() >= hdr_end + 4 + content_len {
+                                let req: serde_json::Value =
+                                    serde_json::from_slice(&buf[hdr_end + 4..hdr_end + 4 + content_len])
+                                        .unwrap();
+                                let result = match req["action"].as_str().unwrap_or("") {
+                                    "findNotes" => json!([103u64, 101u64, 102u64]),
+                                    "notesInfo" => json!([
+                                        {
+                                            "noteId": 103u64,
+                                            "modelName": "Lapis",
+                                            "cards": [3u64],
+                                            "tags": [],
+                                            "fields": { "Expression": { "value": "三番目" } }
+                                        },
+                                        {
+                                            "noteId": 102u64,
+                                            "modelName": "Lapis",
+                                            "cards": [2u64],
+                                            "tags": [],
+                                            "fields": { "Expression": { "value": "二番目" } }
+                                        }
+                                    ]),
+                                    _ => json!(null),
+                                };
+                                let body = serde_json::to_vec(&json!({ "result": result, "error": null })).unwrap();
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                                    body.len()
+                                );
+                                let _ = stream.write_all(resp.as_bytes()).await;
+                                let _ = stream.write_all(&body).await;
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let mut settings = AppSettings::default();
+        settings.general.ankiconnect_url = format!("http://{addr}");
+        settings.mining.deck = "Japanese".into();
+        settings.mining.model = "Lapis".into();
+
+        let http = reqwest::Client::new();
+        let res = latest_note(&http, &settings, Some(101)).await.unwrap();
+        assert_eq!(res.note_id, Some(103));
+        let ids: Vec<u64> = res.new_notes.iter().map(|n| n.note_id).collect();
+        assert_eq!(ids, vec![102, 103]);
+        assert_eq!(res.new_notes[0].field_texts, vec!["二番目".to_string()]);
+        assert_eq!(res.new_notes[1].field_texts, vec!["三番目".to_string()]);
+
+        let no_new = latest_note(&http, &settings, Some(103)).await.unwrap();
+        assert_eq!(no_new.note_id, Some(103));
+        assert!(no_new.new_notes.is_empty());
     }
 }
 

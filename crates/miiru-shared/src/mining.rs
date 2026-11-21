@@ -199,11 +199,21 @@ pub struct MiningStealResponse {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingAnkiNote {
+    pub note_id: u64,
+    pub model_name: String,
+    pub already_enriched: bool,
+    pub field_texts: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LatestAnkiNoteResponse {
     pub note_id: Option<u64>,
     pub model_name: Option<String>,
     pub already_enriched: bool,
     pub field_texts: Vec<String>,
+    #[serde(default)]
+    pub new_notes: Vec<PendingAnkiNote>,
 }
 
 fn default_young_color() -> String {

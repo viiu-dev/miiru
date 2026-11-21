@@ -12,47 +12,102 @@ use crate::icons::IconRefreshCw;
 mod reports;
 use reports::{LeaderboardPanel, LearningWrapped};
 
+pub(super) fn format_grouped_decimal(value: f64, max_dp: usize) -> String {
+    if !value.is_finite() {
+        return "0".to_string();
+    }
+    let formatted = format!("{value:.max_dp$}");
+    let trimmed = if max_dp > 0 {
+        formatted.trim_end_matches('0').trim_end_matches('.')
+    } else {
+        formatted.as_str()
+    };
+    if trimmed.is_empty() || trimmed == "-0" {
+        return "0".to_string();
+    }
+    let (sign, unsigned) = trimmed
+        .strip_prefix('-')
+        .map_or(("", trimmed), |rest| ("-", rest));
+    let (int_part, frac_part) = unsigned
+        .split_once('.')
+        .map_or((unsigned, None), |(i, f)| (i, Some(f)));
+    let mut grouped = String::with_capacity(int_part.len() + int_part.len() / 3 + 4);
+    grouped.push_str(sign);
+    let bytes = int_part.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if idx > 0 && (bytes.len() - idx) % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(b as char);
+    }
+    if let Some(frac) = frac_part {
+        grouped.push('.');
+        grouped.push_str(frac);
+    }
+    grouped
+}
+
+pub(super) fn format_hours(value: f64) -> String {
+    format!("{} h", format_grouped_decimal(value.max(0.0), 2))
+}
+
+pub(super) fn format_percentage(value: f64) -> String {
+    format!("{}%", format_grouped_decimal(value.max(0.0), 1))
+}
+
+pub(super) fn format_count(value: f64) -> String {
+    format_grouped_decimal(value.max(0.0), 0)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Metric {
+    Immersion,
+    Output,
     Vocabulary,
-    Kanji,
     Grammar,
-    WatchTime,
 }
 
 impl Metric {
     fn key(self) -> &'static str {
         match self {
+            Self::Immersion => "immersion",
+            Self::Output => "output",
             Self::Vocabulary => "vocabulary",
-            Self::Kanji => "kanji",
             Self::Grammar => "grammar",
-            Self::WatchTime => "watch_time",
         }
     }
 
     fn label(self) -> &'static str {
         match self {
+            Self::Immersion => "Immersion",
+            Self::Output => "Output",
             Self::Vocabulary => "Vocabulary",
-            Self::Kanji => "Kanji",
             Self::Grammar => "Grammar",
-            Self::WatchTime => "Watch time",
         }
     }
 
     fn from_key(key: &str) -> Self {
         match key {
-            "kanji" => Self::Kanji,
+            "output" => Self::Output,
+            "vocabulary" => Self::Vocabulary,
             "grammar" => Self::Grammar,
-            "watch_time" => Self::WatchTime,
-            _ => Self::Vocabulary,
+            _ => Self::Immersion,
         }
     }
 
     fn display(self, value: f64) -> String {
         match self {
-            Self::Vocabulary | Self::Kanji => format!("{value:.0}"),
-            Self::Grammar => format!("{value:.1}%"),
-            Self::WatchTime => format!("{value:.2} h"),
+            Self::Immersion | Self::Output => format_hours(value),
+            Self::Vocabulary => format_count(value),
+            Self::Grammar => format_percentage(value),
+        }
+    }
+
+    fn formatter(self) -> fn(f64) -> String {
+        match self {
+            Self::Immersion | Self::Output => format_hours,
+            Self::Vocabulary => format_count,
+            Self::Grammar => format_percentage,
         }
     }
 }
@@ -72,35 +127,112 @@ fn statistics_refresh_icon() -> AnyView {
     view! { <IconRefreshCw size=15 /> }.into_any()
 }
 
-#[component]
-pub fn StatisticsPage(configured: Signal<bool>, on_configure: Callback<()>) -> impl IntoView {
-    let metric = RwSignal::new(Metric::Vocabulary);
-    let days = RwSignal::new(30_i32);
-    let revision = RwSignal::new(0_u64);
+pub(super) fn append_query_flag(base: &str, flag: &str) -> String {
+    if base.contains('?') {
+        format!("{base}&{flag}=1")
+    } else {
+        format!("{base}?{flag}=1")
+    }
+}
 
-    let statistics = LocalResource::new(move || {
-        revision.track();
-        let configured = configured.get();
-        let url = format!(
-            "/api/shinchoku/statistics?metric={}&days={}",
-            metric.get().key(),
-            days.get()
-        );
-        async move {
-            if configured {
-                api::get_json::<Statistics>(&url).await.map(Some)
-            } else {
-                Ok(None)
+pub(super) fn spawn_cached_fetch<T, R>(
+    base_url: String,
+    force_refresh: bool,
+    fetch_seq: RwSignal<u64>,
+    target: RwSignal<Option<Result<R, String>>>,
+    refreshing: Option<RwSignal<bool>>,
+    map: impl Fn(T) -> R + 'static,
+) where
+    T: serde::de::DeserializeOwned + Send + Sync + 'static,
+    R: Clone + Send + Sync + 'static,
+{
+    let seq = fetch_seq.get_untracked().wrapping_add(1);
+    fetch_seq.set(seq);
+    if let Some(flag) = refreshing {
+        flag.set(force_refresh);
+    }
+    let request_url = if force_refresh {
+        append_query_flag(&base_url, "refresh")
+    } else {
+        base_url.clone()
+    };
+    leptos::task::spawn_local(async move {
+        let res = api::get_json_cached::<T>(&request_url).await;
+        if fetch_seq.try_get_untracked() != Some(seq) {
+            return;
+        }
+        match res {
+            Ok((value, is_stale)) => {
+                let _ = target.try_set(Some(Ok(map(value))));
+                if let Some(flag) = refreshing {
+                    let _ = flag.try_set(false);
+                }
+                if !force_refresh && is_stale {
+                    let wait_url = append_query_flag(&base_url, "wait_refresh");
+                    if let Ok((fresh, _)) = api::get_json_cached::<T>(&wait_url).await
+                        && fetch_seq.try_get_untracked() == Some(seq)
+                    {
+                        let _ = target.try_set(Some(Ok(map(fresh))));
+                    }
+                }
+            }
+            Err(err) => {
+                let _ = target.try_set(Some(Err(err)));
+                if let Some(flag) = refreshing {
+                    let _ = flag.try_set(false);
+                }
             }
         }
+    });
+}
+
+#[component]
+pub fn StatisticsPage(configured: Signal<bool>, on_configure: Callback<()>) -> impl IntoView {
+    let metric = RwSignal::new(Metric::Immersion);
+    let days = RwSignal::new(30_i32);
+    let revision = RwSignal::new(0_u64);
+    let stats_state = RwSignal::new(None::<Result<(Metric, Statistics), String>>);
+    let fetch_seq = RwSignal::new(0_u64);
+    let last_revision = RwSignal::new(0_u64);
+    let refreshing = RwSignal::new(false);
+
+    Effect::new(move |_| {
+        let rev = revision.get();
+        let is_configured = configured.get();
+        let current_metric = metric.get();
+        let current_days = days.get();
+        let force_refresh = rev != last_revision.get_untracked();
+        last_revision.set(rev);
+
+        if !is_configured {
+            let next = fetch_seq.get_untracked().wrapping_add(1);
+            fetch_seq.set(next);
+            stats_state.set(None);
+            refreshing.set(false);
+            return;
+        }
+
+        let url = format!(
+            "/api/shinchoku/statistics?metric={}&days={}",
+            current_metric.key(),
+            current_days
+        );
+        spawn_cached_fetch::<Statistics, _>(
+            url,
+            force_refresh,
+            fetch_seq,
+            stats_state,
+            Some(refreshing),
+            move |stats| (current_metric, stats),
+        );
     });
 
     fn stats_metric_items() -> Vec<PickerItem> {
         vec![
+            PickerItem::new("immersion", "Immersion"),
+            PickerItem::new("output", "Output"),
             PickerItem::new("vocabulary", "Vocabulary"),
-            PickerItem::new("kanji", "Kanji"),
             PickerItem::new("grammar", "Grammar"),
-            PickerItem::new("watch_time", "Watch time"),
         ]
     }
     fn stats_window_items() -> Vec<PickerItem> {
@@ -146,6 +278,7 @@ pub fn StatisticsPage(configured: Signal<bool>, on_configure: Callback<()>) -> i
                                 variant=ButtonVariant::Secondary
                                 size=ButtonSize::Small
                                 icon=statistics_refresh_icon
+                                disabled=Signal::derive(move || refreshing.get())
                                 on_press=Callback::new(move |_| revision.update(|n| *n += 1))
                             >
                                 "Refresh"
@@ -174,31 +307,27 @@ pub fn StatisticsPage(configured: Signal<bool>, on_configure: Callback<()>) -> i
                 }
             >
                 <div class="ak-stack">
-                    <Suspense fallback=|| view! {
-                        <Section>
-                            <LoadingSpinner label="Loading Shinchoku statistics…" />
-                        </Section>
-                    }>
-                        {move || Suspend::new(async move {
-                            match statistics.await {
-                                Err(error) => view! {
-                                    <Section>
-                                        <Notice tone=Tone::Danger announce=true>
-                                            {format!("Could not load Shinchoku statistics: {error}")}
-                                        </Notice>
-                                    </Section>
-                                }.into_any(),
-                                Ok(None) => view! { <span></span> }.into_any(),
-                                Ok(Some(stats)) => view! {
-                                    <Dashboard stats=stats metric=metric.get() />
-                                }.into_any(),
-                            }
-                        })}
-                    </Suspense>
+                    {move || match stats_state.get() {
+                        None => view! {
+                            <Section>
+                                <LoadingSpinner label="Loading Shinchoku statistics…" />
+                            </Section>
+                        }.into_any(),
+                        Some(Err(error)) => view! {
+                            <Section>
+                                <Notice tone=Tone::Danger announce=true>
+                                    {format!("Could not load Shinchoku statistics: {error}")}
+                                </Notice>
+                            </Section>
+                        }.into_any(),
+                        Some(Ok((rendered_metric, stats))) => view! {
+                            <Dashboard stats=stats metric=rendered_metric />
+                        }.into_any(),
+                    }}
 
                     <LearningWrapped revision=revision />
                     <LeaderboardPanel revision=revision />
-                    <MinedWords />
+                    <MinedWords revision=revision />
                 </div>
             </Show>
         </div>
@@ -240,7 +369,14 @@ fn Counts(counts: ActivityCounts) -> impl IntoView {
 
 #[component]
 fn Dashboard(stats: Statistics, metric: Metric) -> impl IntoView {
-    let progress_pct = stats.progress.percentage.clamp(0.0, 100.0);
+    const VIISET_OVERVIEW: [(&str, &str, &str, u32, u8); 4] = [
+        ("immersion", "Immersion", "Watch + listen + read · 40%", 1500, 40),
+        ("output", "Output", "Speak + write · 10%", 100, 10),
+        ("vocabulary", "Vocabulary", "Target weight · 45%", 10000, 45),
+        ("grammar", "Grammar", "Target weight · 5%", 100, 5),
+    ];
+    let progress_pct = (stats.progress.percentage.clamp(0.0, 100.0) * 100.0).round() / 100.0;
+    let progress_metrics = stats.progress.metrics;
     let progress_opts = ProgressOptions {
         max: 100.0,
         animate: true,
@@ -282,7 +418,7 @@ fn Dashboard(stats: Statistics, metric: Metric) -> impl IntoView {
 
             <Section
                 title="Japanese learning progress"
-                description="Stage progression reported by Shinchoku."
+                description="Viiset stage progression computed from Immersion, Output, Vocabulary, and Grammar."
             >
                 <div class="ak-stack">
                     <div class="ak-cluster">
@@ -296,6 +432,29 @@ fn Dashboard(stats: Statistics, metric: Metric) -> impl IntoView {
                         value=Signal::derive(move || progress_pct)
                         options=Signal::derive(move || progress_opts)
                     />
+                    <div class="miiru-kpi-grid">
+                        {VIISET_OVERVIEW.into_iter().map(|(key, label, hint, default_target, _weight)| {
+                            let entry = progress_metrics.get(key);
+                            let current = entry.map_or(0.0, |m| m.current);
+                            let target = f64::from(entry.map_or(default_target, |m| m.target));
+                            let value_text = match key {
+                                "immersion" | "output" => {
+                                    format!("{} / {}", format_hours(current), format_hours(target))
+                                }
+                                "grammar" => {
+                                    format!("{} / {}", format_percentage(current), format_percentage(target))
+                                }
+                                _ => format!("{} / {}", format_count(current), format_count(target)),
+                            };
+                            view! {
+                                <div class="miiru-kpi-card">
+                                    <span class="miiru-kpi-label">{label}</span>
+                                    <strong class="miiru-kpi-value" style="font-size: 1.05rem;">{value_text}</strong>
+                                    <span class="miiru-muted-note">{hint}</span>
+                                </div>
+                            }
+                        }).collect_view()}
+                    </div>
                 </div>
             </Section>
 
@@ -388,8 +547,8 @@ fn MetricHistory(points: Vec<MetricPoint>, metric: Metric) -> impl IntoView {
 
     let unit = match metric {
         Metric::Grammar => "%",
-        Metric::WatchTime => " h",
-        _ => "",
+        Metric::Immersion | Metric::Output => " h",
+        Metric::Vocabulary => "",
     }
     .to_string();
 
@@ -413,10 +572,11 @@ fn MetricHistory(points: Vec<MetricPoint>, metric: Metric) -> impl IntoView {
         curve: LineCurve::Smooth,
         unit,
         precision: match metric {
-            Metric::Vocabulary | Metric::Kanji => 0,
+            Metric::Vocabulary => 0,
             Metric::Grammar => 1,
-            Metric::WatchTime => 2,
+            Metric::Immersion | Metric::Output => 2,
         },
+        format_value: Some(metric.formatter()),
         height: 240,
         ..Default::default()
     };
@@ -439,22 +599,28 @@ fn MetricHistory(points: Vec<MetricPoint>, metric: Metric) -> impl IntoView {
 }
 
 #[component]
-fn MinedWords() -> impl IntoView {
+fn MinedWords(revision: RwSignal<u64>) -> impl IntoView {
     let input = RwSignal::new(String::new());
     let search = RwSignal::new(String::new());
     let offset = RwSignal::new(0_u64);
-    let refresh = RwSignal::new(0_u64);
+    let local_refresh = RwSignal::new(0_u64);
     let busy = RwSignal::new(false);
     let status = RwSignal::new(None::<(bool, String)>);
+    let events_state = RwSignal::new(None::<Result<MiningPage, String>>);
+    let fetch_seq = RwSignal::new(0_u64);
+    let last_revision = RwSignal::new(revision.get_untracked());
 
-    let events = LocalResource::new(move || {
-        refresh.track();
+    Effect::new(move |_| {
+        let rev = revision.get();
+        local_refresh.track();
+        let force_refresh = rev != last_revision.get_untracked();
+        last_revision.set(rev);
         let url = format!(
             "/api/shinchoku/mined?q={}&offset={}",
             urlencoding::encode(&search.get()),
             offset.get()
         );
-        async move { api::get_json::<MiningPage>(&url).await }
+        spawn_cached_fetch::<MiningPage, _>(url, force_refresh, fetch_seq, events_state, None, |page| page);
     });
 
     let sync = move |action: &'static str| {
@@ -498,7 +664,7 @@ fn MinedWords() -> impl IntoView {
                         ev.prevent_default();
                         offset.set(0);
                         search.set(input.get_untracked().trim().to_owned());
-                        refresh.update(|n| *n += 1);
+                        local_refresh.update(|n| *n += 1);
                     }
                 >
                     <Field label="Word, phrase or exact source link">
@@ -537,110 +703,125 @@ fn MinedWords() -> impl IntoView {
                     view! { <Notice tone=tone announce=true>{message}</Notice> }
                 })}
 
-                <Suspense fallback=|| view! { <LoadingSpinner label="Loading mined words…" /> }>
-                    {move || {
-                        let table_opts = table_opts.clone();
-                        Suspend::new(async move {
-                        match events.await {
-                            Err(error) => view! {
-                                <Notice tone=Tone::Danger announce=true>{error}</Notice>
-                            }.into_any(),
-                            Ok(page) => {
-                                let previous = offset.get_untracked().checked_sub(30);
-                                let next = page.next_offset;
-                                if page.events.is_empty() {
-                                    return view! {
-                                        <div class="ak-stack">
-                                            <EmptyState
-                                                title="No mined word events found"
-                                                description="Try clearing your search filter or sync existing mining history from Anki."
-                                            />
-                                            {previous.map(|prev_offset| view! {
-                                                <div class="ak-cluster">
-                                                    <Button
-                                                        variant=ButtonVariant::Ghost
-                                                        on_press=Callback::new(move |_| offset.set(prev_offset))
-                                                    >
-                                                        "Previous"
-                                                    </Button>
-                                                </div>
-                                            })}
-                                        </div>
-                                    }.into_any();
-                                }
-
-                                let rows = page.events.into_iter().map(|event| {
-                                    let date = event.occurred_at.split('T').next().unwrap_or_default().to_owned();
-                                    let source = event.metadata.source_url.filter(|url| {
-                                        url.starts_with("http://") || url.starts_with("https://")
-                                    });
-                                    let title = event.metadata.anime_title.or_else(|| event.resource.map(|r| r.title));
-                                    view! {
-                                        <tr>
-                                            <th scope="row">{event.term}</th>
-                                            <td>
-                                                <div class="ak-stack" style="gap: 4px;">
-                                                    {event.metadata.sentence.map(|s| view! { <span lang="ja">{s}</span> })}
-                                                    {source.map(|url| view! {
-                                                        <Link href=url>"Open source"</Link>
-                                                    })}
-                                                </div>
-                                            </td>
-                                            <td>{title.unwrap_or_default()}</td>
-                                            <td data-nowrap="">{date}</td>
-                                            <td data-align="end" data-nowrap="">
-                                                {format!("{} in {} titles", event.later_encounters, event.later_titles)}
-                                            </td>
-                                        </tr>
-                                    }
-                                }).collect_view();
-
-                                view! {
+                {move || {
+                    let table_opts = table_opts.clone();
+                    match events_state.get() {
+                        None => view! { <LoadingSpinner label="Loading mined words…" /> }.into_any(),
+                        Some(Err(error)) => view! {
+                            <Notice tone=Tone::Danger announce=true>{error}</Notice>
+                        }.into_any(),
+                        Some(Ok(page)) => {
+                            let previous = offset.get_untracked().checked_sub(30);
+                            let next = page.next_offset;
+                            if page.events.is_empty() {
+                                return view! {
                                     <div class="ak-stack">
-                                        <Table
-                                            label="Synced mined words"
-                                            options=table_opts.clone()
-                                            head=|| view! {
-                                                <tr>
-                                                    <th scope="col">"Term"</th>
-                                                    <th scope="col">"Context"</th>
-                                                    <th scope="col">"Title"</th>
-                                                    <th scope="col" data-nowrap="">"Date"</th>
-                                                    <th scope="col" data-align="end" data-nowrap="">"Encounters"</th>
-                                                </tr>
-                                            }
-                                        >
-                                            {rows}
-                                        </Table>
-                                        {(previous.is_some() || next.is_some()).then(|| view! {
+                                        <EmptyState
+                                            title="No mined word events found"
+                                            description="Try clearing your search filter or sync existing mining history from Anki."
+                                        />
+                                        {previous.map(|prev_offset| view! {
                                             <div class="ak-cluster">
-                                                {previous.map(|prev_offset| view! {
-                                                    <Button
-                                                        variant=ButtonVariant::Secondary
-                                                        size=ButtonSize::Small
-                                                        on_press=Callback::new(move |_| offset.set(prev_offset))
-                                                    >
-                                                        "Previous"
-                                                    </Button>
-                                                })}
-                                                {next.map(|next_offset| view! {
-                                                    <Button
-                                                        variant=ButtonVariant::Secondary
-                                                        size=ButtonSize::Small
-                                                        on_press=Callback::new(move |_| offset.set(next_offset))
-                                                    >
-                                                        "Next"
-                                                    </Button>
-                                                })}
+                                                <Button
+                                                    variant=ButtonVariant::Ghost
+                                                    on_press=Callback::new(move |_| offset.set(prev_offset))
+                                                >
+                                                    "Previous"
+                                                </Button>
                                             </div>
                                         })}
                                     </div>
-                                }.into_any()
+                                }.into_any();
                             }
+
+                            let rows = page.events.into_iter().map(|event| {
+                                let date = event.occurred_at.split('T').next().unwrap_or_default().to_owned();
+                                let source = event.metadata.source_url.filter(|url| {
+                                    url.starts_with("http://") || url.starts_with("https://")
+                                });
+                                let title = event.metadata.anime_title.or_else(|| event.resource.map(|r| r.title));
+                                view! {
+                                    <tr>
+                                        <th scope="row">{event.term}</th>
+                                        <td>
+                                            <div class="ak-stack" style="gap: 4px;">
+                                                {event.metadata.sentence.map(|s| view! { <span lang="ja">{s}</span> })}
+                                                {source.map(|url| view! {
+                                                    <Link href=url>"Open source"</Link>
+                                                })}
+                                            </div>
+                                        </td>
+                                        <td>{title.unwrap_or_default()}</td>
+                                        <td data-nowrap="">{date}</td>
+                                        <td data-align="end" data-nowrap="">
+                                            {format!("{} in {} titles", event.later_encounters, event.later_titles)}
+                                        </td>
+                                    </tr>
+                                }
+                            }).collect_view();
+
+                            view! {
+                                <div class="ak-stack">
+                                    <Table
+                                        label="Synced mined words"
+                                        options=table_opts.clone()
+                                        head=|| view! {
+                                            <tr>
+                                                <th scope="col">"Term"</th>
+                                                <th scope="col">"Context"</th>
+                                                <th scope="col">"Title"</th>
+                                                <th scope="col" data-nowrap="">"Date"</th>
+                                                <th scope="col" data-align="end" data-nowrap="">"Encounters"</th>
+                                            </tr>
+                                        }
+                                    >
+                                        {rows}
+                                    </Table>
+                                    {(previous.is_some() || next.is_some()).then(|| view! {
+                                        <div class="ak-cluster">
+                                            {previous.map(|prev_offset| view! {
+                                                <Button
+                                                    variant=ButtonVariant::Secondary
+                                                    size=ButtonSize::Small
+                                                    on_press=Callback::new(move |_| offset.set(prev_offset))
+                                                >
+                                                    "Previous"
+                                                </Button>
+                                            })}
+                                            {next.map(|next_offset| view! {
+                                                <Button
+                                                    variant=ButtonVariant::Secondary
+                                                    size=ButtonSize::Small
+                                                    on_press=Callback::new(move |_| offset.set(next_offset))
+                                                >
+                                                    "Next"
+                                                </Button>
+                                            })}
+                                        </div>
+                                    })}
+                                </div>
+                            }.into_any()
                         }
-                    })}}
-                </Suspense>
+                    }
+                }}
             </div>
         </Section>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_hours_percentages_and_counts_without_six_decimal_floats() {
+        assert_eq!(format_hours(0.0), "0 h");
+        assert_eq!(format_hours(0.000278), "0 h");
+        assert_eq!(format_hours(0.401234), "0.4 h");
+        assert_eq!(format_hours(12.345678), "12.35 h");
+        assert_eq!(format_hours(1500.0), "1,500 h");
+        assert_eq!(format_percentage(42.0), "42%");
+        assert_eq!(format_percentage(42.54), "42.5%");
+        assert_eq!(format_count(10000.0), "10,000");
     }
 }

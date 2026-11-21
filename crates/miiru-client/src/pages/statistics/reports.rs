@@ -5,26 +5,34 @@ use aikyatchi::{
 use leptos::prelude::*;
 use miiru_shared::shinchoku::{Leaderboard, LearningRecap};
 
-use crate::api;
-
 fn display_amount(amount: f64, unit: &str) -> String {
     match unit {
-        "hours" => format!("{amount:.2} h"),
-        "percentage" => format!("{amount:.1}%"),
-        _ => format!("{amount:.0}"),
+        "hours" => super::format_hours(amount),
+        "percentage" => super::format_percentage(amount),
+        _ => super::format_count(amount),
     }
 }
 
 #[component]
 pub(super) fn LearningWrapped(revision: RwSignal<u64>) -> impl IntoView {
     let period = RwSignal::new("month".to_string());
-    let recap = LocalResource::new(move || {
-        revision.track();
-        let period = period.get();
-        async move {
-            api::get_json::<LearningRecap>(&format!("/api/shinchoku/reports/recap?period={period}"))
-                .await
-        }
+    let recap_state = RwSignal::new(None::<Result<LearningRecap, String>>);
+    let fetch_seq = RwSignal::new(0_u64);
+    let last_revision = RwSignal::new(revision.get_untracked());
+
+    Effect::new(move |_| {
+        let rev = revision.get();
+        let force_refresh = rev != last_revision.get_untracked();
+        last_revision.set(rev);
+        let url = format!("/api/shinchoku/reports/recap?period={}", period.get());
+        super::spawn_cached_fetch::<LearningRecap, _>(
+            url,
+            force_refresh,
+            fetch_seq,
+            recap_state,
+            None,
+            |data| data,
+        );
     });
 
     let period_items = vec![
@@ -50,16 +58,13 @@ pub(super) fn LearningWrapped(revision: RwSignal<u64>) -> impl IntoView {
                 />
             </div>
 
-            <Suspense fallback=|| view! { <LoadingSpinner label="Loading your recap…" /> }>
-                {move || Suspend::new(async move {
-                    match recap.await {
-                        Err(error) => view! {
-                            <Notice tone=Tone::Danger announce=true>{error}</Notice>
-                        }.into_any(),
-                        Ok(data) => view! { <Wrapped data=data /> }.into_any(),
-                    }
-                })}
-            </Suspense>
+            {move || match recap_state.get() {
+                None => view! { <LoadingSpinner label="Loading your recap…" /> }.into_any(),
+                Some(Err(error)) => view! {
+                    <Notice tone=Tone::Danger announce=true>{error}</Notice>
+                }.into_any(),
+                Some(Ok(data)) => view! { <Wrapped data=data /> }.into_any(),
+            }}
         </Section>
     }
 }
@@ -130,14 +135,27 @@ fn Wrapped(data: LearningRecap) -> impl IntoView {
 pub(super) fn LeaderboardPanel(revision: RwSignal<u64>) -> impl IntoView {
     let period = RwSignal::new("month".to_string());
     let metric = RwSignal::new(String::new());
-    let board = LocalResource::new(move || {
-        revision.track();
-        let path = format!(
+    let board_state = RwSignal::new(None::<Result<Leaderboard, String>>);
+    let fetch_seq = RwSignal::new(0_u64);
+    let last_revision = RwSignal::new(revision.get_untracked());
+
+    Effect::new(move |_| {
+        let rev = revision.get();
+        let force_refresh = rev != last_revision.get_untracked();
+        last_revision.set(rev);
+        let url = format!(
             "/api/shinchoku/reports/leaderboard?period={}&metric={}",
             period.get(),
             urlencoding::encode(&metric.get())
         );
-        async move { api::get_json::<Leaderboard>(&path).await }
+        super::spawn_cached_fetch::<Leaderboard, _>(
+            url,
+            force_refresh,
+            fetch_seq,
+            board_state,
+            None,
+            |board| board,
+        );
     });
 
     let period_items = vec![
@@ -171,90 +189,88 @@ pub(super) fn LeaderboardPanel(revision: RwSignal<u64>) -> impl IntoView {
                 />
             </div>
 
-            <Suspense fallback=|| view! { <LoadingSpinner label="Loading rankings…" /> }>
-                {move || {
-                    let table_options = table_options.clone();
-                    Suspend::new(async move {
-                    match board.await {
-                        Err(error) => view! {
-                            <Notice tone=Tone::Danger announce=true>{error}</Notice>
-                        }.into_any(),
-                        Ok(board) => {
-                            let unit = board.metrics.iter()
-                                .find(|item| item.key == board.metric)
-                                .map(|item| item.unit.clone())
-                                .unwrap_or_default();
-                            let active_metric = board.metric.clone();
-                            let metric_items: Vec<PickerItem> = board.metrics.into_iter()
-                                .map(|item| PickerItem::new(
-                                    item.key,
-                                    format!("{} ({})", item.label, item.unit),
-                                ))
-                                .collect();
-                            let empty = board.rows.is_empty();
-                            let rows = board.rows;
+            {move || {
+                let table_options = table_options.clone();
+                match board_state.get() {
+                    None => view! { <LoadingSpinner label="Loading rankings…" /> }.into_any(),
+                    Some(Err(error)) => view! {
+                        <Notice tone=Tone::Danger announce=true>{error}</Notice>
+                    }.into_any(),
+                    Some(Ok(board)) => {
+                        let unit = board.metrics.iter()
+                            .find(|item| item.key == board.metric)
+                            .map(|item| item.unit.clone())
+                            .unwrap_or_default();
+                        let active_metric = board.metric.clone();
+                        let metric_items: Vec<PickerItem> = board.metrics.into_iter()
+                            .map(|item| PickerItem::new(
+                                item.key,
+                                format!("{} ({})", item.label, item.unit),
+                            ))
+                            .collect();
+                        let empty = board.rows.is_empty();
+                        let rows = board.rows;
 
-                            view! {
-                                <div class="ak-stack">
-                                    {(!board.participating).then(|| view! {
-                                        <Notice tone=Tone::Info>
-                                            "Participation is disabled by default. Manage it from Shinchoku’s Leaderboard settings."
-                                        </Notice>
-                                    })}
-                                    {(!metric_items.is_empty()).then(|| view! {
-                                        <SegmentedPicker
-                                            name="leaderboard-metric"
-                                            label="Ranking metric"
-                                            size=ButtonSize::Small
-                                            items=metric_items
-                                            selected=Signal::derive(move || {
-                                                let current = metric.get();
-                                                if current.is_empty() { active_metric.clone() } else { current }
-                                            })
-                                            on_change=Callback::new(move |value: String| metric.set(value))
-                                        />
-                                    })}
-                                    <div class="ak-cluster">
-                                        <Badge tone=Tone::Neutral>
-                                            {format!("{} to {} · UTC", board.since, board.through)}
-                                        </Badge>
-                                    </div>
-                                    {if empty {
-                                        view! {
-                                            <EmptyState
-                                                title="No rankings yet"
-                                                description="No shared activity for this period and metric."
-                                            />
-                                        }.into_any()
-                                    } else {
-                                        view! {
-                                            <Table
-                                                label="Community leaderboard"
-                                                options=table_options.clone()
-                                                head=|| view! {
-                                                    <tr>
-                                                        <th scope="col" data-nowrap="">"Rank"</th>
-                                                        <th scope="col">"Learner"</th>
-                                                        <th scope="col" data-align="end">"Score"</th>
-                                                    </tr>
-                                                }
-                                            >
-                                                {rows.into_iter().map(|row| view! {
-                                                    <tr>
-                                                        <td data-nowrap="">{format!("#{}", row.place)}</td>
-                                                        <th scope="row">{row.name}</th>
-                                                        <td data-align="end">{display_amount(row.amount, &unit)}</td>
-                                                    </tr>
-                                                }).collect_view()}
-                                            </Table>
-                                        }.into_any()
-                                    }}
+                        view! {
+                            <div class="ak-stack">
+                                {(!board.participating).then(|| view! {
+                                    <Notice tone=Tone::Info>
+                                        "Participation is disabled by default. Manage it from Shinchoku’s Leaderboard settings."
+                                    </Notice>
+                                })}
+                                {(!metric_items.is_empty()).then(|| view! {
+                                    <SegmentedPicker
+                                        name="leaderboard-metric"
+                                        label="Ranking metric"
+                                        size=ButtonSize::Small
+                                        items=metric_items
+                                        selected=Signal::derive(move || {
+                                            let current = metric.get();
+                                            if current.is_empty() { active_metric.clone() } else { current }
+                                        })
+                                        on_change=Callback::new(move |value: String| metric.set(value))
+                                    />
+                                })}
+                                <div class="ak-cluster">
+                                    <Badge tone=Tone::Neutral>
+                                        {format!("{} to {} · UTC", board.since, board.through)}
+                                    </Badge>
                                 </div>
-                            }.into_any()
-                        }
+                                {if empty {
+                                    view! {
+                                        <EmptyState
+                                            title="No rankings yet"
+                                            description="No shared activity for this period and metric."
+                                        />
+                                    }.into_any()
+                                } else {
+                                    view! {
+                                        <Table
+                                            label="Community leaderboard"
+                                            options=table_options.clone()
+                                            head=|| view! {
+                                                <tr>
+                                                    <th scope="col" data-nowrap="">"Rank"</th>
+                                                    <th scope="col">"Learner"</th>
+                                                    <th scope="col" data-align="end">"Score"</th>
+                                                </tr>
+                                            }
+                                        >
+                                            {rows.into_iter().map(|row| view! {
+                                                <tr>
+                                                    <td data-nowrap="">{format!("#{}", row.place)}</td>
+                                                    <th scope="row">{row.name}</th>
+                                                    <td data-align="end">{display_amount(row.amount, &unit)}</td>
+                                                </tr>
+                                            }).collect_view()}
+                                        </Table>
+                                    }.into_any()
+                                }}
+                            </div>
+                        }.into_any()
                     }
-                })}}
-            </Suspense>
+                }
+            }}
         </Section>
     }
 }

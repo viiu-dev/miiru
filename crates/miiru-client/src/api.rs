@@ -317,8 +317,12 @@ pub async fn fetch_mining_catalog(req: &MiningCatalogRequest) -> Result<MiningCa
     parse_json_response(resp).await
 }
 
-pub async fn fetch_latest_anki_note() -> Result<LatestAnkiNoteResponse, String> {
-    let resp = Request::get("/api/mining/latest")
+pub async fn fetch_latest_anki_note(after: Option<u64>) -> Result<LatestAnkiNoteResponse, String> {
+    let url = match after {
+        Some(id) => format!("/api/mining/latest?after={id}"),
+        None => "/api/mining/latest".to_string(),
+    };
+    let resp = Request::get(&url)
         .send()
         .await
         .map_err(|e| format!("Network error: {e}"))?;
@@ -394,8 +398,15 @@ pub async fn delete_mined_word(id: i64) -> Result<(), String> {
     Ok(())
 }
 
-pub async fn fetch_known_anki_words() -> Result<Vec<miiru_shared::mining::AnkiWord>, String> {
-    let resp = Request::get("/api/mining/known-words")
+pub async fn fetch_known_anki_words(
+    wait_refresh: bool,
+) -> Result<Vec<miiru_shared::mining::AnkiWord>, String> {
+    let url = if wait_refresh {
+        "/api/mining/known-words?wait_refresh=1"
+    } else {
+        "/api/mining/known-words"
+    };
+    let resp = Request::get(url)
         .send()
         .await
         .map_err(|e| format!("Network error: {e}"))?;
@@ -465,6 +476,19 @@ pub async fn get_json<T: DeserializeOwned>(url: &str) -> Result<T, String> {
         .await
         .map_err(|e| format!("Network error: {e}"))?;
     parse_json_response(resp).await
+}
+
+pub async fn get_json_cached<T: DeserializeOwned>(url: &str) -> Result<(T, bool), String> {
+    let resp = Request::get(url)
+        .send()
+        .await
+        .map_err(|e| format!("Network error: {e}"))?;
+    let is_stale = resp
+        .headers()
+        .get("x-miiru-stats-cache")
+        .is_some_and(|v| v.eq_ignore_ascii_case("stale"));
+    let parsed = parse_json_response(resp).await?;
+    Ok((parsed, is_stale))
 }
 
 pub async fn download_post<T: DeserializeOwned>(

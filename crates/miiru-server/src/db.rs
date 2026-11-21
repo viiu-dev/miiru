@@ -25,6 +25,13 @@ pub struct ShinchokuEntry {
     pub attempts: u32,
 }
 
+#[derive(Clone, Debug)]
+pub struct PersistedStatsCacheEntry {
+    pub payload: String,
+    pub updated_at_ms: i64,
+    pub stale: bool,
+}
+
 impl Database {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
@@ -155,6 +162,18 @@ impl Database {
             );
             CREATE INDEX IF NOT EXISTS idx_shinchoku_due
                 ON shinchoku_outbox (destination, retry_at, id);
+
+            CREATE TABLE IF NOT EXISTS stats_cache (
+                namespace TEXT NOT NULL,
+                scope TEXT NOT NULL,
+                cache_key TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                updated_at_ms INTEGER NOT NULL,
+                stale INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (namespace, scope, cache_key)
+            );
+            CREATE INDEX IF NOT EXISTS idx_stats_cache_ns_scope
+                ON stats_cache (namespace, scope, updated_at_ms DESC);
 
             CREATE TABLE IF NOT EXISTS bookmarked_cues (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1043,6 +1062,117 @@ impl Database {
             params![id, uid],
         )?;
         Ok(changed > 0)
+    }
+
+    pub fn get_stats_cache(
+        &self,
+        namespace: &str,
+        scope: &str,
+        cache_key: &str,
+    ) -> Result<Option<PersistedStatsCacheEntry>> {
+        let conn = self.conn.lock();
+        Ok(conn
+            .query_row(
+                "SELECT payload, updated_at_ms, stale FROM stats_cache
+                 WHERE namespace = ?1 AND scope = ?2 AND cache_key = ?3",
+                params![namespace, scope, cache_key],
+                |row| {
+                    Ok(PersistedStatsCacheEntry {
+                        payload: row.get(0)?,
+                        updated_at_ms: row.get(1)?,
+                        stale: row.get::<_, i64>(2)? != 0,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn put_stats_cache(
+        &self,
+        namespace: &str,
+        scope: &str,
+        cache_key: &str,
+        payload: &str,
+        updated_at_ms: i64,
+        stale: bool,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO stats_cache (namespace, scope, cache_key, payload, updated_at_ms, stale)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(namespace, scope, cache_key) DO UPDATE SET
+                 payload = excluded.payload,
+                 updated_at_ms = excluded.updated_at_ms,
+                 stale = excluded.stale",
+            params![
+                namespace,
+                scope,
+                cache_key,
+                payload,
+                updated_at_ms,
+                i64::from(stale)
+            ],
+        )?;
+        tx.execute(
+            "DELETE FROM stats_cache
+             WHERE namespace = ?1 AND scope = ?2
+               AND cache_key NOT IN (
+                   SELECT cache_key FROM stats_cache
+                   WHERE namespace = ?1 AND scope = ?2
+                   ORDER BY updated_at_ms DESC
+                   LIMIT 64
+               )",
+            params![namespace, scope],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn delete_stats_cache_entry(
+        &self,
+        namespace: &str,
+        scope: &str,
+        cache_key: &str,
+    ) -> Result<()> {
+        self.conn.lock().execute(
+            "DELETE FROM stats_cache WHERE namespace = ?1 AND scope = ?2 AND cache_key = ?3",
+            params![namespace, scope, cache_key],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_stats_cache_stale(&self, namespace: &str, scope: Option<&str>) -> Result<()> {
+        self.conn.lock().execute(
+            "UPDATE stats_cache SET stale = 1 WHERE namespace = ?1 AND (?2 IS NULL OR scope = ?2)",
+            params![namespace, scope],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_stats_cache(&self, namespace: &str) -> Result<()> {
+        self.conn.lock().execute(
+            "DELETE FROM stats_cache WHERE namespace = ?1",
+            params![namespace],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_stats_cache_keys(
+        &self,
+        namespace: &str,
+        scope: &str,
+    ) -> Result<Vec<(String, i64)>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT cache_key, updated_at_ms FROM stats_cache
+             WHERE namespace = ?1 AND scope = ?2
+             ORDER BY updated_at_ms DESC",
+        )?;
+        let rows = stmt.query_map(params![namespace, scope], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 }
 
