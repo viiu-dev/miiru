@@ -1,7 +1,7 @@
 use aikyatchi::{
     Badge, Button, ButtonSize, ButtonType, ButtonVariant, Checkbox, Divider, Field, NavItem,
-    NavList, Notice, PickerItem, Section, SegmentedPicker, Slider, SliderOptions, ThemePreview,
-    ThemeSelector, Tone, UnderlineNav,
+    NavList, Notice, PickerItem, PlayerBarCustomizer, Section, SegmentedPicker, Slider,
+    SliderOptions, ThemePreview, ThemeSelector, Tone, UnderlineNav,
 };
 use leptos::{html, prelude::*};
 use miiru_shared::{
@@ -18,6 +18,10 @@ use crate::{
         IconPlus, IconRadio, IconRefreshCw, IconSliders, IconSparkles, IconSquare, IconTrash2,
         IconUpload, IconUsers,
     },
+    pages::player::controls_config::{
+        default_player_bar_layout, player_bar_customizer_items, resolve_player_bar_layout,
+        to_layout_config,
+    },
 };
 
 mod binds;
@@ -32,6 +36,7 @@ pub enum SettingsTab {
     Themes,
     Trackers,
     Subtitles,
+    Player,
     General,
     Mining,
     Atsumaru,
@@ -47,6 +52,7 @@ impl SettingsTab {
             SettingsTab::Themes => "themes",
             SettingsTab::Trackers => "trackers",
             SettingsTab::Subtitles => "subtitles",
+            SettingsTab::Player => "player",
             SettingsTab::General => "general",
             SettingsTab::Mining => "mining",
             SettingsTab::Atsumaru => "atsumaru",
@@ -62,6 +68,7 @@ impl SettingsTab {
             "themes" => Some(SettingsTab::Themes),
             "trackers" => Some(SettingsTab::Trackers),
             "subtitles" => Some(SettingsTab::Subtitles),
+            "player" => Some(SettingsTab::Player),
             "general" => Some(SettingsTab::General),
             "mining" => Some(SettingsTab::Mining),
             "atsumaru" => Some(SettingsTab::Atsumaru),
@@ -82,6 +89,9 @@ fn tab_icon_trackers() -> AnyView {
 }
 fn tab_icon_subtitles() -> AnyView {
     view! { <IconCaptions size=15 /> }.into_any()
+}
+fn tab_icon_player() -> AnyView {
+    view! { <IconPlay size=15 /> }.into_any()
 }
 fn tab_icon_general() -> AnyView {
     view! { <IconSliders size=15 /> }.into_any()
@@ -309,6 +319,7 @@ pub fn SettingsPage(
         NavItem::new("trackers", "Trackers & FlareSolverr", "#settings/trackers")
             .with_icon(tab_icon_trackers),
         NavItem::new("subtitles", "Subtitles", "#settings/subtitles").with_icon(tab_icon_subtitles),
+        NavItem::new("player", "Player", "#settings/player").with_icon(tab_icon_player),
         NavItem::new("general", "General", "#settings/general").with_icon(tab_icon_general),
         NavItem::new("mining", "Anki Mining", "#settings/mining").with_icon(tab_icon_mining),
         NavItem::new("atsumaru", "Atsumaru", "#settings/atsumaru").with_icon(tab_icon_atsumaru),
@@ -1226,6 +1237,100 @@ pub fn SettingsPage(
                                                 })}
                                             </div>
                                         }).collect_view()}
+                                    </div>
+                                </div>
+                            </Section>
+                        </div>
+                    </Show>
+
+                    // 3b. Player
+                    <Show when=move || active_tab.get() == SettingsTab::Player>
+                        <div class="ak-stack">
+                            <Section
+                                title="Player Control Bar & Appearance"
+                                description="Customize the dock appearance, auto-hide behavior, and chapter timeline display."
+                            >
+                                <div class="ak-stack">
+                                    <div class="ak-stack" style="gap: 8px;">
+                                        <Checkbox
+                                            label="Transparent control bar (frameless dock without solid card backdrop)"
+                                            checked=Signal::derive(move || settings.get().general.transparent_control_bar)
+                                            on_change=Callback::new(move |checked| {
+                                                settings.update(|s| s.general.transparent_control_bar = checked);
+                                            })
+                                        />
+                                        <Checkbox
+                                            label="Auto-hide controls and cursor during playback"
+                                            checked=Signal::derive(move || settings.get().general.auto_hide_controls)
+                                            on_change=Callback::new(move |checked| {
+                                                settings.update(|s| s.general.auto_hide_controls = checked);
+                                            })
+                                        />
+                                        <Checkbox
+                                            label="Show chapter segments on the timeline"
+                                            checked=Signal::derive(move || settings.get().general.show_chapters)
+                                            on_change=Callback::new(move |checked| {
+                                                settings.update(|s| s.general.show_chapters = checked);
+                                            })
+                                        />
+                                        <Checkbox
+                                            label="Highlight detected OP / ED segments on the timeline"
+                                            checked=Signal::derive(move || settings.get().general.highlight_op_ed)
+                                            on_change=Callback::new(move |checked| {
+                                                settings.update(|s| s.general.highlight_op_ed = checked);
+                                            })
+                                        />
+                                    </div>
+                                    <div class="miiru-form-grid">
+                                        <Field label="Controls Auto-Hide Timeout (seconds)">
+                                            <input
+                                                class="ak-input"
+                                                type="number"
+                                                min="1"
+                                                max="30"
+                                                step="1"
+                                                prop:value=move || settings.get().general.controls_hide_timeout_sec.to_string()
+                                                on:input=move |ev| {
+                                                    if let Ok(v) = event_target_value(&ev).parse::<u32>() {
+                                                        settings.update(|s| s.general.controls_hide_timeout_sec = v.max(1));
+                                                    }
+                                                }
+                                            />
+                                        </Field>
+                                    </div>
+                                </div>
+                            </Section>
+
+                            <Section
+                                title="Control Bar Layout"
+                                description="Drag controls between Left Bar, Right Bar, Settings Popover, and Hidden zones. Changes sync live with the player."
+                            >
+                                <div class="ak-stack">
+                                    <PlayerBarCustomizer
+                                        items=player_bar_customizer_items()
+                                        layout=Signal::derive(move || {
+                                            settings.with(|s| resolve_player_bar_layout(s.general.player_bar_layout.as_ref()))
+                                        })
+                                        default_layout=default_player_bar_layout()
+                                        on_change=Callback::new(move |next| {
+                                            settings.update(|s| {
+                                                s.general.player_bar_layout = Some(to_layout_config(&next));
+                                            });
+                                        })
+                                    />
+                                    <div class="ak-cluster">
+                                        <Button
+                                            variant=ButtonVariant::Primary
+                                            on_press=Callback::new(move |_| {
+                                                persist_settings(
+                                                    settings.get_untracked(),
+                                                    "Player settings saved.",
+                                                );
+                                            })
+                                        >
+                                            <IconCheck size=15 />
+                                            <span>"Save Player Settings"</span>
+                                        </Button>
                                     </div>
                                 </div>
                             </Section>

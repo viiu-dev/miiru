@@ -1,6 +1,5 @@
-use aikyatchi::{Button, ButtonSize, ButtonVariant, Notice as AkNotice, Tone};
+use aikyatchi::{PlayerNotificationState, PlayerNotificationStatus};
 use leptos::prelude::*;
-use std::time::Duration;
 
 #[derive(Clone)]
 pub struct Notice {
@@ -37,46 +36,30 @@ impl Notices {
     pub fn clear(self) {
         self.current.try_set(None);
     }
-}
 
-#[component]
-pub fn PlayerNotice(notices: Notices) -> impl IntoView {
-    Effect::new(move |_| {
-        if notices.current.with(Option::is_some) {
-            if let Ok(timer) =
-                set_timeout_with_handle(move || notices.clear(), Duration::from_millis(5250))
-            {
-                on_cleanup(move || timer.clear());
+    pub fn notification_state(self) -> Option<PlayerNotificationState> {
+        self.current.get().map(|(id, notice)| {
+            let mut state = PlayerNotificationState::new(
+                100_000 + id,
+                PlayerNotificationStatus::Info,
+                notice.message,
+            )
+            .with_auto_dismiss_ms(5000);
+            if let Some(action) = notice.action {
+                state = state.with_action("notice-action", action.label);
             }
+            state
+        })
+    }
+
+    pub fn trigger_action(self) {
+        let cb = self
+            .current
+            .get_untracked()
+            .and_then(|(_, notice)| notice.action.map(|a| a.callback));
+        self.clear();
+        if let Some(cb) = cb {
+            cb.run(());
         }
-    });
-    view! {
-        <div class="player-notice-region" aria-live="polite">
-            <For each=move || notices.current.get().into_iter()
-                key=|(id, _)| *id
-                children=move |(_, notice)| view! {
-                    <div class="player-notice-card">
-                        <AkNotice tone=Tone::Info announce=true>
-                            <div class="miiru-notice-body">
-                                <span>{notice.message}</span>
-                                {notice.action.map(|action| view! {
-                                    <Button
-                                        variant=ButtonVariant::Secondary
-                                        size=ButtonSize::Small
-                                        on_press=Callback::new(move |_| {
-                                            notices.clear();
-                                            action.callback.run(());
-                                        })
-                                    >
-                                        {action.label}
-                                    </Button>
-                                })}
-                            </div>
-                        </AkNotice>
-                        <div class="player-notice-timer" aria-hidden="true"></div>
-                    </div>
-                }
-            />
-        </div>
     }
 }

@@ -110,6 +110,7 @@ pub async fn latest_note(
             already_enriched: latest.as_ref().is_some_and(|n| n.already_enriched),
             field_texts: latest.map(|n| n.field_texts).unwrap_or_default(),
             new_notes,
+            anki_reachable: true,
         });
     }
 
@@ -120,6 +121,7 @@ pub async fn latest_note(
         already_enriched: pending.already_enriched,
         field_texts: pending.field_texts,
         new_notes: Vec::new(),
+        anki_reachable: true,
     })
 }
 

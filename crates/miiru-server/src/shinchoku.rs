@@ -451,7 +451,12 @@ pub struct StatisticsQuery {
 }
 
 pub fn shinchoku_scope(config: &ShinchokuConfig) -> String {
-    sha256_hex(&format!("{}\0{}", config.destination(), config.password))
+    sha256_hex(&format!(
+        "{}\0{}\0{}",
+        config.destination(),
+        config.password,
+        config.normalized_preset()
+    ))
 }
 
 fn validate_configured(config: &ShinchokuConfig) -> Result<()> {
@@ -481,16 +486,31 @@ pub fn round_dp_2(value: f64) -> f64 {
     if rounded == 0.0 { 0.0 } else { rounded }
 }
 
-fn normalize_viiset_progress(mut progress: JapaneseProgress) -> JapaneseProgress {
-    const VIISET_DEFS: [(&str, u32, u8, &str); 4] = [
+fn normalize_progress(mut progress: JapaneseProgress, preset: &str) -> JapaneseProgress {
+    const VIISET_DEFS: &[(&str, u32, u8, &str)] = &[
         ("immersion", 1500, 40, "hours"),
         ("output", 100, 10, "hours"),
         ("vocabulary", 10000, 45, "count"),
         ("grammar", 100, 5, "percentage"),
     ];
+    const TENSET_DEFS: &[(&str, u32, u8, &str)] = &[
+        ("vocabulary", 15000, 82, "count"),
+        ("kanji", 2136, 11, "count"),
+        ("grammar", 100, 7, "percentage"),
+    ];
+    let defs = if preset == "tenset" {
+        TENSET_DEFS
+    } else {
+        VIISET_DEFS
+    };
+    progress.preset = if preset == "tenset" {
+        "tenset".to_string()
+    } else {
+        "viiset".to_string()
+    };
     progress.percentage = round_dp_2(progress.percentage.clamp(0.0, 100.0));
     let mut filtered = BTreeMap::new();
-    for (key, default_target, default_weight, default_unit) in VIISET_DEFS {
+    for &(key, default_target, default_weight, default_unit) in defs {
         let metric = match progress.metrics.remove(key) {
             Some(mut m) => {
                 m.current = match m.unit.as_str() {
@@ -512,6 +532,11 @@ fn normalize_viiset_progress(mut progress: JapaneseProgress) -> JapaneseProgress
     progress
 }
 
+#[cfg(test)]
+fn normalize_viiset_progress(progress: JapaneseProgress) -> JapaneseProgress {
+    normalize_progress(progress, "viiset")
+}
+
 fn combine_sum_histories(series_list: &[Vec<MetricPoint>]) -> Vec<MetricPoint> {
     let mut by_date: BTreeMap<String, Option<f64>> = BTreeMap::new();
     for series in series_list {
@@ -531,7 +556,56 @@ fn combine_sum_histories(series_list: &[Vec<MetricPoint>]) -> Vec<MetricPoint> {
         .collect()
 }
 
-fn combine_viiset_recap_metrics(raw: Vec<RecapMetric>) -> Vec<RecapMetric> {
+fn combine_recap_metrics(raw: Vec<RecapMetric>, preset: &str) -> Vec<RecapMetric> {
+    if preset == "tenset" {
+        let mut vocabulary: Option<RecapMetric> = None;
+        let mut kanji: Option<RecapMetric> = None;
+        let mut grammar: Option<RecapMetric> = None;
+
+        for item in raw {
+            let amount = if item.amount.is_finite() { item.amount } else { 0.0 };
+            match item.key.as_str() {
+                "vocabulary" => {
+                    vocabulary = Some(RecapMetric {
+                        key: "vocabulary".into(),
+                        label: "Vocabulary".into(),
+                        unit: "count".into(),
+                        amount: amount.round().max(0.0),
+                    });
+                }
+                "kanji" => {
+                    kanji = Some(RecapMetric {
+                        key: "kanji".into(),
+                        label: "Kanji".into(),
+                        unit: "count".into(),
+                        amount: amount.round().max(0.0),
+                    });
+                }
+                "grammar" => {
+                    grammar = Some(RecapMetric {
+                        key: "grammar".into(),
+                        label: "Grammar".into(),
+                        unit: "percentage".into(),
+                        amount: round_dp_2(amount.max(0.0)),
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        let mut out = Vec::with_capacity(3);
+        if let Some(v) = vocabulary {
+            out.push(v);
+        }
+        if let Some(k) = kanji {
+            out.push(k);
+        }
+        if let Some(g) = grammar {
+            out.push(g);
+        }
+        return out;
+    }
+
     let mut immersion_sum: Option<f64> = None;
     let mut output_sum: Option<f64> = None;
     let mut vocabulary: Option<RecapMetric> = None;
@@ -593,10 +667,16 @@ fn combine_viiset_recap_metrics(raw: Vec<RecapMetric>) -> Vec<RecapMetric> {
     out
 }
 
+#[cfg(test)]
+fn combine_viiset_recap_metrics(raw: Vec<RecapMetric>) -> Vec<RecapMetric> {
+    combine_recap_metrics(raw, "viiset")
+}
+
 async fn fetch_all_histories(
     connection: &Connection<'_>,
     from: &str,
     to: &str,
+    preset: &str,
 ) -> Result<BTreeMap<String, Vec<MetricPoint>>> {
     let fetch_raw = |key: &'static str| async move {
         let query = [
@@ -607,6 +687,24 @@ async fn fetch_all_histories(
         ];
         connection.get::<History>("metrics/history", &query).await
     };
+    if preset == "tenset" {
+        let (vocab, kanji, grammar) = tokio::try_join!(
+            fetch_raw("vocabulary"),
+            fetch_raw("kanji"),
+            fetch_raw("grammar"),
+        )?;
+        let mut map = BTreeMap::new();
+        map.insert(
+            "vocabulary".into(),
+            combine_sum_histories(&[vocab.points]),
+        );
+        map.insert("kanji".into(), combine_sum_histories(&[kanji.points]));
+        map.insert(
+            "grammar".into(),
+            combine_sum_histories(&[grammar.points]),
+        );
+        return Ok(map);
+    }
     let (watch, listen, read, speak, write, vocab, grammar) = tokio::try_join!(
         fetch_raw("watch_time"),
         fetch_raw("listen_time"),
@@ -652,6 +750,7 @@ async fn fetch_statistics_upstream(
     let connection = Connection::new(&http, &config)
         .await
         .map_err(FetchError::bad_request)?;
+    let preset = config.normalized_preset();
     let today = Utc::now().date_naive();
     let date = today.to_string();
     let tomorrow = (today + Days::new(1)).to_string();
@@ -671,19 +770,25 @@ async fn fetch_statistics_upstream(
         .get::<Summary>("telemetry/summary", &daily_query)
         .await
         .map_err(FetchError::bad_gateway)?;
+    let preset_query = [("preset", preset)];
     let (monthly, progress, histories) = tokio::try_join!(
         connection.get::<Summary>("telemetry/summary", &month_query),
-        connection.get::<JapaneseProgress>("progress/japanese", &[("preset", "viiset")]),
-        fetch_all_histories(&connection, &history_start, &tomorrow),
+        connection.get::<JapaneseProgress>("progress/japanese", &preset_query),
+        fetch_all_histories(&connection, &history_start, &tomorrow, preset),
     )
     .map_err(FetchError::bad_gateway)?;
-    let history = histories.get("immersion").cloned().unwrap_or_default();
+    let default_metric = if preset == "tenset" {
+        "vocabulary"
+    } else {
+        "immersion"
+    };
+    let history = histories.get(default_metric).cloned().unwrap_or_default();
     Ok(Statistics {
         date,
         today: daily.totals,
         last_30_days: monthly.totals,
         top_videos: monthly.resources.into_iter().take(8).collect(),
-        progress: normalize_viiset_progress(progress),
+        progress: normalize_progress(progress, preset),
         history,
         histories,
         pending: 0,
@@ -700,7 +805,10 @@ pub(crate) async fn load_statistics(
     mode: CacheMode,
 ) -> Result<(Statistics, CacheStatus), FetchError> {
     validate_configured(config).map_err(FetchError::bad_request)?;
-    if !matches!(metric, "immersion" | "output" | "vocabulary" | "grammar") {
+    if !matches!(
+        metric,
+        "immersion" | "output" | "vocabulary" | "kanji" | "grammar"
+    ) {
         return Err(FetchError::bad_request("Unknown learning metric."));
     }
     if !matches!(days, 7 | 30 | 90 | 365) {
@@ -718,7 +826,17 @@ pub(crate) async fn load_statistics(
     for series in stats.histories.values_mut() {
         *series = slice_history_days(series, days);
     }
-    if let Some(selected) = stats.histories.get(metric).cloned() {
+    let default_metric = if config.normalized_preset() == "tenset" {
+        "vocabulary"
+    } else {
+        "immersion"
+    };
+    if let Some(selected) = stats
+        .histories
+        .get(metric)
+        .or_else(|| stats.histories.get(default_metric))
+        .cloned()
+    {
         stats.history = selected;
     }
     stats.pending = db.pending_shinchoku(config).map_err(FetchError::internal)?;
@@ -733,7 +851,12 @@ pub async fn statistics(
         Ok(settings) => settings,
         Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, error),
     };
-    let metric = query.metric.as_deref().unwrap_or("immersion");
+    let default_metric = if settings.shinchoku.normalized_preset() == "tenset" {
+        "vocabulary"
+    } else {
+        "immersion"
+    };
+    let metric = query.metric.as_deref().unwrap_or(default_metric);
     let days = query.days.unwrap_or(30);
     let mode = cache_mode(query.refresh.as_deref(), query.wait_refresh.as_deref());
     match load_statistics(
@@ -769,12 +892,13 @@ async fn fetch_report_recap_upstream(
     let connection = Connection::new(&http, &config)
         .await
         .map_err(FetchError::bad_request)?;
+    let preset = config.normalized_preset();
     let params = [("period", period.as_str()), ("metric", metric.as_str())];
     let mut value = connection
         .get::<LearningRecap>("reports/recap", &params)
         .await
         .map_err(FetchError::bad_gateway)?;
-    value.metrics = combine_viiset_recap_metrics(value.metrics);
+    value.metrics = combine_recap_metrics(value.metrics, preset);
     Ok(value)
 }
 
@@ -1806,6 +1930,7 @@ mod tests {
             password: "example".into(),
             send_telemetry: true,
             send_watch_time: true,
+            preset: "viiset".into(),
         }
     }
 
@@ -2004,6 +2129,46 @@ mod tests {
         assert_eq!(normalized.metrics["vocabulary"].current, 1234.0);
         assert_eq!(normalized.metrics["grammar"].current, 0.0);
         assert_eq!(normalized.metrics["grammar"].weight, 5);
+    }
+
+    #[test]
+    fn normalize_tenset_progress_and_recap_metrics_match_shinchoku_spec() {
+        let progress = JapaneseProgress {
+            percentage: 91.0,
+            preset: "tenset".into(),
+            stage: miiru_shared::shinchoku::ProgressStage { stage: 31, title: "Stage 31".into() },
+            metrics: BTreeMap::from([
+                ("vocabulary".into(), ProgressMetric { current: 15000.0, target: 15000, weight: 82, unit: "count".into() }),
+                ("kanji".into(), ProgressMetric { current: 1068.0, target: 2136, weight: 11, unit: "count".into() }),
+                ("grammar".into(), ProgressMetric { current: 50.0, target: 100, weight: 7, unit: "percentage".into() }),
+                ("immersion".into(), ProgressMetric { current: 400.0, target: 1500, weight: 40, unit: "hours".into() }),
+            ]),
+        };
+        let normalized = normalize_progress(progress, "tenset");
+        assert_eq!(normalized.preset, "tenset");
+        assert_eq!(normalized.metrics.len(), 3);
+        assert!(!normalized.metrics.contains_key("immersion"));
+        assert_eq!(normalized.metrics["vocabulary"].target, 15000);
+        assert_eq!(normalized.metrics["vocabulary"].weight, 82);
+        assert_eq!(normalized.metrics["kanji"].target, 2136);
+        assert_eq!(normalized.metrics["kanji"].weight, 11);
+        assert_eq!(normalized.metrics["grammar"].target, 100);
+        assert_eq!(normalized.metrics["grammar"].weight, 7);
+
+        let recap = combine_recap_metrics(
+            vec![
+                RecapMetric { key: "watch_time".into(), label: "Watch".into(), unit: "hours".into(), amount: 5.0 },
+                RecapMetric { key: "vocabulary".into(), label: "Vocabulary".into(), unit: "count".into(), amount: 120.4 },
+                RecapMetric { key: "kanji".into(), label: "Kanji".into(), unit: "count".into(), amount: 15.0 },
+                RecapMetric { key: "grammar".into(), label: "Grammar".into(), unit: "percentage".into(), amount: 12.5 },
+            ],
+            "tenset",
+        );
+        let keys: Vec<&str> = recap.iter().map(|m| m.key.as_str()).collect();
+        assert_eq!(keys, vec!["vocabulary", "kanji", "grammar"]);
+        assert_eq!(recap[0].amount, 120.0);
+        assert_eq!(recap[1].amount, 15.0);
+        assert_eq!(recap[2].amount, 12.5);
     }
 
     struct MockShinchokuState {
@@ -2211,6 +2376,7 @@ mod tests {
             password: "example-password".into(),
             send_telemetry: true,
             send_watch_time: true,
+            preset: "viiset".into(),
         };
 
         let temp_dir = std::env::temp_dir().join(format!(

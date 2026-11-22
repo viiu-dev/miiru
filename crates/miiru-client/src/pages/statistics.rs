@@ -68,6 +68,7 @@ enum Metric {
     Immersion,
     Output,
     Vocabulary,
+    Kanji,
     Grammar,
 }
 
@@ -77,6 +78,7 @@ impl Metric {
             Self::Immersion => "immersion",
             Self::Output => "output",
             Self::Vocabulary => "vocabulary",
+            Self::Kanji => "kanji",
             Self::Grammar => "grammar",
         }
     }
@@ -86,6 +88,7 @@ impl Metric {
             Self::Immersion => "Immersion",
             Self::Output => "Output",
             Self::Vocabulary => "Vocabulary",
+            Self::Kanji => "Kanji",
             Self::Grammar => "Grammar",
         }
     }
@@ -94,6 +97,7 @@ impl Metric {
         match key {
             "output" => Self::Output,
             "vocabulary" => Self::Vocabulary,
+            "kanji" => Self::Kanji,
             "grammar" => Self::Grammar,
             _ => Self::Immersion,
         }
@@ -102,7 +106,7 @@ impl Metric {
     fn display(self, value: f64) -> String {
         match self {
             Self::Immersion | Self::Output => format_hours(value),
-            Self::Vocabulary => format_count(value),
+            Self::Vocabulary | Self::Kanji => format_count(value),
             Self::Grammar => format_percentage(value),
         }
     }
@@ -110,7 +114,7 @@ impl Metric {
     fn formatter(self) -> fn(f64) -> String {
         match self {
             Self::Immersion | Self::Output => format_hours,
-            Self::Vocabulary => format_count,
+            Self::Vocabulary | Self::Kanji => format_count,
             Self::Grammar => format_percentage,
         }
     }
@@ -222,10 +226,15 @@ impl StatsTab {
 pub fn StatisticsPage(
     configured: Signal<bool>,
     shinchoku_url: Signal<String>,
+    shinchoku_preset: Signal<String>,
     on_configure: Callback<()>,
 ) -> impl IntoView {
     let active_tab = RwSignal::new(StatsTab::Overview);
-    let metric = RwSignal::new(Metric::Immersion);
+    let metric = RwSignal::new(if shinchoku_preset.get_untracked() == "tenset" {
+        Metric::Vocabulary
+    } else {
+        Metric::Immersion
+    });
     let days = RwSignal::new(30_i32);
     let revision = RwSignal::new(0_u64);
     let stats_state = RwSignal::new(None::<Result<Statistics, String>>);
@@ -236,8 +245,17 @@ pub fn StatisticsPage(
     Effect::new(move |_| {
         let rev = revision.get();
         let is_configured = configured.get();
+        let preset = shinchoku_preset.get();
         let force_refresh = rev != last_revision.get_untracked();
         last_revision.set(rev);
+
+        if preset == "tenset" {
+            if matches!(metric.get_untracked(), Metric::Immersion | Metric::Output) {
+                metric.set(Metric::Vocabulary);
+            }
+        } else if metric.get_untracked() == Metric::Kanji {
+            metric.set(Metric::Immersion);
+        }
 
         if !is_configured {
             let next = fetch_seq.get_untracked().wrapping_add(1);
@@ -410,12 +428,23 @@ fn OverviewDashboard(
     metric: RwSignal<Metric>,
     days: RwSignal<i32>,
 ) -> impl IntoView {
-    const VIISET_OVERVIEW: [(&str, &str, &str, u32, u8); 4] = [
+    const VIISET_OVERVIEW: &[(&str, &str, &str, u32, u8)] = &[
         ("immersion", "Immersion", "Watch + listen + read · 40%", 1500, 40),
         ("output", "Output", "Speak + write · 10%", 100, 10),
         ("vocabulary", "Vocabulary", "45% weight", 10000, 45),
         ("grammar", "Grammar", "5% weight", 100, 5),
     ];
+    const TENSET_OVERVIEW: &[(&str, &str, &str, u32, u8)] = &[
+        ("vocabulary", "Vocabulary", "82% weight", 15000, 82),
+        ("kanji", "Kanji", "11% weight", 2136, 11),
+        ("grammar", "Grammar", "7% weight", 100, 7),
+    ];
+    let is_tenset = stats.progress.preset.eq_ignore_ascii_case("tenset");
+    let overview_defs = if is_tenset {
+        TENSET_OVERVIEW
+    } else {
+        VIISET_OVERVIEW
+    };
     let progress_pct = (stats.progress.percentage.clamp(0.0, 100.0) * 100.0).round() / 100.0;
     let progress_metrics = stats.progress.metrics;
     let progress_opts = ProgressOptions {
@@ -431,12 +460,20 @@ fn OverviewDashboard(
     };
     let histories = stats.histories;
     let fallback_history = stats.history;
-    let metric_items = vec![
-        PickerItem::new("immersion", "Immersion"),
-        PickerItem::new("output", "Output"),
-        PickerItem::new("vocabulary", "Vocabulary"),
-        PickerItem::new("grammar", "Grammar"),
-    ];
+    let metric_items = if is_tenset {
+        vec![
+            PickerItem::new("vocabulary", "Vocabulary"),
+            PickerItem::new("kanji", "Kanji"),
+            PickerItem::new("grammar", "Grammar"),
+        ]
+    } else {
+        vec![
+            PickerItem::new("immersion", "Immersion"),
+            PickerItem::new("output", "Output"),
+            PickerItem::new("vocabulary", "Vocabulary"),
+            PickerItem::new("grammar", "Grammar"),
+        ]
+    };
     let window_items = vec![
         PickerItem::new("7", "7 days"),
         PickerItem::new("30", "30 days"),
@@ -474,7 +511,7 @@ fn OverviewDashboard(
                         options=Signal::derive(move || progress_opts)
                     />
                     <div class="miiru-kpi-grid">
-                        {VIISET_OVERVIEW.into_iter().map(|(key, label, hint, default_target, _weight)| {
+                        {overview_defs.iter().copied().map(|(key, label, hint, default_target, _weight)| {
                             let entry = progress_metrics.get(key);
                             let current = entry.map_or(0.0, |m| m.current);
                             let target = f64::from(entry.map_or(default_target, |m| m.target));
@@ -674,7 +711,7 @@ fn MetricHistory(points: Vec<MetricPoint>, metric: Metric) -> impl IntoView {
     let unit = match metric {
         Metric::Grammar => "%",
         Metric::Immersion | Metric::Output => " h",
-        Metric::Vocabulary => "",
+        Metric::Vocabulary | Metric::Kanji => "",
     }
     .to_string();
 
@@ -698,7 +735,7 @@ fn MetricHistory(points: Vec<MetricPoint>, metric: Metric) -> impl IntoView {
         curve: LineCurve::Smooth,
         unit,
         precision: match metric {
-            Metric::Vocabulary => 0,
+            Metric::Vocabulary | Metric::Kanji => 0,
             Metric::Grammar => 1,
             Metric::Immersion | Metric::Output => 2,
         },

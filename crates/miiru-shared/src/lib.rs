@@ -223,6 +223,16 @@ fn default_op_ed_speed_rate() -> f64 {
     3.0
 }
 
+/// Persisted placement of player control bar items across bar zones.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlayerBarLayoutConfig {
+    pub left: Vec<String>,
+    pub right: Vec<String>,
+    pub popover: Vec<String>,
+    pub hidden: Vec<String>,
+}
+
 /// Playback and streaming cache preferences, plus mining media defaults.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GeneralPreferences {
@@ -240,6 +250,10 @@ pub struct GeneralPreferences {
     pub auto_hide_controls: bool,
     #[serde(default = "default_hide_timeout")]
     pub controls_hide_timeout_sec: u32,
+    #[serde(default = "default_true")]
+    pub transparent_control_bar: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub player_bar_layout: Option<PlayerBarLayoutConfig>,
     pub step_seconds: f64,
     #[serde(default)]
     pub auto_fast_forward_silence: bool,
@@ -279,6 +293,8 @@ impl Default for GeneralPreferences {
             show_seek_buttons: false,
             auto_hide_controls: true,
             controls_hide_timeout_sec: default_hide_timeout(),
+            transparent_control_bar: true,
+            player_bar_layout: None,
             step_seconds: 5.0,
             auto_fast_forward_silence: false,
             fast_forward_silence_rate: default_silence_ff_rate(),
