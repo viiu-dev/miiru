@@ -15,8 +15,9 @@ use chrono::{DateTime, Datelike, Days, SecondsFormat, Utc};
 use miiru_shared::{
     MinedWordRecord,
     shinchoku::{
-        ActivityCounts, ActivityResource, JapaneseProgress, Leaderboard, LearningRecap,
-        MetricPoint, MiningPage, PlaybackActivity, PlaybackInterval, ProgressMetric, RecapMetric,
+        ActivityCounts, ActivityResource, CreateManualEntryRequest, ForecastSnapshot,
+        JapaneseProgress, Leaderboard, LearningRecap, ManualEntryResponse, MetricPace, MetricPoint,
+        MiningPage, PlaybackActivity, PlaybackInterval, ProgressMetric, RecapMetric,
         ShinchokuConfig, Statistics, VideoActivity,
     },
 };
@@ -38,7 +39,7 @@ const MAX_DURATION_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
 pub fn client() -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
         .build()?)
 }
@@ -177,7 +178,7 @@ impl<'a> Connection<'a> {
             .filter(|entry| entry.destination == destination);
         let pin = previous.is_some_and(|entry| entry.credentials.protected);
         let credentials = if let Some(entry) = previous.filter(|entry| {
-            entry.loaded.elapsed() < Duration::from_secs(15)
+            entry.loaded.elapsed() < Duration::from_secs(300)
                 && entry.fingerprint.as_ref() == fingerprint.as_ref()
         }) {
             entry.credentials.clone()
@@ -304,6 +305,85 @@ impl<'a> Connection<'a> {
             .await
             .context("Shinchoku returned an unexpected response")
     }
+
+    async fn get_status<T: DeserializeOwned>(
+        &self,
+        endpoint: &str,
+        query: &[(&str, &str)],
+    ) -> Result<std::result::Result<T, (StatusCode, String)>> {
+        let response = self
+            .request(reqwest::Method::GET, endpoint, query)
+            .send()
+            .await
+            .map_err(|_| anyhow::anyhow!("Could not reach Shinchoku. Check the server URL."))?;
+        let status = response.status();
+        match status {
+            StatusCode::UNAUTHORIZED => bail!("Shinchoku rejected the username or password."),
+            StatusCode::FORBIDDEN => {
+                bail!("Check Shinchoku account permissions and finish account setup.")
+            }
+            StatusCode::NOT_FOUND => bail!("The Shinchoku API was not found at this URL."),
+            StatusCode::TOO_MANY_REQUESTS => {
+                bail!("Shinchoku is rate limiting requests. Try again later.")
+            }
+            s if s.is_client_error() => {
+                let text = response.text().await.unwrap_or_default();
+                let message = serde_json::from_str::<Value>(&text)
+                    .ok()
+                    .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_owned))
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| format!("Shinchoku returned HTTP {}.", s.as_u16()));
+                return Ok(Err((s, message)));
+            }
+            s if !s.is_success() => bail!("Shinchoku returned HTTP {}.", s.as_u16()),
+            _ => {}
+        }
+        let parsed = response
+            .json()
+            .await
+            .context("Shinchoku returned an unexpected response")?;
+        Ok(Ok(parsed))
+    }
+
+    async fn post_json<T: DeserializeOwned, B: Serialize>(
+        &self,
+        endpoint: &str,
+        body: &B,
+    ) -> Result<std::result::Result<T, (StatusCode, String)>> {
+        let response = self
+            .request(reqwest::Method::POST, endpoint, &[])
+            .json(body)
+            .send()
+            .await
+            .map_err(|_| anyhow::anyhow!("Could not reach Shinchoku. Check the server URL."))?;
+        let status = response.status();
+        match status {
+            StatusCode::UNAUTHORIZED => bail!("Shinchoku rejected the username or password."),
+            StatusCode::FORBIDDEN => {
+                bail!("Check Shinchoku account permissions and finish account setup.")
+            }
+            StatusCode::NOT_FOUND => bail!("The Shinchoku API was not found at this URL."),
+            StatusCode::TOO_MANY_REQUESTS => {
+                bail!("Shinchoku is rate limiting requests. Try again later.")
+            }
+            s if s.is_client_error() => {
+                let text = response.text().await.unwrap_or_default();
+                let message = serde_json::from_str::<Value>(&text)
+                    .ok()
+                    .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_owned))
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| format!("Shinchoku returned HTTP {}.", s.as_u16()));
+                return Ok(Err((s, message)));
+            }
+            s if !s.is_success() => bail!("Shinchoku returned HTTP {}.", s.as_u16()),
+            _ => {}
+        }
+        let parsed = response
+            .json()
+            .await
+            .context("Shinchoku returned an unexpected response")?;
+        Ok(Ok(parsed))
+    }
 }
 
 #[derive(Deserialize)]
@@ -351,8 +431,15 @@ struct Summary {
 }
 
 #[derive(Deserialize)]
+struct HistoryCheckpoint {
+    date: String,
+}
+
+#[derive(Deserialize)]
 struct History {
     points: Vec<MetricPoint>,
+    #[serde(default)]
+    checkpoints: Vec<HistoryCheckpoint>,
 }
 
 #[derive(Deserialize)]
@@ -506,12 +593,11 @@ fn combine_viiset_recap_metrics(raw: Vec<RecapMetric>) -> Vec<RecapMetric> {
     out
 }
 
-async fn fetch_combined_history(
+async fn fetch_all_histories(
     connection: &Connection<'_>,
-    metric: &str,
     from: &str,
     to: &str,
-) -> Result<Vec<MetricPoint>> {
+) -> Result<BTreeMap<String, Vec<MetricPoint>>> {
     let fetch_raw = |key: &'static str| async move {
         let query = [
             ("metric", key),
@@ -521,38 +607,47 @@ async fn fetch_combined_history(
         ];
         connection.get::<History>("metrics/history", &query).await
     };
-    match metric {
-        "immersion" => {
-            let (watch, listen, read) = tokio::try_join!(
-                fetch_raw("watch_time"),
-                fetch_raw("listen_time"),
-                fetch_raw("read_time"),
-            )?;
-            Ok(combine_sum_histories(&[
-                watch.points,
-                listen.points,
-                read.points,
-            ]))
-        }
-        "output" => {
-            let (speak, write) = tokio::try_join!(
-                fetch_raw("speak_time"),
-                fetch_raw("write_time"),
-            )?;
-            Ok(combine_sum_histories(&[speak.points, write.points]))
-        }
-        "grammar" => Ok(combine_sum_histories(&[fetch_raw("grammar").await?.points])),
-        _ => Ok(combine_sum_histories(&[
-            fetch_raw("vocabulary").await?.points,
-        ])),
+    let (watch, listen, read, speak, write, vocab, grammar) = tokio::try_join!(
+        fetch_raw("watch_time"),
+        fetch_raw("listen_time"),
+        fetch_raw("read_time"),
+        fetch_raw("speak_time"),
+        fetch_raw("write_time"),
+        fetch_raw("vocabulary"),
+        fetch_raw("grammar"),
+    )?;
+    let mut map = BTreeMap::new();
+    map.insert(
+        "immersion".into(),
+        combine_sum_histories(&[watch.points, listen.points, read.points]),
+    );
+    map.insert(
+        "output".into(),
+        combine_sum_histories(&[speak.points, write.points]),
+    );
+    map.insert(
+        "vocabulary".into(),
+        combine_sum_histories(&[vocab.points]),
+    );
+    map.insert(
+        "grammar".into(),
+        combine_sum_histories(&[grammar.points]),
+    );
+    Ok(map)
+}
+
+fn slice_history_days(points: &[MetricPoint], days: u32) -> Vec<MetricPoint> {
+    let keep = days as usize;
+    if points.len() <= keep {
+        points.to_vec()
+    } else {
+        points[points.len() - keep..].to_vec()
     }
 }
 
 async fn fetch_statistics_upstream(
     http: reqwest::Client,
     config: ShinchokuConfig,
-    metric: String,
-    days: u32,
 ) -> Result<Statistics, FetchError> {
     let connection = Connection::new(&http, &config)
         .await
@@ -561,7 +656,7 @@ async fn fetch_statistics_upstream(
     let date = today.to_string();
     let tomorrow = (today + Days::new(1)).to_string();
     let month_start = (today - Days::new(29)).to_string();
-    let history_start = (today - Days::new(u64::from(days) - 1)).to_string();
+    let history_start = (today - Days::new(364)).to_string();
     let daily_query = [
         ("client", "miiru"),
         ("from", date.as_str()),
@@ -572,17 +667,17 @@ async fn fetch_statistics_upstream(
         ("from", month_start.as_str()),
         ("to", &tomorrow),
     ];
-    // Authenticate with one request before loading the remaining sections.
     let daily = connection
         .get::<Summary>("telemetry/summary", &daily_query)
         .await
         .map_err(FetchError::bad_gateway)?;
-    let (monthly, progress, history) = tokio::try_join!(
+    let (monthly, progress, histories) = tokio::try_join!(
         connection.get::<Summary>("telemetry/summary", &month_query),
         connection.get::<JapaneseProgress>("progress/japanese", &[("preset", "viiset")]),
-        fetch_combined_history(&connection, &metric, &history_start, &tomorrow),
+        fetch_all_histories(&connection, &history_start, &tomorrow),
     )
     .map_err(FetchError::bad_gateway)?;
+    let history = histories.get("immersion").cloned().unwrap_or_default();
     Ok(Statistics {
         date,
         today: daily.totals,
@@ -590,6 +685,7 @@ async fn fetch_statistics_upstream(
         top_videos: monthly.resources.into_iter().take(8).collect(),
         progress: normalize_viiset_progress(progress),
         history,
+        histories,
         pending: 0,
     })
 }
@@ -607,23 +703,24 @@ pub(crate) async fn load_statistics(
     if !matches!(metric, "immersion" | "output" | "vocabulary" | "grammar") {
         return Err(FetchError::bad_request("Unknown learning metric."));
     }
-    if !matches!(days, 30 | 90 | 365) {
+    if !matches!(days, 7 | 30 | 90 | 365) {
         return Err(FetchError::bad_request("Choose a supported date range."));
     }
 
-    let key = CacheKey::new(
-        NS_SHINCHOKU,
-        shinchoku_scope(config),
-        format!("statistics:{metric}:{days}"),
-    );
+    let key = CacheKey::new(NS_SHINCHOKU, shinchoku_scope(config), "statistics:v3");
     let http = http.clone();
     let owned_config = config.clone();
-    let owned_metric = metric.to_string();
     let (mut stats, status) = cache
         .get_or_fetch(key, mode, move || {
-            fetch_statistics_upstream(http, owned_config, owned_metric, days)
+            fetch_statistics_upstream(http, owned_config)
         })
         .await?;
+    for series in stats.histories.values_mut() {
+        *series = slice_history_days(series, days);
+    }
+    if let Some(selected) = stats.histories.get(metric).cloned() {
+        stats.history = selected;
+    }
     stats.pending = db.pending_shinchoku(config).map_err(FetchError::internal)?;
     Ok((stats, status))
 }
@@ -681,6 +778,13 @@ async fn fetch_report_recap_upstream(
     Ok(value)
 }
 
+fn normalize_leaderboard_metric(metric: Option<&str>) -> &str {
+    metric
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("mined_words")
+}
+
 async fn fetch_report_leaderboard_upstream(
     http: reqwest::Client,
     config: ShinchokuConfig,
@@ -690,11 +794,28 @@ async fn fetch_report_leaderboard_upstream(
     let connection = Connection::new(&http, &config)
         .await
         .map_err(FetchError::bad_request)?;
-    let params = [("period", period.as_str()), ("metric", metric.as_str())];
-    connection
-        .get::<Leaderboard>("reports/leaderboard", &params)
+    let effective_metric = normalize_leaderboard_metric(Some(&metric));
+    let params = [("period", period.as_str()), ("metric", effective_metric)];
+    match connection
+        .get_status::<Leaderboard>("reports/leaderboard", &params)
         .await
-        .map_err(FetchError::bad_gateway)
+        .map_err(FetchError::bad_gateway)?
+    {
+        Ok(board) => Ok(board),
+        Err((StatusCode::BAD_REQUEST, reason)) => {
+            let today = Utc::now().date_naive().to_string();
+            Ok(Leaderboard {
+                since: today.clone(),
+                through: today,
+                metric: effective_metric.to_string(),
+                metrics: Vec::new(),
+                rows: Vec::new(),
+                participating: false,
+                unavailable_reason: Some(reason),
+            })
+        }
+        Err((status, message)) => Err(FetchError { status, message }),
+    }
 }
 
 pub(crate) async fn load_report_recap(
@@ -756,8 +877,13 @@ pub async fn report(
         Ok(value) => value,
         Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, error),
     };
-    let period = query.period.as_deref().unwrap_or("month");
-    let metric = query.metric.as_deref().unwrap_or("mined_words");
+    let period = query
+        .period
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("month");
+    let metric = normalize_leaderboard_metric(query.metric.as_deref());
     let mode = cache_mode(query.refresh.as_deref(), query.wait_refresh.as_deref());
     match report.as_str() {
         "recap" => match load_report_recap(
@@ -885,20 +1011,21 @@ pub fn refresh_cached_statistics(
         return;
     }
 
-    if let Some((key, metric, days)) = keys.iter().find_map(|raw| {
-        let rest = raw.strip_prefix("statistics:")?;
-        let (metric, days_str) = rest.split_once(':')?;
-        if !matches!(metric, "immersion" | "output" | "vocabulary" | "grammar") {
-            return None;
-        }
-        let days = days_str.parse::<u32>().ok()?;
-        matches!(days, 30 | 90 | 365).then(|| (raw.clone(), metric.to_string(), days))
-    }) {
-        let cache_key = CacheKey::new(NS_SHINCHOKU, scope.clone(), key);
+    if keys.iter().any(|raw| raw == "statistics:v3") {
+        let cache_key = CacheKey::new(NS_SHINCHOKU, scope.clone(), "statistics:v3");
         let http = http.clone();
         let config = config.clone();
         cache.trigger_refresh(cache_key, move || {
-            fetch_statistics_upstream(http, config, metric, days)
+            fetch_statistics_upstream(http, config)
+        });
+    }
+
+    if keys.iter().any(|raw| raw == "forecasts:v1") {
+        let cache_key = CacheKey::new(NS_SHINCHOKU, scope.clone(), "forecasts:v1");
+        let http = http.clone();
+        let config = config.clone();
+        cache.trigger_refresh(cache_key, move || {
+            fetch_forecasts_upstream(http, config)
         });
     }
 
@@ -918,6 +1045,7 @@ pub fn refresh_cached_statistics(
     if let Some((key, period, metric)) = keys.iter().find_map(|raw| {
         let rest = raw.strip_prefix("report:leaderboard:")?;
         let (period, metric) = rest.split_once(':')?;
+        let metric = normalize_leaderboard_metric(Some(metric));
         Some((raw.clone(), period.to_string(), metric.to_string()))
     }) {
         let cache_key = CacheKey::new(NS_SHINCHOKU, scope.clone(), key);
@@ -933,6 +1061,251 @@ pub fn refresh_cached_statistics(
         cache.trigger_refresh(cache_key, move || {
             fetch_mined_terms_upstream(http, config, String::new(), 0)
         });
+    }
+}
+
+#[derive(Deserialize)]
+pub struct ForecastQuery {
+    refresh: Option<String>,
+    wait_refresh: Option<String>,
+}
+
+fn pace_from_history(points: &[MetricPoint], checkpoint_dates: &[String], today: &str) -> MetricPace {
+    let current = points
+        .last()
+        .and_then(|p| p.value)
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0);
+    if points.len() < 2 {
+        return MetricPace {
+            current: round_dp_2(current),
+            per_day: 0.0,
+        };
+    }
+
+    let mut deltas: Vec<(&str, f64)> = Vec::new();
+    let mut prev = points[0].value.filter(|v| v.is_finite()).unwrap_or(0.0);
+    for point in &points[1..] {
+        let val = point.value.filter(|v| v.is_finite()).unwrap_or(prev);
+        if point.date.as_str() < today {
+            deltas.push((point.date.as_str(), val - prev));
+        }
+        prev = val;
+    }
+
+    let Some(first) = deltas.iter().position(|(_, delta)| delta.abs() > 1e-9) else {
+        return MetricPace {
+            current: round_dp_2(current),
+            per_day: 0.0,
+        };
+    };
+    let is_checkpoint = checkpoint_dates
+        .iter()
+        .any(|date| date == deltas[first].0);
+    let observations = if is_checkpoint {
+        &deltas[first + 1..]
+    } else {
+        &deltas[first..]
+    };
+    let per_day = if observations.len() < 14
+        || !observations.iter().any(|(_, delta)| *delta > 1e-9)
+    {
+        0.0
+    } else {
+        let sum: f64 = observations.iter().map(|(_, delta)| *delta).sum();
+        (sum / observations.len() as f64).max(0.0)
+    };
+    MetricPace {
+        current: round_dp_2(current),
+        per_day,
+    }
+}
+
+async fn fetch_forecasts_upstream(
+    http: reqwest::Client,
+    config: ShinchokuConfig,
+) -> Result<ForecastSnapshot, FetchError> {
+    let connection = Connection::new(&http, &config)
+        .await
+        .map_err(FetchError::bad_request)?;
+    let today = Utc::now().date_naive();
+    let today_str = today.to_string();
+    let from = (today - Days::new(91)).to_string();
+    let to = (today + Days::new(1)).to_string();
+    let fetch_raw = |key: &'static str| {
+        let from = from.as_str();
+        let to = to.as_str();
+        let conn = &connection;
+        async move {
+            conn.get::<History>(
+                "metrics/history",
+                &[("metric", key), ("language", "ja"), ("from", from), ("to", to)],
+            )
+            .await
+        }
+    };
+    let (vocab, kanji, watch, listen, read, speak, write, grammar) = tokio::try_join!(
+        fetch_raw("vocabulary"),
+        fetch_raw("kanji"),
+        fetch_raw("watch_time"),
+        fetch_raw("listen_time"),
+        fetch_raw("read_time"),
+        fetch_raw("speak_time"),
+        fetch_raw("write_time"),
+        fetch_raw("grammar"),
+    )
+    .map_err(FetchError::bad_gateway)?;
+
+    let mut metrics = BTreeMap::new();
+    let cp = |h: &History| -> Vec<String> { h.checkpoints.iter().map(|c| c.date.clone()).collect() };
+    metrics.insert(
+        "vocabulary".into(),
+        pace_from_history(&vocab.points, &cp(&vocab), &today_str),
+    );
+    metrics.insert(
+        "kanji".into(),
+        pace_from_history(&kanji.points, &cp(&kanji), &today_str),
+    );
+    let mut immersion_cps = cp(&watch);
+    immersion_cps.extend(cp(&listen));
+    immersion_cps.extend(cp(&read));
+    let immersion_points = combine_sum_histories(&[watch.points, listen.points, read.points]);
+    metrics.insert(
+        "immersion".into(),
+        pace_from_history(&immersion_points, &immersion_cps, &today_str),
+    );
+    let mut output_cps = cp(&speak);
+    output_cps.extend(cp(&write));
+    let output_points = combine_sum_histories(&[speak.points, write.points]);
+    metrics.insert(
+        "output".into(),
+        pace_from_history(&output_points, &output_cps, &today_str),
+    );
+    metrics.insert(
+        "grammar".into(),
+        pace_from_history(&grammar.points, &cp(&grammar), &today_str),
+    );
+
+    Ok(ForecastSnapshot {
+        today: today_str,
+        metrics,
+    })
+}
+
+pub async fn forecasts(
+    State(state): State<AppState>,
+    Query(query): Query<ForecastQuery>,
+) -> Response {
+    let settings = match state.db.get_settings(None) {
+        Ok(value) => value,
+        Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, error),
+    };
+    if let Err(error) = validate_configured(&settings.shinchoku) {
+        return json_error(StatusCode::BAD_REQUEST, error);
+    }
+    let key = CacheKey::new(
+        NS_SHINCHOKU,
+        shinchoku_scope(&settings.shinchoku),
+        "forecasts:v1",
+    );
+    let mode = cache_mode(query.refresh.as_deref(), query.wait_refresh.as_deref());
+    let http = state.shinchoku_http.clone();
+    let config = settings.shinchoku.clone();
+    match state
+        .stats_cache
+        .get_or_fetch(key, mode, move || fetch_forecasts_upstream(http, config))
+        .await
+    {
+        Ok((value, status)) => cached_json_response(value, status),
+        Err(error) => json_error(error.status, error.message),
+    }
+}
+
+pub async fn create_manual_entry(
+    State(state): State<AppState>,
+    Json(req): Json<CreateManualEntryRequest>,
+) -> Response {
+    let settings = match state.db.get_settings(None) {
+        Ok(value) => value,
+        Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, error),
+    };
+    let metric = req.metric.trim();
+    let unit = match metric {
+        "watch_time" | "listen_time" | "read_time" | "speak_time" | "write_time" | "study_time" => {
+            "hours"
+        }
+        "vocabulary" | "kanji" => "count",
+        "grammar" => "percentage",
+        _ => return json_error(StatusCode::BAD_REQUEST, "Choose a supported Shinchoku metric."),
+    };
+    if !req.amount.is_finite() {
+        return json_error(StatusCode::BAD_REQUEST, "Enter a valid number.");
+    }
+    if unit == "percentage" {
+        if !(0.0..=100.0).contains(&req.amount) {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "Percentage amounts must be between 0 and 100.",
+            );
+        }
+    } else if req.amount < 0.0 || (!req.checkpoint && req.amount <= 0.0) || req.amount > 1_000_000_000.0 {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            if req.checkpoint {
+                "Checkpoint totals must be 0 or greater."
+            } else {
+                "Amount must be greater than 0."
+            },
+        );
+    }
+    if unit == "count" && (req.amount - req.amount.round()).abs() > 1e-9 {
+        return json_error(StatusCode::BAD_REQUEST, "Count metrics require whole numbers.");
+    }
+
+    let connection = match Connection::new(&state.shinchoku_http, &settings.shinchoku).await {
+        Ok(connection) => connection,
+        Err(error) => return json_error(StatusCode::BAD_REQUEST, error),
+    };
+    let mut metadata = serde_json::Map::new();
+    if req.checkpoint && unit != "percentage" {
+        metadata.insert("checkpoint".into(), Value::Bool(true));
+    }
+    if let Some(note) = req.note.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        metadata.insert("note".into(), Value::String(note.to_string()));
+    }
+    let occurred_at = req
+        .occurred_at
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let amount_value = if unit == "count" {
+        json!(req.amount.round() as i64)
+    } else {
+        json!(round_dp_2(req.amount))
+    };
+    let mut body = serde_json::Map::new();
+    body.insert("metric".into(), Value::String(metric.to_string()));
+    body.insert("amount".into(), amount_value);
+    body.insert("source".into(), Value::String("manual".to_string()));
+    body.insert("language".into(), Value::String("ja".to_string()));
+    body.insert("metadata".into(), Value::Object(metadata));
+    if let Some(at) = occurred_at {
+        body.insert("occurred_at".into(), Value::String(at));
+    }
+
+    match connection
+        .post_json::<ManualEntryResponse, _>("logs", &Value::Object(body))
+        .await
+    {
+        Ok(Ok(entry)) => {
+            state
+                .stats_cache
+                .mark_stale(NS_SHINCHOKU, Some(&shinchoku_scope(&settings.shinchoku)));
+            (StatusCode::CREATED, Json(entry)).into_response()
+        }
+        Ok(Err((status, message))) => json_error(status, message),
+        Err(error) => json_error(StatusCode::BAD_GATEWAY, error),
     }
 }
 
@@ -1789,6 +2162,42 @@ mod tests {
         (addr, mock)
     }
 
+    #[test]
+    fn pace_from_history_starts_at_first_activity_and_skips_opening_checkpoint() {
+        let start = chrono::NaiveDate::from_ymd_opt(2026, 10, 1).unwrap();
+        let today = (start + Days::new(20)).to_string();
+        let mut points = Vec::new();
+        let mut total = 0.0;
+        for offset in 0..=20 {
+            if offset >= 6 && offset < 20 {
+                total += 10.0;
+            }
+            points.push(MetricPoint {
+                date: (start + Days::new(offset)).to_string(),
+                value: Some(total),
+            });
+        }
+        let pace = pace_from_history(&points, &[], &today);
+        assert_eq!(pace.current, 140.0);
+        assert!((pace.per_day - 10.0).abs() < 1e-6);
+
+        let cp_date = (start + Days::new(5)).to_string();
+        for p in &mut points[5..] {
+            p.value = Some(p.value.unwrap_or(0.0) + 500.0);
+        }
+        let cp_pace = pace_from_history(&points, &[cp_date], &today);
+        assert_eq!(cp_pace.current, 640.0);
+        assert!((cp_pace.per_day - 10.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn normalize_leaderboard_metric_defaults_blank_to_mined_words() {
+        assert_eq!(normalize_leaderboard_metric(None), "mined_words");
+        assert_eq!(normalize_leaderboard_metric(Some("")), "mined_words");
+        assert_eq!(normalize_leaderboard_metric(Some("   ")), "mined_words");
+        assert_eq!(normalize_leaderboard_metric(Some("vocabulary:count")), "vocabulary:count");
+    }
+
     #[tokio::test]
     async fn statistics_cache_persists_coalesces_refreshes_and_invalidates_on_delivery_and_settings() {
         use std::sync::atomic::Ordering;
@@ -1846,7 +2255,22 @@ mod tests {
             }
             assert_eq!(mock.summary_hits.load(Ordering::SeqCst), 2);
             assert_eq!(mock.progress_hits.load(Ordering::SeqCst), 1);
-            assert_eq!(mock.history_hits.load(Ordering::SeqCst), 3);
+            assert_eq!(mock.history_hits.load(Ordering::SeqCst), 7);
+
+            let (vocab_stats, vocab_status) = load_statistics(
+                &db,
+                &http,
+                &cache,
+                &settings.shinchoku,
+                "vocabulary",
+                30,
+                CacheMode::Standard,
+            )
+            .await
+            .unwrap();
+            assert_eq!(vocab_status, CacheStatus::Hit);
+            assert!(vocab_stats.histories.contains_key("vocabulary"));
+            assert_eq!(mock.history_hits.load(Ordering::SeqCst), 7);
 
             // Also warm recap cache so proactive refresh covers multiple stats keys.
             let (recap, recap_status) = load_report_recap(
