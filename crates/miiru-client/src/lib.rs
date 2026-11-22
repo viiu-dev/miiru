@@ -498,6 +498,7 @@ fn App() -> impl IntoView {
                         <StatisticsPage
                             configured=Signal::derive(move || saved_settings.with(|s| s.shinchoku.is_configured()))
                             shinchoku_url=Signal::derive(move || saved_settings.with(|s| s.shinchoku.url.clone()))
+                            shinchoku_preset=Signal::derive(move || saved_settings.with(|s| s.shinchoku.normalized_preset().to_string()))
                             on_configure=Callback::new(move |()| {
                                 settings_tab.set(SettingsTab::Shinchoku);
                                 navigate_to(ActiveRoute::Settings);

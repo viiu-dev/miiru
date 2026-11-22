@@ -249,7 +249,13 @@ impl Database {
             params![uid],
             |row| row.get(0),
         )?;
-        let mut parsed: AppSettings = serde_json::from_str(&raw).unwrap_or_default();
+        let (mut parsed, parsed_cleanly) = match serde_json::from_str::<AppSettings>(&raw) {
+            Ok(s) => (s, true),
+            Err(err) => {
+                tracing::warn!("Recovering user_settings after partial schema mismatch: {err}");
+                (recover_settings_from_raw(&raw), false)
+            }
+        };
         ensure_builtin_trackers(&mut parsed.trackers);
         let mut dirty = false;
         if matches!(parsed.subtitles.bottom_offset_px, 72 | 18) {
@@ -260,7 +266,9 @@ impl Database {
             parsed.atsumaru.client_id = generate_client_id();
             dirty = true;
         }
-        if dirty {
+        // Only write back automatic migrations when the stored JSON parsed cleanly,
+        // never overwriting user_settings if deserialization had to fall back.
+        if dirty && parsed_cleanly {
             if let Ok(updated_json) = serde_json::to_string(&parsed) {
                 let _ = conn.execute(
                     "UPDATE user_settings SET settings_json = ?2, updated_at = datetime('now') WHERE user_id = ?1",
@@ -277,6 +285,27 @@ impl Database {
         mut settings: AppSettings,
     ) -> Result<AppSettings> {
         let uid = user_id.unwrap_or(DEFAULT_USER_ID);
+        // Guard against an uninitialized client accidentally pushing `AppSettings::default()`
+        // before its initial `GET /api/settings` finished.
+        if settings.atsumaru.client_id.trim().is_empty()
+            && settings.subtitles.jimaku_api_key.trim().is_empty()
+            && let Ok(existing) = self.get_settings(Some(uid))
+        {
+            if !existing.subtitles.jimaku_api_key.trim().is_empty() {
+                settings.subtitles.jimaku_api_key = existing.subtitles.jimaku_api_key;
+            }
+            if !existing.atsumaru.client_id.trim().is_empty() {
+                settings.atsumaru.client_id = existing.atsumaru.client_id;
+            }
+            if !existing.atsumaru.api_key.trim().is_empty() && settings.atsumaru.api_key.is_empty()
+            {
+                settings.atsumaru.api_key = existing.atsumaru.api_key;
+                settings.atsumaru.url = existing.atsumaru.url;
+            }
+            if !existing.shinchoku.password.is_empty() && settings.shinchoku.password.is_empty() {
+                settings.shinchoku = existing.shinchoku;
+            }
+        }
         ensure_builtin_trackers(&mut settings.trackers);
         if settings.atsumaru.client_id.trim().is_empty() {
             settings.atsumaru.client_id = generate_client_id();
@@ -1337,6 +1366,48 @@ fn row_to_watch_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<WatchSessio
         cover_url: None,
         updated_at: row.get(17)?,
     })
+}
+
+fn recover_settings_from_raw(raw: &str) -> AppSettings {
+    let mut out = AppSettings::default();
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return out;
+    };
+    if let Some(v) = val.get("theme").and_then(|v| serde_json::from_value(v.clone()).ok()) {
+        out.theme = v;
+    }
+    if let Some(v) = val.get("trackers").and_then(|v| serde_json::from_value(v.clone()).ok()) {
+        out.trackers = v;
+    }
+    if let Some(v) = val.get("flaresolverr").and_then(|v| serde_json::from_value(v.clone()).ok()) {
+        out.flaresolverr = v;
+    }
+    if let Some(sub) = val.get("subtitles") {
+        if let Ok(v) = serde_json::from_value(sub.clone()) {
+            out.subtitles = v;
+        } else if let Some(key) = sub.get("jimaku_api_key").and_then(|v| v.as_str()) {
+            out.subtitles.jimaku_api_key = key.to_string();
+        }
+    }
+    if let Some(v) = val.get("general").and_then(|v| serde_json::from_value(v.clone()).ok()) {
+        out.general = v;
+    }
+    if let Some(v) = val.get("mining").and_then(|v| serde_json::from_value(v.clone()).ok()) {
+        out.mining = v;
+    }
+    if let Some(v) = val.get("binds").and_then(|v| serde_json::from_value(v.clone()).ok()) {
+        out.binds = v;
+    }
+    if let Some(v) = val.get("atsumaru").and_then(|v| serde_json::from_value(v.clone()).ok()) {
+        out.atsumaru = v;
+    }
+    if let Some(v) = val.get("discord").and_then(|v| serde_json::from_value(v.clone()).ok()) {
+        out.discord = v;
+    }
+    if let Some(v) = val.get("shinchoku").and_then(|v| serde_json::from_value(v.clone()).ok()) {
+        out.shinchoku = v;
+    }
+    out
 }
 
 fn ensure_builtin_trackers(trackers: &mut Vec<TrackerConfig>) {

@@ -1,4 +1,7 @@
-use aikyatchi::{Button, ButtonVariant, Checkbox, Field, Notice, Section, Tone};
+use aikyatchi::{
+    Button, ButtonSize, ButtonVariant, Checkbox, Field, Notice, PickerItem, Section,
+    SegmentedPicker, Tone,
+};
 use leptos::prelude::*;
 use miiru_shared::AppSettings;
 
@@ -55,6 +58,40 @@ pub(super) fn ShinchokuSettings(
                             }
                         />
                     </Field>
+                </div>
+
+                <div class="ak-stack" style="gap: 8px;">
+                    <SegmentedPicker
+                        name="shinchoku-preset"
+                        label="Progress Preset"
+                        show_label=true
+                        size=ButtonSize::Small
+                        items=vec![
+                            PickerItem::new("viiset", "Viiset"),
+                            PickerItem::new("tenset", "Tenset"),
+                        ]
+                        selected=Signal::derive(move || {
+                            settings.with(|s| s.shinchoku.normalized_preset().to_string())
+                        })
+                        on_change=Callback::new(move |value: String| {
+                            settings.update(|s| {
+                                s.shinchoku.preset = if value == "tenset" {
+                                    "tenset".to_string()
+                                } else {
+                                    "viiset".to_string()
+                                };
+                            });
+                        })
+                    />
+                    <p class="miiru-muted-note">
+                        {move || {
+                            if settings.with(|s| s.shinchoku.normalized_preset() == "tenset") {
+                                "Tenset: Vocabulary (82%, 15,000), Kanji (11%, 2,136), Grammar (7%, 100%)."
+                            } else {
+                                "Viiset: Vocabulary (45%, 10,000), Immersion (40%, 1,500 h), Output (10%, 100 h), Grammar (5%, 100%)."
+                            }
+                        }}
+                    </p>
                 </div>
 
                 <div class="ak-stack" style="gap: 8px;">

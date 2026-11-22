@@ -1,9 +1,10 @@
 mod analysis;
 pub(crate) mod audio;
+pub mod controls_config;
 mod downloads;
 mod notice;
 mod observation;
-mod pip;
+mod preview;
 mod session;
 mod telemetry;
 
@@ -40,23 +41,28 @@ use miiru_shared::{
 };
 use analysis::{EpisodeStatistics, WordSegmenter, highlight_index, render_highlighted_text};
 use downloads::EpisodeDownload;
-use notice::{Notice, NoticeAction, Notices, PlayerNotice};
-use pip::SubtitlePip;
+use notice::{Notice, NoticeAction, Notices};
 use wasm_bindgen::{JsCast, closure::Closure};
 use web_sys::{FileReader, HtmlElement, HtmlInputElement};
 
 use aikyatchi::{
-    Badge, Button, ButtonSize, ButtonVariant, Checkbox, EmptyState,
-    Notice as AkNotice, PickerItem, Section, SegmentedPicker, Tone,
+    Badge, BufferedRange, Button, ButtonSize, ButtonVariant, Checkbox, EmptyState, MediaPlayer,
+    Notice as AkNotice, PickerItem, PlayerActionButton, PlayerActionPill, PlayerActionState,
+    PlayerControlBar, PlayerControlButton, PlayerControlPriority, PlayerControlSeparator,
+    PlayerCueAction, PlayerCueItem, PlayerCueSidebar, PlayerFeedback, PlayerFeedbackEvent,
+    PlayerFeedbackState, PlayerLayout, PlayerNotification, PlayerNotificationState,
+    PlayerNotificationStatus, PlayerSettingAction, PlayerSettingToggle, PlayerSettingsPopover,
+    PlayerTimeDisplay, PlayerTimeline, PlayerVolumeControl, Section, SegmentedPicker,
+    TimelinePreview, Tone, format_player_time,
 };
 use crate::{
     api,
     icons::{
         IconArrowLeft, IconBookOpen, IconBookmark, IconCaptions, IconChevronLeft,
         IconChevronRight, IconEye, IconEyeOff, IconHeart, IconLanguages, IconList, IconLock,
-        IconMaximize, IconMinimize, IconPause, IconPlay, IconRefreshCw, IconRepeat, IconRotateCcw,
-        IconRotateCw, IconSkipBack, IconSkipForward, IconSparkles, IconSquare, IconStepForward,
-        IconTrash2, IconUsers, IconVolume2, IconVolumeX,
+        IconMaximize, IconMinimize, IconPause, IconPictureInPicture, IconPlay, IconRefreshCw,
+        IconRepeat, IconRotateCcw, IconSkipBack, IconSkipForward, IconSparkles, IconSquare,
+        IconStepForward, IconTrash2, IconUsers,
     },
     pages::home::{format_duration_sec, PlayerLaunchState},
 };
@@ -74,12 +80,6 @@ fn suggest_anime_search_query(raw: &str) -> String {
         return cleaned;
     }
     raw.trim().to_string()
-}
-
-fn format_speed_pill(rate: f64) -> String {
-    let formatted = format!("{rate:.2}");
-    let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
-    format!("{trimmed}x")
 }
 
 fn short_episode_label(name: &str, len_bytes: u64) -> String {
@@ -332,7 +332,7 @@ pub fn PlayerPage(
     on_back_home: Callback<()>,
     shortcuts_enabled: Signal<bool>,
 ) -> impl IntoView {
-    let stage_ref = NodeRef::<html::Div>::new();
+    let _stage_ref = NodeRef::<html::Div>::new();
     let video_ref = NodeRef::<html::Video>::new();
     let cue_list_ref = NodeRef::<html::Div>::new();
 
@@ -358,7 +358,12 @@ pub fn PlayerPage(
             .and_then(|l| l.initial_seek_sec)
             .unwrap_or(0.0),
     );
-    let duration = RwSignal::new(0.0f64);
+    let duration = RwSignal::new(
+        initial
+            .as_ref()
+            .and_then(|l| l.stream.duration_sec)
+            .unwrap_or(0.0f64),
+    );
     let is_playing = RwSignal::new(false);
     let is_buffering = RwSignal::new(false);
     let volume = RwSignal::new(1.0f64);
@@ -416,7 +421,7 @@ pub fn PlayerPage(
 
     // Controls auto-hide state (YouTube-style)
     let controls_visible = RwSignal::new(true);
-    let is_hovering_controls = RwSignal::new(false);
+    let _is_hovering_controls = RwSignal::new(false);
     let is_hovering_subtitles = RwSignal::new(false);
     let last_activity_ms = Arc::new(AtomicU64::new(js_sys::Date::now() as u64));
 
@@ -438,7 +443,7 @@ pub fn PlayerPage(
     );
     let secondary_key_held = RwSignal::new(false);
     let secondary_btn_held = RwSignal::new(false);
-    let secondary_btn_down_ms = Arc::new(AtomicU64::new(0));
+    let _secondary_btn_down_ms = Arc::new(AtomicU64::new(0));
     let secondary_pinned = RwSignal::new(false);
     let show_secondary_sub = Memo::new(move |_| {
         secondary_key_held.get() || secondary_btn_held.get() || secondary_pinned.get()
@@ -501,11 +506,14 @@ pub fn PlayerPage(
     });
     let deck_in_flight = RwSignal::new(false);
     let fetch_deck = move |wait_refresh: bool| {
+        let query = deck_query.get_untracked();
+        if query.0.trim().is_empty() && query.1.is_empty() {
+            return;
+        }
         if deck_in_flight.try_get_untracked().unwrap_or(true) {
             return;
         }
         deck_in_flight.try_set(true);
-        let query = deck_query.get_untracked();
         leptos::task::spawn_local(async move {
             let result = api::fetch_known_anki_words(wait_refresh).await.map(Some);
             deck_in_flight.try_set(false);
@@ -1283,7 +1291,15 @@ pub fn PlayerPage(
         });
     }
 
-    // Auto-fetch subtitles for the active episode when enabled in General preferences
+    let is_youtube = Memo::new(move |_| {
+        stream_info.with(|s| {
+            s.as_ref().is_some_and(|i| {
+                i.state_label == "YouTube" || i.info_hash.starts_with("yt-")
+            })
+        })
+    });
+
+    // Auto-fetch subtitles for the active episode when enabled in General preferences (or always for YouTube)
     {
         let last_auto_fetched_fid = last_auto_fetched_fid.clone();
         Effect::new(move |_| {
@@ -1297,6 +1313,28 @@ pub fn PlayerPage(
                     return;
                 }
                 *guard = Some((info.torrent_id, fid));
+            }
+
+            let is_yt = info.state_label == "YouTube" || info.info_hash.starts_with("yt-");
+            if is_yt {
+                let tid = info.torrent_id;
+                embedded_busy.try_set(true);
+                leptos::task::spawn_local(async move {
+                    if let Ok(resp) = api::fetch_embedded_subtitles(tid, fid, None).await {
+                        embedded_list.try_set(resp.available_tracks);
+                        if let Some(track) = resp.loaded_track {
+                            if subtitle_track.try_get_untracked().flatten().is_none()
+                                && selected_file_id.try_get_untracked() == Some(fid)
+                            {
+                                subtitle_track.try_set(Some(track));
+                                subtitles_enabled.try_set(true);
+                                send_heartbeat_now();
+                            }
+                        }
+                    }
+                    embedded_busy.try_set(false);
+                });
+                return;
             }
 
             if subtitle_track.try_get_untracked().flatten().is_some() {
@@ -1448,20 +1486,44 @@ pub fn PlayerPage(
 
     let mining_busy = RwSignal::new(false);
     let mining_status = RwSignal::new(Option::<(bool, String)>::None);
+    let mining_action_state = RwSignal::new(PlayerActionState::Idle);
+    let notification_state = RwSignal::new(Option::<PlayerNotificationState>::None);
+    let notification_seq = Arc::new(AtomicU64::new(0));
+    let active_mining_notif_id = Arc::new(AtomicU64::new(0));
     let mining_status_seq = Arc::new(AtomicU64::new(0));
     let mining_queue = Arc::new(Mutex::new(VecDeque::<MiningCaptureRequest>::new()));
     let enqueued_auto_notes = Arc::new(Mutex::new(BTreeSet::<u64>::new()));
     let show_mining_toast = {
         let mining_status_seq = mining_status_seq.clone();
+        let notification_seq = notification_seq.clone();
+        let active_mining_notif_id = active_mining_notif_id.clone();
         Callback::new(move |(ok, msg): (bool, String)| {
             let seq = mining_status_seq.fetch_add(1, Ordering::Relaxed) + 1;
-            mining_status.try_set(Some((ok, msg)));
+            mining_status.try_set(Some((ok, msg.clone())));
+            let notif_id = {
+                let pending_id = active_mining_notif_id.swap(0, Ordering::Relaxed);
+                if pending_id > 0 {
+                    pending_id
+                } else {
+                    notification_seq.fetch_add(1, Ordering::Relaxed) + 1
+                }
+            };
+            let timeout_ms = if ok { 2200 } else { 4200 };
+            let status = if ok {
+                PlayerNotificationStatus::Success
+            } else {
+                PlayerNotificationStatus::Error
+            };
+            notification_state.try_set(Some(
+                PlayerNotificationState::new(notif_id, status, msg)
+                    .with_auto_dismiss_ms(timeout_ms),
+            ));
             let seq_ref = mining_status_seq.clone();
-            let timeout_ms = if ok { 2400 } else { 4500 };
             leptos::task::spawn_local(async move {
                 TimeoutFuture::new(timeout_ms).await;
                 if seq_ref.load(Ordering::Relaxed) == seq {
                     mining_status.try_set(None);
+                    mining_action_state.try_set(PlayerActionState::Idle);
                 }
             });
         })
@@ -1469,6 +1531,8 @@ pub fn PlayerPage(
     // Drain mining requests one at a time in strict FIFO order so back-to-back cards never race.
     let enqueue_mining_request = {
         let mining_queue = mining_queue.clone();
+        let notification_seq = notification_seq.clone();
+        let active_mining_notif_id = active_mining_notif_id.clone();
         Callback::new(move |req: MiningCaptureRequest| {
             let was_idle = mining_busy.try_get_untracked() == Some(false);
             mining_queue.lock().unwrap().push_back(req);
@@ -1476,7 +1540,15 @@ pub fn PlayerPage(
                 return;
             }
             mining_busy.try_set(true);
+            mining_action_state.try_set(PlayerActionState::Pending);
             mining_status.try_set(None);
+            let notif_id = notification_seq.fetch_add(1, Ordering::Relaxed) + 1;
+            active_mining_notif_id.store(notif_id, Ordering::Relaxed);
+            notification_state.try_set(Some(PlayerNotificationState::new(
+                notif_id,
+                PlayerNotificationStatus::Pending,
+                "Updating last card…",
+            )));
             let queue_task = mining_queue.clone();
             leptos::task::spawn_local(async move {
                 loop {
@@ -1532,6 +1604,11 @@ pub fn PlayerPage(
                     if mining_busy.is_disposed() {
                         return;
                     }
+                    mining_action_state.try_set(if status.0 {
+                        PlayerActionState::Success
+                    } else {
+                        PlayerActionState::Error
+                    });
                     let _ = show_mining_toast.try_run(status);
                 }
                 if !mining_busy.is_disposed() {
@@ -1801,29 +1878,39 @@ pub fn PlayerPage(
 
     let toggle_blur_subtitles = move || {
         bump_controls();
-        let mut next = settings.get_untracked();
-        next.subtitles.blur_subtitles = !next.subtitles.blur_subtitles;
-        let msg = if next.subtitles.blur_subtitles {
+        let next_blur = !settings.with_untracked(|s| s.subtitles.blur_subtitles);
+        settings.update(|s| s.subtitles.blur_subtitles = next_blur);
+        let msg = if next_blur {
             "Subtitles blurred".to_string()
         } else {
             "Blur off".to_string()
         };
-        settings.try_set(next.clone());
-        let _ = persist_player_settings_cb.try_run((next, msg));
+        if !saved_settings.with_untracked(|s| s.atsumaru.client_id.trim().is_empty()) {
+            let mut to_persist = saved_settings.get_untracked();
+            to_persist.subtitles.blur_subtitles = next_blur;
+            let _ = persist_player_settings_cb.try_run((to_persist, msg));
+        } else {
+            let _ = show_mining_toast.try_run((true, msg));
+        }
     };
 
     let toggle_auto_pause_at_cue_end = move || {
         bump_controls();
-        let mut next = settings.get_untracked();
-        next.general.auto_pause_at_cue_end = !next.general.auto_pause_at_cue_end;
+        let next_ap = !settings.with_untracked(|s| s.general.auto_pause_at_cue_end);
+        settings.update(|s| s.general.auto_pause_at_cue_end = next_ap);
         autopause_state.try_set(AutoPauseCueState::default());
-        let msg = if next.general.auto_pause_at_cue_end {
+        let msg = if next_ap {
             "Auto-pause cue end: On".to_string()
         } else {
             "Auto-pause cue end: Off".to_string()
         };
-        settings.try_set(next.clone());
-        let _ = persist_player_settings_cb.try_run((next, msg));
+        if !saved_settings.with_untracked(|s| s.atsumaru.client_id.trim().is_empty()) {
+            let mut to_persist = saved_settings.get_untracked();
+            to_persist.general.auto_pause_at_cue_end = next_ap;
+            let _ = persist_player_settings_cb.try_run((to_persist, msg));
+        } else {
+            let _ = show_mining_toast.try_run((true, msg));
+        }
     };
 
     let mine_current = move || {
@@ -1939,11 +2026,13 @@ pub fn PlayerPage(
     let alive = Arc::new(AtomicBool::new(true));
     {
         let alive_bg = alive.clone();
-        let last_activity_bg = last_activity_ms.clone();
+        let _last_activity_bg = last_activity_ms.clone();
         let anki_baseline_bg = anki_baseline.clone();
         let enqueued_auto_notes_bg = enqueued_auto_notes.clone();
         let recent_cues_bg = recent_cues.clone();
         let switching_ep_bg = switching_episode.clone();
+        let anki_backoff_until_ms = Arc::new(AtomicU64::new(0));
+        let anki_fail_streak = Arc::new(AtomicU64::new(0));
         leptos::task::spawn_local(async move {
             let mut ticks = 0u64;
             while alive_bg.load(Ordering::Relaxed) {
@@ -1955,30 +2044,14 @@ pub fn PlayerPage(
 
                 let _ = enforce_loop_and_silence_ff_cb.try_run(());
 
-                // Auto-hide controls after configured inactivity when playing
-                if ticks % 8 == 0 {
-                    let gen_cfg = settings.get_untracked().general;
-                    let playing_now = is_playing.try_get_untracked().unwrap_or(false);
-                    let hovering_now = is_hovering_controls.try_get_untracked().unwrap_or(false);
-                    if gen_cfg.auto_hide_controls && playing_now && !hovering_now {
-                        let now_ms = js_sys::Date::now() as u64;
-                        let elapsed_ms = now_ms.saturating_sub(last_activity_bg.load(Ordering::Relaxed));
-                        let limit_ms = (gen_cfg.controls_hide_timeout_sec.max(1) as u64) * 1000;
-                        if elapsed_ms >= limit_ms && controls_visible.try_get_untracked() == Some(true)
-                        {
-                            controls_visible.try_set(false);
-                        }
-                    } else if !playing_now || !gen_cfg.auto_hide_controls {
-                        if controls_visible.try_get_untracked() == Some(false) {
-                            controls_visible.try_set(true);
-                        }
-                    }
-                }
-
+                // Auto-hide controls is now managed natively by aikyatchi's MediaPlayer (`auto_hide_ms`).
                 if ticks % 16 == 0 {
+                    let now_poll_ms = js_sys::Date::now() as u64;
+                    let backoff_until = anki_backoff_until_ms.load(Ordering::Relaxed);
                     let mining_cfg = settings.get_untracked().mining;
                     let has_mappings = mining_cfg.fields.values().any(|m| !m.field.is_empty());
-                    if mining_cfg.auto_update_new_notes
+                    if now_poll_ms >= backoff_until
+                        && mining_cfg.auto_update_new_notes
                         && !mining_cfg.deck.is_empty()
                         && !mining_cfg.model.is_empty()
                         && has_mappings
@@ -1997,13 +2070,46 @@ pub fn PlayerPage(
                         let anki_baseline_task = anki_baseline_bg.clone();
                         let enqueued_auto_notes_task = enqueued_auto_notes_bg.clone();
                         let recent_cues_task = recent_cues_bg.clone();
+                        let backoff_until_task = anki_backoff_until_ms.clone();
+                        let fail_streak_task = anki_fail_streak.clone();
                         leptos::task::spawn_local(async move {
                             let res = api::fetch_latest_anki_note(after_id).await;
                             if anki_check_in_flight.is_disposed() {
                                 return;
                             }
                             anki_check_in_flight.try_set(false);
-                            if let Ok(latest) = res {
+                            match res {
+                                Ok(latest) if !latest.anki_reachable => {
+                                    let streak = fail_streak_task.fetch_add(1, Ordering::Relaxed) + 1;
+                                    let delay_ms = match streak {
+                                        1 => 5_000,
+                                        2 => 15_000,
+                                        3 => 30_000,
+                                        _ => 60_000,
+                                    };
+                                    backoff_until_task.store(
+                                        (js_sys::Date::now() as u64).saturating_add(delay_ms),
+                                        Ordering::Relaxed,
+                                    );
+                                    return;
+                                }
+                                Err(_) => {
+                                    let streak = fail_streak_task.fetch_add(1, Ordering::Relaxed) + 1;
+                                    let delay_ms = match streak {
+                                        1 => 5_000,
+                                        2 => 15_000,
+                                        3 => 30_000,
+                                        _ => 60_000,
+                                    };
+                                    backoff_until_task.store(
+                                        (js_sys::Date::now() as u64).saturating_add(delay_ms),
+                                        Ordering::Relaxed,
+                                    );
+                                    return;
+                                }
+                                Ok(latest) => {
+                                    fail_streak_task.store(0, Ordering::Relaxed);
+                                    backoff_until_task.store(0, Ordering::Relaxed);
                                 let cfg_now = settings.get_untracked().mining;
                                 if cfg_now.deck != deck_snap {
                                     *anki_baseline_task.lock().unwrap() = None;
@@ -2093,6 +2199,7 @@ pub fn PlayerPage(
                                             }
                                         }
                                     }
+                                }
                                 }
                             }
                         });
@@ -2548,9 +2655,19 @@ pub fn PlayerPage(
                         }
                         if let Some(Some(v)) = video_ref.try_get_untracked() {
                             current_time.try_set(v.current_time());
+                            let known_dur = stream_info
+                                .try_get_untracked()
+                                .flatten()
+                                .and_then(|s| s.duration_sec)
+                                .unwrap_or(0.0);
                             let dur = v.duration();
-                            if dur.is_finite() && dur > 0.0 {
-                                duration.try_set(dur);
+                            let best_dur = if dur.is_finite() && dur > 0.0 {
+                                dur.max(known_dur)
+                            } else {
+                                known_dur
+                            };
+                            if best_dur > 0.0 {
+                                duration.try_set(best_dur);
                             }
                             is_playing.try_set(!v.paused());
                         }
@@ -2804,22 +2921,17 @@ pub fn PlayerPage(
         }
     };
 
+    let feedback_state = RwSignal::new(Option::<PlayerFeedbackState>::None);
+    let feedback_seq = RwSignal::new(0_u64);
+    let push_feedback = move |event: PlayerFeedbackEvent| {
+        let id = feedback_seq.get_untracked().wrapping_add(1);
+        feedback_seq.set(id);
+        feedback_state.set(Some(PlayerFeedbackState { id, event }));
+    };
+
     let toggle_fullscreen = move || {
         bump_controls();
-        let Some(win) = web_sys::window() else {
-            return;
-        };
-        let Some(doc) = win.document() else {
-            return;
-        };
-        if doc.fullscreen_element().is_some() {
-            doc.exit_fullscreen();
-            is_fullscreen.set(false);
-        } else if let Some(stage) = stage_ref.get_untracked() {
-            let el: &web_sys::Element = stage.as_ref();
-            let _ = el.request_fullscreen();
-            is_fullscreen.set(true);
-        }
+        is_fullscreen.update(|active| *active = !*active);
     };
 
     let switch_ep_cb = {
@@ -2995,9 +3107,10 @@ pub fn PlayerPage(
     });
 
     let peek_code = RwSignal::new(None::<String>);
-    // Global window keydown listener (capture phase) & document fullscreenchange listener
-    if let Some(win) = web_sys::window() {
-        let key_cb = Closure::wrap(Box::new(move |ev: web_sys::KeyboardEvent| {
+    let handle_player_key = {
+        let toggle_autopause_key = toggle_auto_pause_at_cue_end.clone();
+        let bookmark_key = bookmark_current_cue.clone();
+        Callback::new(move |ev: web_sys::KeyboardEvent| {
             if shortcuts_enabled.try_get_untracked() != Some(true) {
                 return;
             }
@@ -3013,7 +3126,12 @@ pub fn PlayerPage(
                 return;
             }
             let mut active_control_to_blur: Option<HtmlElement> = None;
-            if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+            let active_doc = ev
+                .target()
+                .and_then(|t| t.dyn_into::<web_sys::Node>().ok())
+                .and_then(|n| n.owner_document())
+                .or_else(|| web_sys::window().and_then(|w| w.document()));
+            if let Some(doc) = active_doc {
                 if let Some(active) = doc.active_element() {
                     let tag = active.tag_name().to_ascii_uppercase();
                     let is_editable = active
@@ -3071,16 +3189,46 @@ pub fn PlayerPage(
             match action {
                 Action::Play => {
                     loop_cue.try_set(None);
+                    let was_playing = is_playing.get_untracked();
                     toggle_play();
+                    push_feedback(if was_playing {
+                        PlayerFeedbackEvent::Pause
+                    } else {
+                        PlayerFeedbackEvent::Play
+                    });
                 }
-                Action::Rewind => seek_by(-step),
-                Action::Forward => seek_by(step),
-                Action::RewindTen => seek_by(-10.0),
-                Action::ForwardTen => seek_by(10.0),
+                Action::Rewind => {
+                    seek_by(-step);
+                    push_feedback(PlayerFeedbackEvent::Seek(-step));
+                }
+                Action::Forward => {
+                    seek_by(step);
+                    push_feedback(PlayerFeedbackEvent::Seek(step));
+                }
+                Action::RewindTen => {
+                    seek_by(-10.0);
+                    push_feedback(PlayerFeedbackEvent::Seek(-10.0));
+                }
+                Action::ForwardTen => {
+                    seek_by(10.0);
+                    push_feedback(PlayerFeedbackEvent::Seek(10.0));
+                }
                 Action::Loop => toggle_loop_cue(),
                 Action::Replay => replay_previous_cue(),
-                Action::VolumeUp => adjust_volume(0.05),
-                Action::VolumeDown => adjust_volume(-0.05),
+                Action::VolumeUp => {
+                    adjust_volume(0.05);
+                    push_feedback(PlayerFeedbackEvent::Volume(
+                        volume.get_untracked(),
+                        is_muted.get_untracked(),
+                    ));
+                }
+                Action::VolumeDown => {
+                    adjust_volume(-0.05);
+                    push_feedback(PlayerFeedbackEvent::Volume(
+                        volume.get_untracked(),
+                        is_muted.get_untracked(),
+                    ));
+                }
                 Action::PrevCue => jump_cue(-1),
                 Action::NextCue => jump_cue(1),
                 Action::Subtitles => {
@@ -3088,7 +3236,13 @@ pub fn PlayerPage(
                     subtitles_enabled.update(|v| *v = !*v);
                 }
                 Action::Fullscreen => toggle_fullscreen(),
-                Action::Mute => toggle_mute(),
+                Action::Mute => {
+                    toggle_mute();
+                    push_feedback(PlayerFeedbackEvent::Volume(
+                        volume.get_untracked(),
+                        is_muted.get_untracked(),
+                    ));
+                }
                 Action::PrevEpisode => {
                     if let Some(fid) = prev_episode_fid.get_untracked() {
                         switch_episode(fid);
@@ -3101,8 +3255,8 @@ pub fn PlayerPage(
                 }
                 Action::Mine => mine_current(),
                 Action::Blur => toggle_blur_subtitles(),
-                Action::Bookmark => bookmark_current_cue(),
-                Action::AutoPause => toggle_auto_pause_at_cue_end(),
+                Action::Bookmark => bookmark_key(),
+                Action::AutoPause => toggle_autopause_key(),
                 Action::Pin => {
                     bump_controls();
                     secondary_pinned.update(|v| *v = !*v);
@@ -3115,6 +3269,13 @@ pub fn PlayerPage(
             if let Some(control) = active_control_to_blur {
                 let _ = control.blur();
             }
+        })
+    };
+
+    // Global window keydown listener (capture phase)
+    if let Some(win) = web_sys::window() {
+        let key_cb = Closure::wrap(Box::new(move |ev: web_sys::KeyboardEvent| {
+            handle_player_key.run(ev);
         }) as Box<dyn FnMut(web_sys::KeyboardEvent)>);
 
         let keyup_cb = Closure::wrap(Box::new(move |ev: web_sys::KeyboardEvent| {
@@ -3266,17 +3427,20 @@ pub fn PlayerPage(
         let Some(info) = stream_info.get_untracked() else {
             return;
         };
+        let is_yt = info.state_label == "YouTube" || info.info_hash.starts_with("yt-");
         let fid = selected_file_id.get_untracked();
         embedded_busy.set(true);
         embedded_status.set(None);
         leptos::task::spawn_local(async move {
             match api::fetch_embedded_subtitles(info.torrent_id, fid, stream_idx).await {
                 Ok(resp) => {
+                    let has_tracks = !resp.available_tracks.is_empty();
                     embedded_list.try_set(resp.available_tracks);
                     if let Some(track) = resp.loaded_track {
                         if as_secondary {
                             embedded_status.try_set(Some(format!(
-                                "Loaded secondary embedded track: {} ({} cues)",
+                                "Loaded secondary {}: {} ({} cues)",
+                                if is_yt { "YouTube subtitle" } else { "embedded track" },
                                 track.label,
                                 track.cues.len()
                             )));
@@ -3285,13 +3449,21 @@ pub fn PlayerPage(
                             send_heartbeat_now();
                         } else {
                             embedded_status.try_set(Some(format!(
-                                "Loaded embedded subtitle track: {} ({} cues)",
+                                "Loaded {}: {} ({} cues)",
+                                if is_yt { "YouTube subtitle" } else { "embedded subtitle track" },
                                 track.label,
                                 track.cues.len()
                             )));
                             subtitle_track.try_set(Some(track));
                             subtitles_enabled.try_set(true);
                             send_heartbeat_now();
+                        }
+                    } else if is_yt {
+                        if !has_tracks {
+                            embedded_status.try_set(Some(
+                                "No subtitles or automatic captions available for this YouTube video."
+                                    .to_string(),
+                            ));
                         }
                     } else {
                         embedded_status.try_set(Some(
@@ -3422,6 +3594,478 @@ pub fn PlayerPage(
         reader.set_onload(Some(onload.as_ref().unchecked_ref()));
         onload.forget();
         let _ = reader.read_as_text(&file);
+    };
+
+    // --- Aikyatchi MediaPlayer reactive state & layout bindings ---
+    let buffered_ranges = RwSignal::new(Vec::<BufferedRange>::new());
+    let hover_time = RwSignal::new(Option::<f64>::None);
+    let thumbnailer = preview::HoverThumbnailer::new();
+    let settings_open = RwSignal::new(false);
+    let pip_active = RwSignal::new(false);
+    let saved_hold_speed = RwSignal::new(Option::<f64>::None);
+
+    let is_offline_or_local = Memo::new(move |_| {
+        stream_info.with(|info| {
+            info.as_ref().is_some_and(|s| {
+                s.state_label == "Offline"
+                    || s.state_label == "Local"
+                    || s.info_hash.starts_with("local:")
+            })
+        })
+    });
+
+    {
+        let thumbnailer_src = thumbnailer.clone();
+        Effect::new(move |_| {
+            let src = stream_url.get();
+            thumbnailer_src.reset_for_src(src);
+        });
+    }
+    {
+        let thumbnailer_hover = thumbnailer.clone();
+        Effect::new(move |_| {
+            let t = hover_time.get();
+            let allow_frame = match t {
+                Some(sec) => {
+                    is_offline_or_local.get()
+                        || buffered_ranges.with(|ranges| preview::is_time_buffered(sec, ranges))
+                }
+                None => false,
+            };
+            thumbnailer_hover.update_hover(t, allow_frame);
+        });
+    }
+
+    let hover_thumb = thumbnailer.active_thumbnail();
+    let timeline_segments = Memo::new(move |_| {
+        let dur = duration.get();
+        let (show_ch, hi_oped) =
+            settings.with(|s| (s.general.show_chapters, s.general.highlight_op_ed));
+        chapters.with(|chs| {
+            detected_skip_segments.with(|skips| {
+                preview::build_timeline_segments(dur, chs, skips, show_ch, hi_oped)
+            })
+        })
+    });
+
+    let timeline_preview = Memo::new(move |_| {
+        let t = hover_time.get()?;
+        let show_ch = settings.with(|s| s.general.show_chapters);
+        let title = chapters.with(|chs| {
+            detected_skip_segments.with(|skips| preview::chapter_at_time(chs, skips, t, show_ch))
+        });
+        let offset = subtitle_offset_ms.get();
+        let caption = subtitle_track
+            .with(|track| preview::subtitle_at_time(track.as_ref(), t, offset));
+        let thumb_url = hover_thumb.get();
+        Some(TimelinePreview {
+            time: t,
+            title,
+            caption,
+            thumbnail_url: thumb_url,
+            thumbnail_alt: Some(format!("Frame at {}", format_player_time(t))),
+        })
+    });
+
+    let bar_layout = Memo::new(move |_| {
+        settings.with(|s| {
+            controls_config::resolve_player_bar_layout(s.general.player_bar_layout.as_ref())
+        })
+    });
+
+    let cue_sidebar_items = Memo::new(move |_| {
+        let offset = subtitle_offset_ms.get();
+        subtitle_track.with(|track| {
+            track
+                .as_ref()
+                .map(|t| {
+                    t.cues
+                        .iter()
+                        .map(|cue| {
+                            let start_sec = cue_media_time(cue.start_ms, offset) as f64 / 1000.0;
+                            let end_sec = cue_media_time(cue.end_ms, offset) as f64 / 1000.0;
+                            let mut item = PlayerCueItem::new(
+                                cue.index.to_string(),
+                                start_sec,
+                                cue.text.clone(),
+                            )
+                            .with_end(end_sec);
+                            if let Some(speaker) = cue.speaker.as_ref().filter(|s| !s.trim().is_empty()) {
+                                item = item.with_secondary_text(speaker.clone());
+                            }
+                            item
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        })
+    });
+
+    let active_cue_key = Memo::new(move |_| follow_cue_index.get().map(|idx| idx.to_string()));
+    let cue_row_actions: Signal<Vec<PlayerCueAction>> = Signal::derive(|| {
+        vec![
+            PlayerCueAction::new("bookmark", "Bookmark this cue")
+                .with_icon(|| view! { <IconBookmark size=13 /> }.into_any()),
+            PlayerCueAction::new("sync", "Sync subtitle offset to current time")
+                .with_icon(|| view! { <IconRefreshCw size=13 /> }.into_any()),
+            PlayerCueAction::new("mine", "Update last Anki card from this cue")
+                .with_icon(|| view! { <IconSparkles size=13 /> }.into_any()),
+        ]
+    });
+
+    let first_shortcut = move |action: Action| -> Option<String> {
+        settings.with_untracked(|s| action.keys(&s.binds).into_iter().next())
+    };
+
+    let settings_toggles = Memo::new(move |_| {
+        let popover_ids = bar_layout.with(|l| l.settings.clone());
+        let mut out = Vec::new();
+        for id in popover_ids {
+            match id.as_str() {
+                "subtitles" => out.push(PlayerSettingToggle::new(
+                    "subtitles",
+                    "Subtitles",
+                    subtitles_enabled.get(),
+                )),
+                "secondary-sub" => out.push(PlayerSettingToggle::new(
+                    "secondary-sub",
+                    "Secondary subtitles",
+                    show_secondary_sub.get(),
+                )),
+                "blur-sub" => out.push(PlayerSettingToggle::new(
+                    "blur-sub",
+                    "Blur subtitles",
+                    settings.with(|s| s.subtitles.blur_subtitles),
+                )),
+                "loop-cue" => out.push(PlayerSettingToggle::new(
+                    "loop-cue",
+                    "Loop current cue",
+                    loop_cue.get().is_some(),
+                )),
+                "auto-pause" => out.push(PlayerSettingToggle::new(
+                    "auto-pause",
+                    "Auto-pause at cue end",
+                    settings.with(|s| s.general.auto_pause_at_cue_end),
+                )),
+                "transcript" => out.push(PlayerSettingToggle::new(
+                    "transcript",
+                    "Transcript sidebar",
+                    show_transcript.get(),
+                )),
+                "pip" => out.push(PlayerSettingToggle::new(
+                    "pip",
+                    "Picture-in-Picture",
+                    pip_active.get(),
+                )),
+                _ => {}
+            }
+        }
+        out
+    });
+
+    let settings_actions = Memo::new(move |_| {
+        let popover_ids = bar_layout.with(|l| l.settings.clone());
+        let mut out = Vec::new();
+        for id in popover_ids {
+            match id.as_str() {
+                "replay-cue" => out.push(PlayerSettingAction::new("replay-cue", "Replay cue")),
+                "prev-cue" => out.push(PlayerSettingAction::new("prev-cue", "Previous cue")),
+                "next-cue" => out.push(PlayerSettingAction::new("next-cue", "Next cue")),
+                "bookmark" => out.push(PlayerSettingAction::new("bookmark", "Bookmark cue")),
+                "mine" => out.push(PlayerSettingAction::new("mine", "Update last card")),
+                "prev-ep" => out.push(PlayerSettingAction::new("prev-ep", "Previous episode")),
+                "next-ep" => out.push(PlayerSettingAction::new("next-ep", "Next episode")),
+                _ => {}
+            }
+        }
+        out
+    });
+
+    let toggle_autopause_bar = toggle_auto_pause_at_cue_end.clone();
+    let toggle_autopause_popover = toggle_auto_pause_at_cue_end.clone();
+    let bookmark_bar = bookmark_current_cue.clone();
+    let bookmark_popover = bookmark_current_cue.clone();
+
+    let render_bar_item = move |id: &str| -> AnyView {
+        match id {
+            "play" => {
+                let sc = first_shortcut(Action::Play);
+                view! {
+                    <PlayerControlButton
+                        label=Signal::derive(move || {
+                            if is_playing.get() { "Pause".to_string() } else { "Play".to_string() }
+                        })
+                        shortcut=sc.unwrap_or_else(|| "Space".to_string())
+                        priority=PlayerControlPriority::Primary
+                        icon=move || {
+                            if is_playing.get() {
+                                view! { <IconPause size=16 /> }.into_any()
+                            } else {
+                                view! { <IconPlay size=16 /> }.into_any()
+                            }
+                        }
+                        on_press=Callback::new(move |_| toggle_play())
+                    />
+                }
+                .into_any()
+            }
+            "prev-ep" => {
+                let sc = first_shortcut(Action::PrevEpisode).unwrap_or_default();
+                view! {
+                    <PlayerControlButton
+                        label="Previous episode"
+                        shortcut=sc
+                        priority=PlayerControlPriority::Secondary
+                        disabled=Signal::derive(move || prev_episode_fid.get().is_none())
+                        icon=|| view! { <IconSkipBack size=15 /> }.into_any()
+                        on_press=Callback::new(move |_| {
+                            if let Some(fid) = prev_episode_fid.get_untracked() {
+                                switch_episode(fid);
+                            }
+                        })
+                    />
+                }
+                .into_any()
+            }
+            "next-ep" => {
+                let sc = first_shortcut(Action::NextEpisode).unwrap_or_default();
+                view! {
+                    <PlayerControlButton
+                        label="Next episode"
+                        shortcut=sc
+                        priority=PlayerControlPriority::Secondary
+                        disabled=Signal::derive(move || next_episode_fid.get().is_none())
+                        icon=|| view! { <IconSkipForward size=15 /> }.into_any()
+                        on_press=Callback::new(move |_| {
+                            if let Some(fid) = next_episode_fid.get_untracked() {
+                                switch_episode(fid);
+                            }
+                        })
+                    />
+                }
+                .into_any()
+            }
+            "volume" => {
+                let sc = first_shortcut(Action::Mute).unwrap_or_else(|| "M".to_string());
+                view! {
+                    <PlayerVolumeControl
+                        volume=volume
+                        muted=is_muted
+                        shortcut=sc
+                        on_volume_change=Callback::new(move |val: f64| {
+                            volume.set(val);
+                            if let Some(v) = video_ref.get_untracked() {
+                                v.set_volume(val);
+                                let muted = val <= 0.001;
+                                v.set_muted(muted);
+                                is_muted.set(muted);
+                            }
+                        })
+                        on_mute_toggle=Callback::new(move |_| toggle_mute())
+                    />
+                }
+                .into_any()
+            }
+            "time" => view! {
+                <PlayerTimeDisplay current_time=current_time duration=duration />
+            }
+            .into_any(),
+            "mine" => {
+                let sc = first_shortcut(Action::Mine).unwrap_or_default();
+                view! {
+                    <PlayerActionButton
+                        label="Update last card"
+                        shortcut=sc
+                        state=mining_action_state
+                        priority=PlayerControlPriority::Primary
+                        icon=|| view! { <IconSparkles size=15 /> }.into_any()
+                        on_press=Callback::new(move |_| mine_current())
+                    />
+                }
+                .into_any()
+            }
+            "bookmark" => {
+                let sc = first_shortcut(Action::Bookmark).unwrap_or_default();
+                let bm = bookmark_bar.clone();
+                view! {
+                    <PlayerControlButton
+                        label="Bookmark cue"
+                        shortcut=sc
+                        active=is_current_cue_bookmarked
+                        disabled=Signal::derive(move || subtitle_track.get().is_none())
+                        priority=PlayerControlPriority::Secondary
+                        icon=move || view! { <IconBookmark size=15 filled=is_current_cue_bookmarked /> }.into_any()
+                        on_press=Callback::new(move |_| bm())
+                    />
+                }
+                .into_any()
+            }
+            "subtitles" => {
+                let sc = first_shortcut(Action::Subtitles).unwrap_or_default();
+                view! {
+                    <PlayerControlButton
+                        label="Subtitles"
+                        shortcut=sc
+                        active=subtitles_enabled
+                        priority=PlayerControlPriority::Primary
+                        icon=|| view! { <IconCaptions size=15 /> }.into_any()
+                        on_press=Callback::new(move |_| subtitles_enabled.update(|v| *v = !*v))
+                    />
+                }
+                .into_any()
+            }
+            "transcript" => view! {
+                <PlayerControlButton
+                    label="Transcript"
+                    active=show_transcript
+                    priority=PlayerControlPriority::Primary
+                    icon=|| view! { <IconList size=15 /> }.into_any()
+                    on_press=Callback::new(move |_| show_transcript.update(|v| *v = !*v))
+                />
+            }
+            .into_any(),
+            "pip" => view! {
+                <PlayerControlButton
+                    label="Picture-in-Picture"
+                    active=pip_active
+                    priority=PlayerControlPriority::Secondary
+                    icon=|| view! { <IconPictureInPicture size=15 /> }.into_any()
+                    on_press=Callback::new(move |_| pip_active.update(|v| *v = !*v))
+                />
+            }
+            .into_any(),
+            "fullscreen" => {
+                let sc = first_shortcut(Action::Fullscreen).unwrap_or_else(|| "F".to_string());
+                view! {
+                    <PlayerControlButton
+                        label=Signal::derive(move || {
+                            if is_fullscreen.get() { "Exit fullscreen".to_string() } else { "Fullscreen".to_string() }
+                        })
+                        shortcut=sc
+                        active=is_fullscreen
+                        priority=PlayerControlPriority::Primary
+                        icon=move || {
+                            if is_fullscreen.get() {
+                                view! { <IconMinimize size=15 /> }.into_any()
+                            } else {
+                                view! { <IconMaximize size=15 /> }.into_any()
+                            }
+                        }
+                        on_press=Callback::new(move |_| toggle_fullscreen())
+                    />
+                }
+                .into_any()
+            }
+            "replay-cue" => {
+                let sc = first_shortcut(Action::Replay).unwrap_or_default();
+                view! {
+                    <PlayerControlButton
+                        label="Replay cue"
+                        shortcut=sc
+                        disabled=Signal::derive(move || subtitle_track.get().is_none())
+                        priority=PlayerControlPriority::Secondary
+                        icon=|| view! { <IconRotateCcw size=15 /> }.into_any()
+                        on_press=Callback::new(move |_| replay_previous_cue())
+                    />
+                }
+                .into_any()
+            }
+            "loop-cue" => {
+                let sc = first_shortcut(Action::Loop).unwrap_or_default();
+                view! {
+                    <PlayerControlButton
+                        label="Loop cue"
+                        shortcut=sc
+                        active=Signal::derive(move || loop_cue.get().is_some())
+                        disabled=Signal::derive(move || subtitle_track.get().is_none())
+                        priority=PlayerControlPriority::Secondary
+                        icon=|| view! { <IconRepeat size=15 /> }.into_any()
+                        on_press=Callback::new(move |_| toggle_loop_cue())
+                    />
+                }
+                .into_any()
+            }
+            "auto-pause" => {
+                let sc = first_shortcut(Action::AutoPause).unwrap_or_default();
+                let ap = toggle_autopause_bar.clone();
+                view! {
+                    <PlayerControlButton
+                        label="Auto-pause at cue end"
+                        shortcut=sc
+                        active=Signal::derive(move || settings.with(|s| s.general.auto_pause_at_cue_end))
+                        disabled=Signal::derive(move || subtitle_track.get().is_none())
+                        priority=PlayerControlPriority::Secondary
+                        icon=|| view! { <IconStepForward size=15 /> }.into_any()
+                        on_press=Callback::new(move |_| ap())
+                    />
+                }
+                .into_any()
+            }
+            "secondary-sub" => {
+                let sc = first_shortcut(Action::Pin).unwrap_or_default();
+                view! {
+                    <PlayerControlButton
+                        label="Secondary subtitles"
+                        shortcut=sc
+                        active=show_secondary_sub
+                        disabled=Signal::derive(move || secondary_subtitle_track.get().is_none())
+                        priority=PlayerControlPriority::Secondary
+                        icon=|| view! { <IconLanguages size=15 /> }.into_any()
+                        on_press=Callback::new(move |_| secondary_pinned.update(|v| *v = !*v))
+                    />
+                }
+                .into_any()
+            }
+            "blur-sub" => {
+                let sc = first_shortcut(Action::Blur).unwrap_or_default();
+                view! {
+                    <PlayerControlButton
+                        label="Blur subtitles"
+                        shortcut=sc
+                        active=Signal::derive(move || settings.with(|s| s.subtitles.blur_subtitles))
+                        priority=PlayerControlPriority::Secondary
+                        icon=move || {
+                            if settings.with(|s| s.subtitles.blur_subtitles) {
+                                view! { <IconEyeOff size=15 /> }.into_any()
+                            } else {
+                                view! { <IconEye size=15 /> }.into_any()
+                            }
+                        }
+                        on_press=Callback::new(move |_| toggle_blur_subtitles())
+                    />
+                }
+                .into_any()
+            }
+            "prev-cue" => {
+                let sc = first_shortcut(Action::PrevCue).unwrap_or_default();
+                view! {
+                    <PlayerControlButton
+                        label="Previous cue"
+                        shortcut=sc
+                        disabled=Signal::derive(move || subtitle_track.get().is_none())
+                        priority=PlayerControlPriority::Secondary
+                        icon=|| view! { <IconChevronLeft size=15 /> }.into_any()
+                        on_press=Callback::new(move |_| jump_cue(-1))
+                    />
+                }
+                .into_any()
+            }
+            "next-cue" => {
+                let sc = first_shortcut(Action::NextCue).unwrap_or_default();
+                view! {
+                    <PlayerControlButton
+                        label="Next cue"
+                        shortcut=sc
+                        disabled=Signal::derive(move || subtitle_track.get().is_none())
+                        priority=PlayerControlPriority::Secondary
+                        icon=|| view! { <IconChevronRight size=15 /> }.into_any()
+                        on_press=Callback::new(move |_| jump_cue(1))
+                    />
+                }
+                .into_any()
+            }
+            _ => ().into_any(),
+        }
     };
 
     view! {
@@ -3679,216 +4323,105 @@ pub fn PlayerPage(
                     </div>
                 </Section>
 
-                <div class="player-layout">
-                    <div
-                        class=move || {
-                            if controls_visible.get() {
-                                "miiru-player-stage"
-                            } else {
-                                "miiru-player-stage controls-hidden"
-                            }
-                        }
-                        style=move || {
-                            let clearance = if controls_visible.get() { 76 } else { 10 };
-                            format!("--controls-clearance: {clearance}px;")
-                        }
-                        node_ref=stage_ref
-                        tabindex="0"
-                        on:mousemove=move |_| bump_controls()
-                        on:mousedown=move |_| bump_controls()
-                    >
-                        <video
-                            class="miiru-video"
-                            node_ref=video_ref
-                            src=move || stream_url.get()
-                            preload="metadata"
-                            autoplay=true
-                            on:click=move |_| toggle_play()
-                            on:loadedmetadata=move |_| {
-                                if let Some(Some(v)) = video_ref.try_get_untracked() {
-                                    let dur = v.duration();
-                                    if dur.is_finite() && dur > 0.0 {
-                                        duration.try_set(dur);
-                                    }
-                                    let rate = settings.get_untracked().general.default_playback_rate;
-                                    let cur_rate = playback_rate.try_get_untracked().unwrap_or(rate);
-                                    v.set_playback_rate(cur_rate);
-                                    if let Some(Some(seek_pos)) = pending_seek.try_get_untracked() {
-                                        v.set_current_time(seek_pos);
-                                        current_time.try_set(seek_pos);
-                                        pending_seek.try_set(None);
-                                    }
-                                    if should_autoplay.try_get_untracked() == Some(true) && v.paused() {
-                                        let _ = v.play();
+                <PlayerLayout
+                    sidebar_open=show_transcript
+                    sidebar=move || view! {
+                        <PlayerCueSidebar
+                            title="Subtitle Cues"
+                            open=show_transcript
+                            cues=cue_sidebar_items
+                            active_key=active_cue_key
+                            row_actions=cue_row_actions
+                            empty_message="No subtitle track loaded yet. Pick one from the Subtitle Manager below."
+                            on_select=Callback::new(move |cue: PlayerCueItem| {
+                                seek_to(cue.start);
+                            })
+                            on_row_action=Callback::new(move |(cue_key, act_key): (String, String)| {
+                                let Ok(cue_idx) = cue_key.parse::<usize>() else {
+                                    return;
+                                };
+                                let found = subtitle_track.with_untracked(|track| {
+                                    track.as_ref().and_then(|t| t.cues.iter().find(|c| c.index == cue_idx).cloned())
+                                });
+                                if let Some(cue) = found {
+                                    match act_key.as_str() {
+                                        "bookmark" => bookmark_cue(cue, None),
+                                        "sync" => sync_cue_to_current_time(cue.start_ms),
+                                        "mine" => mine_cue(cue, None, None, false),
+                                        _ => {}
                                     }
                                 }
-                            }
-                            on:timeupdate=move |_| {
-                                observe.run(ObservationEvent::Time);
-                                let _ = enforce_loop_and_silence_ff_cb.try_run(());
-                            }
-                            on:playing=move |_| { normalize_audio.run(()); observe.run(ObservationEvent::Playing); record_playback.run(PlaybackEvent::Playing); }
-                            on:seeking=move |_| { observe.run(ObservationEvent::Seeking); record_playback.run(PlaybackEvent::Waiting); }
-                            on:seeked=move |_| { observe.run(ObservationEvent::Seeked); record_playback.run(PlaybackEvent::Playing); }
-                            on:emptied=move |_| { observe.run(ObservationEvent::Reset); record_playback.run(PlaybackEvent::Finished); }
-                            on:play=move |_| {
-                                record_playback.run(PlaybackEvent::Resuming);
-                                is_playing.try_set(true);
-                                is_buffering.try_set(false);
-                                should_autoplay.try_set(false);
-                                episode_ended.try_set(false);
-                                bump_controls();
-                                send_heartbeat_now();
-                            }
-                            on:pause=move |_| {
-                                observe.run(ObservationEvent::Pause);
-                                record_playback.run(PlaybackEvent::Pausing);
-                                is_playing.try_set(false);
-                                controls_visible.try_set(true);
-                                send_heartbeat_now();
-                            }
-                            on:ended=move |_| {
-                                observe.run(ObservationEvent::Ended);
-                                record_playback.run(PlaybackEvent::Finished);
-                                is_playing.try_set(false);
-                                should_autoplay.try_set(false);
-                                controls_visible.try_set(true);
-                                episode_ended.try_set(true);
-                                send_heartbeat_now();
-                            }
-                            on:ratechange=move |_| observe.run(ObservationEvent::Rate)
-                            on:waiting=move |_| {
-                                observe.run(ObservationEvent::Waiting);
-                                record_playback.run(PlaybackEvent::Waiting);
-                                is_buffering.try_set(true);
-                            }
-                            on:canplay=move |_| {
-                                is_buffering.try_set(false);
-                                if should_autoplay.try_get_untracked() == Some(true) {
-                                    if let Some(Some(v)) = video_ref.try_get_untracked() {
-                                        if v.paused() {
-                                            let _ = v.play();
-                                        }
-                                    }
-                                }
-                            }
-                            on:error=move |_| {
-                                record_playback.run(PlaybackEvent::Finished);
-                                video_error.try_set(Some(
-                                    "Browser could not decode this video container/codec directly (for example HEVC or non-MP4 audio in Firefox/Chrome), or the torrent stream timed out. Check codec compatibility or try another release.".to_string(),
-                                ));
-                            }
+                            })
+                            on_close=Callback::new(move |_| show_transcript.set(false))
                         />
-
-                        <Show when=move || is_buffering.get()>
-                            <div class="player-buffering-badge">"Buffering"</div>
-                        </Show>
-
-                        <div role="status" aria-live="polite">
-                            {move || {
-                                let status = if mining_busy.get() {
-                                    Some(("mining-toast", "Syncing…".to_string()))
-                                } else {
-                                    mining_status.get().map(|(ok, message)| {
-                                        let class = if ok {
-                                            "mining-toast"
-                                        } else {
-                                            "mining-toast mining-toast-error"
-                                        };
-                                        (class, message)
-                                    })
-                                };
-                                status.map(|(class, message)| view! { <span class=class>{message}</span> })
-                            }}
-                        </div>
-
-                        <Show when=move || loop_cue.get().is_some()>
-                            <button
-                                type="button"
-                                class="loop-badge"
-                                title=move || format!("{} · {}", key_hint(Action::Loop), key_hint(Action::Play))
-                                on:click=move |ev| {
-                                    ev.stop_propagation();
-                                    loop_cue.set(None);
-                                }
-                            >
-                                <IconRepeat size=12 />
-                                <span>"Loop"</span>
-                            </button>
-                        </Show>
-
-                        <PlayerNotice notices=notices />
-                        {move || {
-                            auto_ff_rate.get().map(|rate| view! {
-                                <div class="silence-ff-badge" title="Automatic fast-forward speed">
-                                    {format_speed_pill(rate)}
-                                </div>
-                            })
-                        }}
-
-                        {move || {
-                            active_skip_overlay.get().map(|(kind, target_ms, is_fallback)| {
-                                let label = match kind {
-                                    SkipKind::Opening => "Skip OP",
-                                    SkipKind::Ending => {
-                                        if is_fallback && next_episode_fid.get().is_some() {
-                                            "Next Ep"
-                                        } else {
-                                            "Skip ED"
-                                        }
-                                    }
-                                };
-                                view! {
-                                    <div
-                                        class="skip-segment-overlay"
-                                        on:click=move |ev| ev.stop_propagation()
-                                    >
-                                        <Button
-                                            variant=ButtonVariant::Primary
-                                            size=ButtonSize::Small
-                                            on_press=Callback::new(move |_| {
-                                                if matches!(kind, SkipKind::Ending) && is_fallback
-                                                    && let Some(next_fid) = next_episode_fid.get_untracked()
-                                                {
-                                                    switch_episode(next_fid);
-                                                    return;
-                                                }
-                                                seek_to(target_ms as f64 / 1000.0);
-                                                match kind {
-                                                    SkipKind::Opening => dismissed_op_skip.set(true),
-                                                    SkipKind::Ending => dismissed_ed_skip.set(true),
-                                                }
-                                            })
-                                        >
-                                            <IconSkipForward size=12 />
-                                            <span>{label}</span>
-                                        </Button>
-                                        <Button
-                                            variant=ButtonVariant::Ghost
-                                            size=ButtonSize::Small
-                                            class="skip-segment-dismiss"
-                                            accessible_label="Dismiss skip button"
-                                            on_press=Callback::new(move |_| match kind {
-                                                SkipKind::Opening => dismissed_op_skip.set(true),
-                                                SkipKind::Ending => dismissed_ed_skip.set(true),
-                                            })
-                                        >
-                                            "×"
-                                        </Button>
-                                    </div>
-                                }
-                            })
-                        }}
-
+                    }
+                >
+                <MediaPlayer
+                    label="Miiru video player"
+                    controls_visible=controls_visible
+                    auto_hide_ms={
+                        let general = settings.get_untracked().general;
+                        if general.auto_hide_controls {
+                            general.controls_hide_timeout_sec.max(1) * 1000
+                        } else {
+                            0
+                        }
+                    }
+                    frameless_dock=Signal::derive(move || settings.with(|s| s.general.transparent_control_bar))
+                    fullscreen=is_fullscreen
+                    on_fullscreen_change=Callback::new(move |active| {
+                        is_fullscreen.set(active);
+                    })
+                    pip=pip_active
+                    on_pip_change=Callback::new(move |active| {
+                        pip_active.set(active);
+                    })
+                    on_key_down=Callback::new(move |ev: web_sys::KeyboardEvent| {
+                        let in_pip = ev
+                            .target()
+                            .and_then(|t| t.dyn_into::<web_sys::Node>().ok())
+                            .and_then(|n| n.owner_document())
+                            .is_some_and(|owner| {
+                                web_sys::window()
+                                    .and_then(|w| w.document())
+                                    .is_some_and(|main_doc| owner != main_doc)
+                            });
+                        if in_pip {
+                            handle_player_key.run(ev);
+                        }
+                    })
+                    seek_step=settings.get_untracked().general.step_seconds
+                    hold_speed=2.0
+                    on_surface_click=Callback::new(move |_| {
+                        toggle_play();
+                    })
+                    on_surface_seek=Callback::new(move |delta: f64| {
+                        seek_by(delta);
+                    })
+                    on_hold_speed=Callback::new(move |active| {
+                        if active {
+                            if saved_hold_speed.get_untracked().is_none() {
+                                saved_hold_speed.set(Some(playback_rate.get_untracked()));
+                            }
+                            playback_rate.set(2.0);
+                            if let Some(Some(v)) = video_ref.try_get_untracked() {
+                                v.set_playback_rate(2.0);
+                            }
+                        } else if let Some(prev) = saved_hold_speed.get_untracked() {
+                            saved_hold_speed.set(None);
+                            playback_rate.set(prev);
+                            if let Some(Some(v)) = video_ref.try_get_untracked() {
+                                v.set_playback_rate(prev);
+                            }
+                        }
+                    })
+                    subtitles=move || view! {
                         <Show when=move || !active_cues.get().is_empty() || !active_secondary_cues.get().is_empty()>
                             <div
-                                class="miiru-subtitle-overlay"
+                                class="miiru-subtitle-lines"
                                 style=move || {
                                     let sub_cfg = settings.get().subtitles;
-                                    format!(
-                                        "bottom: calc(var(--controls-clearance, 76px) + {}px);",
-                                        sub_cfg.bottom_offset_px
-                                    )
+                                    format!("padding-bottom: {}px;", sub_cfg.bottom_offset_px)
                                 }
                                 on:mouseenter=move |_| {
                                     is_hovering_subtitles.try_set(true);
@@ -3958,11 +4491,70 @@ pub fn PlayerPage(
                                 />
                             </div>
                         </Show>
-
+                    }
+                    feedback=move || view! { <PlayerFeedback state=feedback_state /> }
+                    notification=move || view! {
+                        <PlayerNotification
+                            state=Signal::derive(move || {
+                                notification_state.get().or_else(|| notices.notification_state())
+                            })
+                            on_dismiss=Callback::new(move |_| {
+                                if notification_state.get_untracked().is_some() {
+                                    notification_state.set(None);
+                                } else {
+                                    notices.clear();
+                                }
+                            })
+                            on_action=Callback::new(move |key: String| {
+                                if key == "notice-action" {
+                                    notices.trigger_action();
+                                }
+                            })
+                        />
+                    }
+                    action_pill=move || view! {
+                        <PlayerActionPill
+                            label=Signal::derive(move || {
+                                match active_skip_overlay.get() {
+                                    Some((SkipKind::Opening, _, _)) => "Skip OP".to_string(),
+                                    Some((SkipKind::Ending, _, true)) if next_episode_fid.get().is_some() => "Next Episode".to_string(),
+                                    Some((SkipKind::Ending, _, _)) => "Skip ED".to_string(),
+                                    None => String::new(),
+                                }
+                            })
+                            detail=Signal::derive(move || {
+                                active_skip_overlay.get().and_then(|(kind, target_ms, is_fallback)| {
+                                    if matches!(kind, SkipKind::Ending) && is_fallback && next_episode_fid.get().is_some() {
+                                        None
+                                    } else {
+                                        Some(format_player_time(target_ms as f64 / 1000.0))
+                                    }
+                                })
+                            })
+                            visible=Signal::derive(move || active_skip_overlay.get().is_some())
+                            icon=|| view! { <IconSkipForward size=14 /> }.into_any()
+                            on_press=Callback::new(move |_| {
+                                if let Some((kind, target_ms, is_fallback)) = active_skip_overlay.get_untracked() {
+                                    if matches!(kind, SkipKind::Ending) && is_fallback
+                                        && let Some(next_fid) = next_episode_fid.get_untracked()
+                                    {
+                                        switch_episode(next_fid);
+                                        return;
+                                    }
+                                    seek_to(target_ms as f64 / 1000.0);
+                                    match kind {
+                                        SkipKind::Opening => dismissed_op_skip.set(true),
+                                        SkipKind::Ending => dismissed_ed_skip.set(true),
+                                    }
+                                }
+                            })
+                        />
+                    }
+                    modal=move || view! {
                         <Show when=move || episode_ended.get()>
                             <div
                                 class="episode-end-overlay"
-                                on:click=move |ev| ev.stop_propagation()
+                                on:click:capture=move |ev| ev.stop_propagation()
                             >
                                 <div class="episode-end-card">
                                     <Section>
@@ -4077,569 +4669,256 @@ pub fn PlayerPage(
                                 </div>
                             </div>
                         </Show>
+                    }
+                    controls=move || {
+                        let toggle_ap_pop = toggle_autopause_popover.clone();
+                        let bm_pop = bookmark_popover.clone();
+                        view! {
+                            <PlayerTimeline
+                                current_time=current_time
+                                duration=duration
+                                segments=timeline_segments
+                                buffered=buffered_ranges
+                                buffering=is_buffering
+                                preview=timeline_preview
+                                on_seek=Callback::new(move |time| {
+                                    seek_to(time);
+                                })
+                                on_hover=Callback::new(move |time| {
+                                    hover_time.set(time);
+                                })
+                            />
 
-                        <div
-                            class="miiru-controls"
-                            on:mouseenter=move |_| {
-                                is_hovering_controls.try_set(true);
-                                bump_controls();
-                            }
-                            on:mouseleave=move |_| {
-                                is_hovering_controls.try_set(false);
-                                bump_controls();
-                            }
-                        >
-                            <div class="scrubber-row">
-                                <input
-                                    class="miiru-scrubber"
-                                    type="range"
-                                    aria-label="Playback position"
-                                    min="0"
-                                    max=move || {
-                                        let d = duration.get();
-                                        if d > 0.0 { d } else { 100.0 }
-                                    }
-                                    step="0.1"
-                                    prop:value=move || current_time.get()
-                                    style=move || {
-                                        let d = duration.get();
-                                        let pct = if d > 0.0 {
-                                            (current_time.get() / d * 100.0).clamp(0.0, 100.0)
-                                        } else {
-                                            0.0
-                                        };
-                                        format!("--progress-pct: {pct:.2}%;")
-                                    }
-                                    on:input=move |ev| {
-                                        if let Ok(val) = event_target_value(&ev).parse::<f64>() {
-                                            seek_to(val);
-                                        }
-                                    }
-                                />
-                                {move || {
-                                    let dur_sec = duration.get();
-                                    let total = dur_sec * 1000.0;
-                                    let (show_chapters, highlight) = settings.with(|s| (s.general.show_chapters, s.general.highlight_op_ed));
-                                    let ranges = if total > 0.0 && highlight {
-                                        detected_skip_segments.get().into_iter().map(|seg| {
-                                            let left = (seg.start_ms as f64 / total * 100.0).clamp(0.0, 100.0);
-                                            let width = (seg.end_ms as f64 / total * 100.0 - left).clamp(0.0, 100.0 - left);
-                                            let label = match seg.kind { SkipKind::Opening => "Opening", SkipKind::Ending => "Ending" };
-                                            view! { <span class="timeline-range" title=label style=format!("left:{left}%;width:{width}%;")></span> }
-                                        }).collect_view()
-                                    } else { Vec::new() };
-                                    let ticks = if total > 0.0 && show_chapters {
-                                        chapters.get().into_iter().map(|chapter| {
-                                            let start = chapter.start_ms as f64 / 1000.0;
-                                            let position = (chapter.start_ms as f64 / total * 100.0).clamp(0.0, 100.0);
-                                            let title = format!("{} · {}", chapter.title, format_duration_sec(start));
-                                            view! { <button type="button" class="timeline-chapter"
-                                                style=format!("left:{position}%;") title=title.clone() aria-label=title
-                                                on:click=move |_| seek_to(start)></button> }
-                                        }).collect_view()
-                                    } else { Vec::new() };
-                                    let (raw_cfg_cid, self_cid) = settings.with_untracked(|s| {
-                                        let raw = s.atsumaru.client_id.trim().to_string();
-                                        let eff = api::effective_atsumaru_client_id(&raw);
-                                        (raw, eff)
-                                    });
-                                    let effective_dur_sec = if dur_sec > 0.0 { dur_sec } else { 1440.0 };
-                                    let peer_pins = wt_participants.get().into_iter().filter_map(|peer| {
-                                        if peer.client_id == self_cid
-                                            || (!raw_cfg_cid.is_empty()
-                                                && (peer.client_id == raw_cfg_cid
-                                                    || peer.client_id.starts_with(&format!("{raw_cfg_cid}-"))))
-                                        {
-                                            return None;
-                                        }
-                                        let peer_pos = peer.position_sec.clamp(0.0, effective_dur_sec);
-                                        let left = (peer_pos / effective_dur_sec * 100.0).clamp(0.0, 100.0);
-                                        let status_word = if peer.is_playing { "Playing" } else { "Paused" };
-                                        let title = format!(
-                                            "Jump to {} ({} · {})",
-                                            peer.display_name,
-                                            format_duration_sec(peer_pos),
-                                            status_word
-                                        );
-                                        let dot_cls = if peer.is_playing {
-                                            "timeline-user-dot"
-                                        } else {
-                                            "timeline-user-dot is-paused"
-                                        };
-                                        let short_name = peer.display_name.clone();
-                                        Some(view! {
-                                            <button
-                                                type="button"
-                                                class="timeline-user-marker"
-                                                style=format!("left:{left:.2}%;")
-                                                title=title.clone()
-                                                aria-label=title
-                                                on:click=move |ev| {
-                                                    ev.stop_propagation();
-                                                    seek_to(peer_pos);
-                                                }
-                                            >
-                                                <span class="timeline-user-tag">{short_name}</span>
-                                                <span class=dot_cls></span>
-                                            </button>
-                                        })
-                                    }).collect_view();
-                                    if ranges.is_empty() && ticks.is_empty() && peer_pins.is_empty() {
-                                        return None;
-                                    }
-                                    Some(view! { <div class="timeline-markers">{ranges}{ticks}{peer_pins}</div> })
-                                }}
-                            </div>
-
-                            <div class="controls-row">
-                                <div class="controls-left">
-                                    <button
-                                        class="ctrl-btn ctrl-icon"
-                                        type="button"
-                                        title=move || key_hint(Action::Play)
-                                        on:click=move |_| toggle_play()
-                                    >
-                                        <Show
-                                            when=move || is_playing.get()
-                                            fallback=move || view! { <IconPlay size=16 /> }
-                                        >
-                                            <IconPause size=16 />
-                                        </Show>
-                                    </button>
-
-                                    <button
-                                        class="ctrl-btn ctrl-icon"
-                                        type="button"
-                                        title=move || key_hint(Action::PrevEpisode)
-                                        disabled=move || prev_episode_fid.get().is_none()
-                                        on:click=move |_| {
-                                            bump_controls();
-                                            if let Some(fid) = prev_episode_fid.get_untracked() {
-                                                switch_episode(fid);
-                                            }
-                                        }
-                                    >
-                                        <IconSkipBack size=15 />
-                                    </button>
-                                    <button
-                                        class="ctrl-btn ctrl-icon"
-                                        type="button"
-                                        title=move || key_hint(Action::NextEpisode)
-                                        disabled=move || next_episode_fid.get().is_none()
-                                        on:click=move |_| {
-                                            bump_controls();
-                                            if let Some(fid) = next_episode_fid.get_untracked() {
-                                                switch_episode(fid);
-                                            }
-                                        }
-                                    >
-                                        <IconSkipForward size=15 />
-                                    </button>
-
-                                    <button
-                                        class="ctrl-btn ctrl-icon"
-                                        type="button"
-                                        title=move || key_hint(Action::Replay)
-                                        disabled=move || subtitle_track.get().is_none()
-                                        on:click=move |_| replay_previous_cue()
-                                    >
-                                        <IconRotateCcw size=15 />
-                                    </button>
-
-                                    <button
-                                        class=move || if loop_cue.get().is_some() { "ctrl-btn ctrl-icon ctrl-active" } else { "ctrl-btn ctrl-icon" }
-                                        type="button"
-                                        title=move || format!("{} · {}", key_hint(Action::Loop), key_hint(Action::Play))
-                                        disabled=move || subtitle_track.get().is_none()
-                                        on:click=move |_| toggle_loop_cue()
-                                    >
-                                        <IconRepeat size=15 />
-                                    </button>
-
-                                    {
-                                        let toggle_autopause_click = toggle_auto_pause_at_cue_end.clone();
-                                        view! {
-                                            <button
-                                                class=move || if settings.get().general.auto_pause_at_cue_end { "ctrl-btn ctrl-icon ctrl-active" } else { "ctrl-btn ctrl-icon" }
-                                                type="button"
-                                                title=move || key_hint(Action::AutoPause)
-                                                disabled=move || subtitle_track.get().is_none()
-                                                on:click=move |_| toggle_autopause_click()
-                                            >
-                                                <IconStepForward size=15 />
-                                            </button>
-                                        }
-                                    }
-
-                                    <Show when=move || settings.get().general.show_seek_buttons>
-                                        <button
-                                            class="ctrl-btn ctrl-icon"
-                                            type="button"
-                                            title=move || key_hint(Action::RewindTen)
-                                            on:click=move |_| seek_by(-10.0)
-                                        >
-                                            <IconRotateCcw size=15 />
-                                        </button>
-                                        <button
-                                            class="ctrl-btn ctrl-icon"
-                                            type="button"
-                                            title=move || key_hint(Action::Rewind)
-                                            on:click=move |_| {
-                                                let s = settings.get_untracked().general.step_seconds;
-                                                seek_by(-s);
-                                            }
-                                        >
-                                            <IconRotateCcw size=14 />
-                                        </button>
-                                        <button
-                                            class="ctrl-btn ctrl-icon"
-                                            type="button"
-                                            title=move || key_hint(Action::Forward)
-                                            on:click=move |_| {
-                                                let s = settings.get_untracked().general.step_seconds;
-                                                seek_by(s);
-                                            }
-                                        >
-                                            <IconRotateCw size=14 />
-                                        </button>
-                                        <button
-                                            class="ctrl-btn ctrl-icon"
-                                            type="button"
-                                            title=move || key_hint(Action::ForwardTen)
-                                            on:click=move |_| seek_by(10.0)
-                                        >
-                                            <IconRotateCw size=15 />
-                                        </button>
-                                    </Show>
-
-                                    <button
-                                        class="ctrl-btn ctrl-icon"
-                                        type="button"
-                                        title=move || key_hint(Action::PrevCue)
-                                        on:click=move |_| jump_cue(-1)
-                                    >
-                                        <IconChevronLeft size=16 />
-                                    </button>
-                                    <button
-                                        class="ctrl-btn ctrl-icon"
-                                        type="button"
-                                        title=move || key_hint(Action::NextCue)
-                                        on:click=move |_| jump_cue(1)
-                                    >
-                                        <IconChevronRight size=16 />
-                                    </button>
-
-                                    <button
-                                        class="ctrl-btn ctrl-icon"
-                                        type="button"
-                                        title=move || key_hint(Action::Mute)
-                                        on:click=move |_| toggle_mute()
-                                    >
-                                        <Show
-                                            when=move || is_muted.get()
-                                            fallback=move || view! { <IconVolume2 size=15 /> }
-                                        >
-                                            <IconVolumeX size=15 />
-                                        </Show>
-                                    </button>
-                                    <input
-                                        class="volume-slider"
-                                        type="range"
-                                        title=move || {
-                                            let pct = if is_muted.get() {
-                                                0.0
-                                            } else {
-                                                (volume.get() * 100.0).clamp(0.0, 100.0)
-                                            };
-                                            format!(
-                                                "Volume {:.0}% · {} · {}",
-                                                pct,
-                                                key_hint(Action::VolumeUp),
-                                                key_hint(Action::VolumeDown)
-                                            )
-                                        }
-                                        min="0"
-                                        max="1"
-                                        step="0.005"
-                                        prop:value=move || if is_muted.get() { 0.0 } else { volume.get() }
-                                        style=move || {
-                                            let pct = if is_muted.get() {
-                                                0.0
-                                            } else {
-                                                (volume.get() * 100.0).clamp(0.0, 100.0)
-                                            };
-                                            format!("--progress-pct: {pct:.2}%;")
-                                        }
-                                        on:input=move |ev| {
-                                            bump_controls();
-                                            if let Ok(val) = event_target_value(&ev).parse::<f64>() {
-                                                volume.set(val);
-                                                if let Some(v) = video_ref.get_untracked() {
-                                                    v.set_volume(val);
-                                                    let muted = val <= 0.001;
-                                                    v.set_muted(muted);
-                                                    is_muted.set(muted);
-                                                }
-                                            }
-                                        }
-                                    />
-
-                                    <span class="time-display">
-                                        {move || format!(
-                                            "{} / {}",
-                                            format_duration_sec(current_time.get()),
-                                            format_duration_sec(duration.get())
-                                        )}
-                                    </span>
-                                </div>
-
-                                <div class="controls-right">
-                                    <select
-                                        class="ctrl-select"
-                                        title="Playback Speed"
-                                        prop:value=move || format!("{:.2}", playback_rate.get())
-                                        on:change=move |ev| {
-                                            let el: HtmlElement = event_target(&ev);
-                                            let _ = el.blur();
-                                            bump_controls();
-                                            if let Ok(rate) = event_target_value(&ev).parse::<f64>() {
+                            <PlayerControlBar
+                                left=move || view! {
+                                    {move || {
+                                        let ids = bar_layout.read().left.clone();
+                                        ids.into_iter().map(|id| render_bar_item(&id)).collect_view()
+                                    }}
+                                }
+                                right=move || {
+                                    let toggle_ap_inner = toggle_ap_pop.clone();
+                                    let bm_inner = bm_pop.clone();
+                                    view! {
+                                        {move || {
+                                            let ids = bar_layout.read().right.clone();
+                                            ids.iter()
+                                                .filter(|id| id.as_str() != "fullscreen")
+                                                .map(|id| render_bar_item(id))
+                                                .collect_view()
+                                        }}
+                                        <PlayerControlSeparator />
+                                        <PlayerControlButton
+                                            label="Settings"
+                                            active=settings_open
+                                            settings_trigger=true
+                                            priority=PlayerControlPriority::Primary
+                                            icon=|| view! {
+                                                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor"
+                                                    stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                                    <circle cx="12" cy="12" r="3" />
+                                                    <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+                                                </svg>
+                                            }.into_any()
+                                            on_press=Callback::new(move |_| settings_open.update(|open| *open = !*open))
+                                        />
+                                        <PlayerSettingsPopover
+                                            open=settings_open
+                                            on_close=Callback::new(move |_| settings_open.set(false))
+                                            speed=playback_rate
+                                            on_speed_change=Callback::new(move |rate| {
                                                 playback_rate.set(rate);
-                                                if let Some(v) = video_ref.get_untracked() {
+                                                if let Some(Some(v)) = video_ref.try_get_untracked() {
                                                     v.set_playback_rate(rate);
                                                 }
                                                 send_heartbeat_now();
-                                            }
-                                        }
-                                    >
-                                        <option value="0.25">"0.25x"</option>
-                                        <option value="0.50">"0.5x"</option>
-                                        <option value="0.75">"0.75x"</option>
-                                        <option value="1.00">"1.0x"</option>
-                                        <option value="1.25">"1.25x"</option>
-                                        <option value="1.50">"1.5x"</option>
-                                        <option value="1.75">"1.75x"</option>
-                                        <option value="2.00">"2.0x"</option>
-                                    </select>
-
-                                    {
-                                        let sec_btn_down_ref = secondary_btn_down_ms.clone();
-                                        let sec_btn_up_ref = secondary_btn_down_ms.clone();
-                                        view! {
-                                            <button
-                                                class=move || if show_secondary_sub.get() { "ctrl-btn ctrl-icon ctrl-active" } else { "ctrl-btn ctrl-icon" }
-                                                type="button"
-                                                title=move || format!("{} · {}", key_hint(Action::Peek), key_hint(Action::Pin))
-                                                disabled=move || secondary_subtitle_track.get().is_none()
-                                                on:mousedown=move |ev| {
-                                                    ev.prevent_default();
-                                                    bump_controls();
-                                                    sec_btn_down_ref.store(js_sys::Date::now() as u64, Ordering::Relaxed);
-                                                    secondary_btn_held.try_set(true);
-                                                }
-                                                on:mouseup=move |_| {
-                                                    let elapsed = (js_sys::Date::now() as u64)
-                                                        .saturating_sub(sec_btn_up_ref.load(Ordering::Relaxed));
-                                                    secondary_btn_held.try_set(false);
-                                                    if elapsed < 250 {
-                                                        secondary_pinned.update(|v| *v = !*v);
+                                            })
+                                            toggles=settings_toggles
+                                            on_toggle=Callback::new(move |(key, checked): (String, bool)| {
+                                                match key.as_str() {
+                                                    "subtitles" => subtitles_enabled.set(checked),
+                                                    "secondary-sub" => secondary_pinned.set(checked),
+                                                    "blur-sub" => {
+                                                        if settings.with_untracked(|s| s.subtitles.blur_subtitles) != checked {
+                                                            toggle_blur_subtitles();
+                                                        }
                                                     }
-                                                }
-                                                on:mouseleave=move |_| {
-                                                    secondary_btn_held.try_set(false);
-                                                }
-                                            >
-                                                <IconLanguages size=16 />
-                                            </button>
-                                        }
-                                    }
-
-                                    <button
-                                        class=move || if settings.get().subtitles.blur_subtitles { "ctrl-btn ctrl-icon ctrl-active" } else { "ctrl-btn ctrl-icon" }
-                                        type="button"
-                                        title=move || key_hint(Action::Blur)
-                                        on:click=move |_| toggle_blur_subtitles()
-                                    >
-                                        <Show
-                                            when=move || settings.get().subtitles.blur_subtitles
-                                            fallback=move || view! { <IconEye size=16 /> }
-                                        >
-                                            <IconEyeOff size=16 />
-                                        </Show>
-                                    </button>
-
-                                    <button
-                                        class=move || if subtitles_enabled.get() { "ctrl-btn ctrl-icon ctrl-active" } else { "ctrl-btn ctrl-icon" }
-                                        type="button"
-                                        title=move || key_hint(Action::Subtitles)
-                                        on:click=move |_| {
-                                            bump_controls();
-                                            subtitles_enabled.update(|v| *v = !*v);
-                                        }
-                                    >
-                                        <IconCaptions size=16 />
-                                    </button>
-
-                                    <button
-                                        class=move || if show_transcript.get() { "ctrl-btn ctrl-icon ctrl-active" } else { "ctrl-btn ctrl-icon" }
-                                        type="button"
-                                        title="Toggle Subtitle Cue List"
-                                        on:click=move |_| {
-                                            bump_controls();
-                                            show_transcript.update(|v| *v = !*v);
-                                        }
-                                    >
-                                        <IconList size=16 />
-                                    </button>
-
-                                    {
-                                        let bookmark_click = bookmark_current_cue.clone();
-                                        view! {
-                                            <button
-                                                class=move || if is_current_cue_bookmarked.get() { "ctrl-btn ctrl-icon ctrl-active" } else { "ctrl-btn ctrl-icon" }
-                                                type="button"
-                                                title=move || key_hint(Action::Bookmark)
-                                                aria-keyshortcuts=move || settings.with(|s| Action::Bookmark.keys(&s.binds).join(" "))
-                                                disabled=move || subtitle_track.get().is_none()
-                                                on:mousedown=move |ev| {
-                                                    if selected_subtitle_text().is_some() {
-                                                        ev.prevent_default();
-                                                    }
-                                                }
-                                                on:click=move |_| bookmark_click()
-                                            >
-                                                <IconBookmark size=16 filled=is_current_cue_bookmarked />
-                                            </button>
-                                        }
-                                    }
-
-                                    <button
-                                        class="ctrl-btn ctrl-icon"
-                                        type="button"
-                                        title=move || key_hint(Action::Mine)
-                                        aria-keyshortcuts=move || settings.with(|s| Action::Mine.keys(&s.binds).join(" "))
-                                        on:mousedown=move |ev| {
-                                            if selected_subtitle_text().is_some() {
-                                                ev.prevent_default();
-                                            }
-                                        }
-                                        on:click=move |_| mine_current()
-                                    >
-                                        <IconSparkles size=16 />
-                                    </button>
-
-                                    <SubtitlePip
-                                        video=video_ref
-                                        captions=Signal::derive(move || active_secondary_cues.get().into_iter()
-                                            .chain(active_cues.get()).map(|cue| cue.text).collect::<Vec<_>>().join("\n"))
-                                        caption_css=Signal::derive(move || settings.with(|s| s.subtitles.line_css()))
-                                        pause_on_hover=Signal::derive(move || settings.with(|s| s.general.pause_on_subtitle_hover))
-                                        on_error=Callback::new(move |err| { let _ = show_mining_toast.try_run((false, err)); })
-                                    />
-                                    <button
-                                        class="ctrl-btn ctrl-icon"
-                                        type="button"
-                                        title=move || key_hint(Action::Fullscreen)
-                                        on:click=move |_| toggle_fullscreen()
-                                    >
-                                        <Show
-                                            when=move || is_fullscreen.get()
-                                            fallback=move || view! { <IconMaximize size=16 /> }
-                                        >
-                                            <IconMinimize size=16 />
-                                        </Show>
-                                    </button>
-                                </div>
-                            </div>
-                        </div>
-                    </div>
-
-                    <Show when=move || show_transcript.get()>
-                        <aside class="transcript-sidebar">
-                            <div class="section-header">
-                                <h3>"Subtitle Cues"</h3>
-                                <Badge tone=Tone::Neutral>
-                                    {move || subtitle_track.get().map(|t| format!("{} cues", t.cues.len())).unwrap_or_else(|| "None".to_string())}
-                                </Badge>
-                            </div>
-                            <Show
-                                when=move || subtitle_track.get().is_some()
-                                fallback=move || view! {
-                                    <p class="text-sub">
-                                        "No subtitle track loaded yet. Pick one from the Subtitle Manager below."
-                                    </p>
-                                }
-                            >
-                                <div class="cue-list" node_ref=cue_list_ref>
-                                    <For
-                                        each=move || subtitle_track.get().map(|t| t.cues).unwrap_or_default()
-                                        key=|c| (c.index, c.start_ms, c.end_ms, c.text.clone())
-                                        children=move |cue| {
-                                            let cue_idx = cue.index;
-                                            let cue_start_ms = cue.start_ms;
-                                            let cue_text = cue.text.clone();
-                                            let cue_for_bm = cue.clone();
-                                            let start_sec = move || cue_media_time(cue.start_ms, subtitle_offset_ms.get()) as f64 / 1000.0;
-                                            let is_current = move || {
-                                                follow_cue_index.get() == Some(cue_idx)
-                                            };
-                                            view! {
-                                                <div id=format!("miiru-cue-{cue_idx}") class="cue-row">
-                                                    <button
-                                                        type="button"
-                                                        class=move || if is_current() { "cue-item active" } else { "cue-item" }
-                                                        on:click=move |_| seek_to(start_sec())
-                                                    >
-                                                        <span class="cue-time">{move || format_duration_sec(start_sec())}</span>
-                                                        <span class="cue-text">
-                                                            {move || {
-                                                                let idx = known_word_index.get();
-                                                                render_highlighted_text(&cue_text, &idx)
-                                                            }}
-                                                        </span>
-                                                    </button>
-                                                    <div class="cue-actions">
-                                                        <button
-                                                            type="button"
-                                                            class="ctrl-btn ctrl-icon cue-action-btn"
-                                                            title="Bookmark this cue"
-                                                            aria-label="Bookmark this cue"
-                                                            on:click=move |_| bookmark_cue(cue_for_bm.clone(), None)
-                                                        >
-                                                            <IconBookmark size=13 />
-                                                        </button>
-                                                        <button
-                                                            type="button"
-                                                            class="ctrl-btn ctrl-icon cue-action-btn"
-                                                            title="Sync subtitle offset so this line matches the current video timestamp"
-                                                            aria-label="Sync subtitle offset to this cue"
-                                                            on:click=move |_| sync_cue_to_current_time(cue_start_ms)
-                                                        >
-                                                            <IconRefreshCw size=13 />
-                                                        </button>
-                                                        <button
-                                                            type="button"
-                                                            class="ctrl-btn ctrl-icon cue-action-btn"
-                                                            title="Update the latest Anki card from this cue"
-                                                            aria-label="Mine this cue to Anki"
-                                                            on:mousedown=move |ev| {
-                                                                if selected_subtitle_text().is_some() {
-                                                                    ev.prevent_default();
-                                                                }
+                                                    "loop-cue" => {
+                                                        if checked {
+                                                            if loop_cue.get_untracked().is_none() {
+                                                                toggle_loop_cue();
                                                             }
-                                                            on:click=move |_| mine_cue(cue.clone(), None, None, false)
-                                                        >
-                                                            <IconSparkles size=13 />
-                                                        </button>
-                                                    </div>
-                                                </div>
-                                            }
-                                        }
-                                    />
-                                </div>
-                            </Show>
-                        </aside>
-                    </Show>
-                </div>
+                                                        } else {
+                                                            loop_cue.set(None);
+                                                        }
+                                                    }
+                                                    "auto-pause" => {
+                                                        if settings.with_untracked(|s| s.general.auto_pause_at_cue_end) != checked {
+                                                            toggle_ap_inner();
+                                                        }
+                                                    }
+                                                    "transcript" => show_transcript.set(checked),
+                                                    "pip" => pip_active.set(checked),
+                                                    _ => {}
+                                                }
+                                            })
+                                            actions=settings_actions
+                                            on_action=Callback::new(move |key: String| {
+                                                match key.as_str() {
+                                                    "replay-cue" => replay_previous_cue(),
+                                                    "prev-cue" => jump_cue(-1),
+                                                    "next-cue" => jump_cue(1),
+                                                    "bookmark" => bm_inner(),
+                                                    "mine" => mine_current(),
+                                                    "prev-ep" => {
+                                                        if let Some(fid) = prev_episode_fid.get_untracked() {
+                                                            switch_episode(fid);
+                                                        }
+                                                    }
+                                                    "next-ep" => {
+                                                        if let Some(fid) = next_episode_fid.get_untracked() {
+                                                            switch_episode(fid);
+                                                        }
+                                                    }
+                                                    _ => {}
+                                                }
+                                                settings_open.set(false);
+                                            })
+                                        />
+                                        {move || {
+                                            bar_layout
+                                                .read()
+                                                .right
+                                                .iter()
+                                                .any(|id| id == "fullscreen")
+                                                .then(|| render_bar_item("fullscreen"))
+                                        }}
+                                    }
+                                }
+                            />
+                        }
+                    }
+                >
+                    <video
+                        node_ref=video_ref
+                        src=move || stream_url.get()
+                        preload="metadata"
+                        autoplay=true
+                        playsinline
+                        on:loadedmetadata=move |_| {
+                            if let Some(Some(v)) = video_ref.try_get_untracked() {
+                                let known_dur = stream_info
+                                    .try_get_untracked()
+                                    .flatten()
+                                    .and_then(|s| s.duration_sec)
+                                    .unwrap_or(0.0);
+                                let dur = v.duration();
+                                let best_dur = if dur.is_finite() && dur > 0.0 {
+                                    dur.max(known_dur)
+                                } else {
+                                    known_dur
+                                };
+                                if best_dur > 0.0 {
+                                    duration.try_set(best_dur);
+                                }
+                                buffered_ranges.try_set(preview::read_buffered_ranges(&v));
+                                let rate = settings.get_untracked().general.default_playback_rate;
+                                let cur_rate = playback_rate.try_get_untracked().unwrap_or(rate);
+                                v.set_playback_rate(cur_rate);
+                                if let Some(Some(seek_pos)) = pending_seek.try_get_untracked() {
+                                    v.set_current_time(seek_pos);
+                                    current_time.try_set(seek_pos);
+                                    pending_seek.try_set(None);
+                                }
+                                if should_autoplay.try_get_untracked() == Some(true) && v.paused() {
+                                    let _ = v.play();
+                                }
+                            }
+                        }
+                        on:progress=move |_| {
+                            if let Some(Some(v)) = video_ref.try_get_untracked() {
+                                buffered_ranges.try_set(preview::read_buffered_ranges(&v));
+                            }
+                        }
+                        on:timeupdate=move |_| {
+                            if let Some(Some(v)) = video_ref.try_get_untracked() {
+                                buffered_ranges.try_set(preview::read_buffered_ranges(&v));
+                            }
+                            observe.run(ObservationEvent::Time);
+                            let _ = enforce_loop_and_silence_ff_cb.try_run(());
+                        }
+                        on:playing=move |_| {
+                            is_buffering.try_set(false);
+                            normalize_audio.run(());
+                            observe.run(ObservationEvent::Playing);
+                            record_playback.run(PlaybackEvent::Playing);
+                        }
+                        on:seeking=move |_| {
+                            is_buffering.try_set(true);
+                            observe.run(ObservationEvent::Seeking);
+                            record_playback.run(PlaybackEvent::Waiting);
+                        }
+                        on:seeked=move |_| {
+                            is_buffering.try_set(false);
+                            observe.run(ObservationEvent::Seeked);
+                            record_playback.run(PlaybackEvent::Playing);
+                        }
+                        on:emptied=move |_| {
+                            buffered_ranges.try_set(Vec::new());
+                            observe.run(ObservationEvent::Reset);
+                            record_playback.run(PlaybackEvent::Finished);
+                        }
+                        on:play=move |_| {
+                            record_playback.run(PlaybackEvent::Resuming);
+                            is_playing.try_set(true);
+                            is_buffering.try_set(false);
+                            should_autoplay.try_set(false);
+                            episode_ended.try_set(false);
+                            bump_controls();
+                            send_heartbeat_now();
+                        }
+                        on:pause=move |_| {
+                            observe.run(ObservationEvent::Pause);
+                            record_playback.run(PlaybackEvent::Pausing);
+                            is_playing.try_set(false);
+                            controls_visible.try_set(true);
+                            send_heartbeat_now();
+                        }
+                        on:ended=move |_| {
+                            observe.run(ObservationEvent::Ended);
+                            record_playback.run(PlaybackEvent::Finished);
+                            is_playing.try_set(false);
+                            is_buffering.try_set(false);
+                            should_autoplay.try_set(false);
+                            controls_visible.try_set(true);
+                            episode_ended.try_set(true);
+                            send_heartbeat_now();
+                        }
+                        on:ratechange=move |_| observe.run(ObservationEvent::Rate)
+                        on:waiting=move |_| {
+                            observe.run(ObservationEvent::Waiting);
+                            record_playback.run(PlaybackEvent::Waiting);
+                            is_buffering.try_set(true);
+                        }
+                        on:canplay=move |_| {
+                            is_buffering.try_set(false);
+                            if let Some(Some(v)) = video_ref.try_get_untracked() {
+                                buffered_ranges.try_set(preview::read_buffered_ranges(&v));
+                                if should_autoplay.try_get_untracked() == Some(true) && v.paused() {
+                                    let _ = v.play();
+                                }
+                            }
+                        }
+                        on:error=move |_| {
+                            is_buffering.try_set(false);
+                            record_playback.run(PlaybackEvent::Finished);
+                            video_error.try_set(Some(
+                                "Browser could not decode this video container/codec directly (for example HEVC or non-MP4 audio in Firefox/Chrome), or the torrent stream timed out. Check codec compatibility or try another release.".to_string(),
+                            ));
+                        }
+                    />
+                </MediaPlayer>
+                </PlayerLayout>
 
                 <Show when=move || video_error.get().is_some()>
                     <AkNotice tone=Tone::Danger announce=true>
@@ -4782,32 +5061,34 @@ pub fn PlayerPage(
                                 </div>
                             </Show>
 
-                            <SegmentedPicker
-                                name="player-sub-source"
-                                label="Subtitle source"
-                                size=ButtonSize::Small
-                                items=vec![
-                                    PickerItem::new("jimaku", "Jimaku.cc"),
-                                    PickerItem::new("embedded", "Embedded MKV"),
-                                    PickerItem::new("local", "Local File (.srt/.ass/.vtt)"),
-                                ]
-                                selected=Signal::derive(move || match sub_drawer_tab.get() {
-                                    SubtitleDrawerTab::Jimaku => "jimaku".to_string(),
-                                    SubtitleDrawerTab::Embedded => "embedded".to_string(),
-                                    SubtitleDrawerTab::LocalFile => "local".to_string(),
-                                })
-                                on_change=Callback::new(move |val: String| {
-                                    sub_drawer_tab.set(match val.as_str() {
-                                        "embedded" => SubtitleDrawerTab::Embedded,
-                                        "local" => SubtitleDrawerTab::LocalFile,
-                                        _ => SubtitleDrawerTab::Jimaku,
-                                    });
-                                })
-                            />
+                            <Show when=move || !is_youtube.get()>
+                                <SegmentedPicker
+                                    name="player-sub-source"
+                                    label="Subtitle source"
+                                    size=ButtonSize::Small
+                                    items=vec![
+                                        PickerItem::new("jimaku", "Jimaku.cc"),
+                                        PickerItem::new("embedded", "Embedded MKV"),
+                                        PickerItem::new("local", "Local File (.srt/.ass/.vtt)"),
+                                    ]
+                                    selected=Signal::derive(move || match sub_drawer_tab.get() {
+                                        SubtitleDrawerTab::Jimaku => "jimaku".to_string(),
+                                        SubtitleDrawerTab::Embedded => "embedded".to_string(),
+                                        SubtitleDrawerTab::LocalFile => "local".to_string(),
+                                    })
+                                    on_change=Callback::new(move |val: String| {
+                                        sub_drawer_tab.set(match val.as_str() {
+                                            "embedded" => SubtitleDrawerTab::Embedded,
+                                            "local" => SubtitleDrawerTab::LocalFile,
+                                            _ => SubtitleDrawerTab::Jimaku,
+                                        });
+                                    })
+                                />
+                            </Show>
                         </div>
                     </div>
 
-                    <Show when=move || sub_drawer_tab.get() == SubtitleDrawerTab::Jimaku>
+                    <Show when=move || !is_youtube.get() && sub_drawer_tab.get() == SubtitleDrawerTab::Jimaku>
                         <div class="jimaku-panel">
                             <div class="jimaku-search-row">
                                 <input
@@ -5167,24 +5448,34 @@ pub fn PlayerPage(
                         </div>
                     </Show>
 
-                    <Show when=move || sub_drawer_tab.get() == SubtitleDrawerTab::Embedded>
+                    <Show when=move || is_youtube.get() || sub_drawer_tab.get() == SubtitleDrawerTab::Embedded>
                         <div class="embedded-panel">
-                            <div class="ak-cluster">
-                                <Button
-                                    variant=ButtonVariant::Primary
-                                    disabled=Signal::derive(move || embedded_busy.get())
-                                    on_press=Callback::new(move |_| load_embedded_subs(None, false))
-                                >
-                                    {move || if embedded_busy.get() { "Scanning MKV..." } else { "Scan & Auto-Extract Japanese Track" }}
-                                </Button>
-                                <Button
-                                    variant=ButtonVariant::Secondary
-                                    disabled=Signal::derive(move || embedded_busy.get())
-                                    on_press=Callback::new(move |_| auto_extract_secondary_embedded())
-                                >
-                                    "Scan & Auto-Extract Secondary Track"
-                                </Button>
-                            </div>
+                            <Show when=move || !is_youtube.get()>
+                                <div class="ak-cluster">
+                                    <Button
+                                        variant=ButtonVariant::Primary
+                                        disabled=Signal::derive(move || embedded_busy.get())
+                                        on_press=Callback::new(move |_| load_embedded_subs(None, false))
+                                    >
+                                        {move || if embedded_busy.get() { "Scanning MKV..." } else { "Scan & Auto-Extract Japanese Track" }}
+                                    </Button>
+                                    <Button
+                                        variant=ButtonVariant::Secondary
+                                        disabled=Signal::derive(move || embedded_busy.get())
+                                        on_press=Callback::new(move |_| auto_extract_secondary_embedded())
+                                    >
+                                        "Scan & Auto-Extract Secondary Track"
+                                    </Button>
+                                </div>
+                            </Show>
+
+                            <Show when=move || is_youtube.get() && embedded_busy.get() && embedded_list.with(|l| l.is_empty())>
+                                <p class="miiru-muted-note">"Loading YouTube subtitles..."</p>
+                            </Show>
+
+                            <Show when=move || is_youtube.get() && !embedded_busy.get() && embedded_list.with(|l| l.is_empty())>
+                                <p class="miiru-muted-note">"No subtitles or automatic captions found for this YouTube video."</p>
+                            </Show>
 
                             <Show when=move || embedded_status.get().is_some()>
                                 <AkNotice tone=Tone::Info announce=true>
@@ -5198,13 +5489,22 @@ pub fn PlayerPage(
                                     key=|t| t.stream_index
                                     children=move |t| {
                                         let sidx = t.stream_index;
-                                        let label = format!(
-                                            "#{} [{}] {} ({})",
-                                            t.stream_index,
-                                            t.language.clone().unwrap_or_else(|| "und".into()),
-                                            t.title.clone().unwrap_or_else(|| "Untitled".into()),
-                                            t.codec
-                                        );
+                                        let is_yt_track = t.codec.starts_with("youtube");
+                                        let label = if is_yt_track {
+                                            format!(
+                                                "[{}] {}",
+                                                t.language.clone().unwrap_or_else(|| "und".into()),
+                                                t.title.clone().unwrap_or_else(|| "Subtitle".into())
+                                            )
+                                        } else {
+                                            format!(
+                                                "#{} [{}] {} ({})",
+                                                t.stream_index,
+                                                t.language.clone().unwrap_or_else(|| "und".into()),
+                                                t.title.clone().unwrap_or_else(|| "Untitled".into()),
+                                                t.codec
+                                            )
+                                        };
                                         view! {
                                             <div class="embedded-track-chip">
                                                 <span class="embedded-track-label">{label}</span>
@@ -5214,7 +5514,7 @@ pub fn PlayerPage(
                                                     disabled=Signal::derive(move || embedded_busy.get())
                                                     on_press=Callback::new(move |_| load_embedded_subs(Some(sidx), false))
                                                 >
-                                                    "Primary"
+                                                    {if is_yt_track { "Load" } else { "Primary" }}
                                                 </Button>
                                                 <Button
                                                     variant=ButtonVariant::Secondary
@@ -5223,7 +5523,7 @@ pub fn PlayerPage(
                                                     disabled=Signal::derive(move || embedded_busy.get())
                                                     on_press=Callback::new(move |_| load_embedded_subs(Some(sidx), true))
                                                 >
-                                                    "2nd"
+                                                    {if is_yt_track { "Load 2nd" } else { "2nd" }}
                                                 </Button>
                                             </div>
                                         }
@@ -5233,7 +5533,7 @@ pub fn PlayerPage(
                         </div>
                     </Show>
 
-                    <Show when=move || sub_drawer_tab.get() == SubtitleDrawerTab::LocalFile>
+                    <Show when=move || !is_youtube.get() && sub_drawer_tab.get() == SubtitleDrawerTab::LocalFile>
                         <div class="local-sub-grid">
                             <div class="local-sub-panel">
                                 <strong>"Primary Subtitle File"</strong>

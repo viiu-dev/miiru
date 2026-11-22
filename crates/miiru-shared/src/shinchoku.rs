@@ -1,6 +1,10 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+fn default_shinchoku_preset() -> String {
+    "viiset".to_string()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ShinchokuConfig {
     pub url: String,
@@ -8,11 +12,34 @@ pub struct ShinchokuConfig {
     pub password: String,
     pub send_telemetry: bool,
     pub send_watch_time: bool,
+    #[serde(default = "default_shinchoku_preset")]
+    pub preset: String,
+}
+
+impl Default for ShinchokuConfig {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            username: String::new(),
+            password: String::new(),
+            send_telemetry: false,
+            send_watch_time: false,
+            preset: default_shinchoku_preset(),
+        }
+    }
 }
 
 impl ShinchokuConfig {
     pub fn is_configured(&self) -> bool {
         !self.url.trim().is_empty() && !self.username.trim().is_empty() && !self.password.is_empty()
+    }
+
+    pub fn normalized_preset(&self) -> &'static str {
+        if self.preset.trim().eq_ignore_ascii_case("tenset") {
+            "tenset"
+        } else {
+            "viiset"
+        }
     }
 
     pub fn destination(&self) -> String {

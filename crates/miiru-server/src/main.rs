@@ -555,24 +555,6 @@ async fn start_stream(
     }
 
     if let Some(video_id) = stream::youtube::extract_youtube_video_id(raw) {
-        if let Some((cached_path, cached_title)) =
-            stream::youtube::cached_local_youtube_path(&state.data_dir, &video_id)
-        {
-            let title = req
-                .title
-                .filter(|t| !t.trim().is_empty())
-                .unwrap_or(cached_title);
-            return match state.streams.register_local_file(
-                cached_path,
-                Some(format!("yt-{video_id}")),
-                Some(title),
-                "YouTube",
-            ) {
-                Ok(info) => Json(info).into_response(),
-                Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
-            };
-        }
-
         match stream::youtube::resolve_youtube_stream(&state.http, &state.data_dir, raw).await {
             Ok(resolved) => {
                 let title = req
@@ -768,7 +750,14 @@ async fn stream_embedded_subs(
         .unwrap_or(true);
     match state
         .streams
-        .extract_embedded_subtitles(torrent_id, file_id, query.stream_index, strip_ass)
+        .extract_embedded_subtitles(
+            torrent_id,
+            file_id,
+            query.stream_index,
+            strip_ass,
+            &state.http,
+            &state.data_dir,
+        )
         .await
     {
         Ok(res) => Json(res).into_response(),
@@ -1168,7 +1157,14 @@ async fn mining_latest_note(
     };
     match mining::latest_note(&state.http, &settings, query.after).await {
         Ok(note) => Json(note).into_response(),
-        Err(e) => json_error(StatusCode::BAD_GATEWAY, format!("{e:#}")),
+        Err(e) => {
+            tracing::debug!("AnkiConnect unavailable during latest-note poll: {e:#}");
+            Json(miiru_shared::mining::LatestAnkiNoteResponse {
+                anki_reachable: false,
+                ..Default::default()
+            })
+            .into_response()
+        }
     }
 }
 
@@ -1340,17 +1336,43 @@ async fn get_known_anki_words(
         Ok(settings) => settings,
         Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
+    if settings.mining.deck.trim().is_empty() && settings.mining.reference_decks.is_empty() {
+        return (
+            [(
+                axum::http::header::HeaderName::from_static("x-anki-available"),
+                "0",
+            )],
+            Json(Vec::<miiru_shared::mining::AnkiWord>::new()),
+        )
+            .into_response();
+    }
     let mode = stats_cache::cache_mode(query.refresh.as_deref(), query.wait_refresh.as_deref());
     match load_known_anki_words(&state.http, &state.stats_cache, &settings, mode).await {
         Ok((words, status)) => (
-            [(
-                axum::http::header::HeaderName::from_static(stats_cache::CACHE_STATUS_HEADER),
-                status.as_header_value(),
-            )],
+            [
+                (
+                    axum::http::header::HeaderName::from_static(stats_cache::CACHE_STATUS_HEADER),
+                    status.as_header_value(),
+                ),
+                (
+                    axum::http::header::HeaderName::from_static("x-anki-available"),
+                    "1",
+                ),
+            ],
             Json(words),
         )
             .into_response(),
-        Err(e) => json_error(e.status, e.message),
+        Err(e) => {
+            tracing::debug!("AnkiConnect unavailable during known-words poll: {}", e.message);
+            (
+                [(
+                    axum::http::header::HeaderName::from_static("x-anki-available"),
+                    "0",
+                )],
+                Json(Vec::<miiru_shared::mining::AnkiWord>::new()),
+            )
+                .into_response()
+        }
     }
 }
 

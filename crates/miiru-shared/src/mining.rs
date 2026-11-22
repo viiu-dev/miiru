@@ -206,7 +206,7 @@ pub struct PendingAnkiNote {
     pub field_texts: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LatestAnkiNoteResponse {
     pub note_id: Option<u64>,
     pub model_name: Option<String>,
@@ -214,6 +214,21 @@ pub struct LatestAnkiNoteResponse {
     pub field_texts: Vec<String>,
     #[serde(default)]
     pub new_notes: Vec<PendingAnkiNote>,
+    #[serde(default = "default_true")]
+    pub anki_reachable: bool,
+}
+
+impl Default for LatestAnkiNoteResponse {
+    fn default() -> Self {
+        Self {
+            note_id: None,
+            model_name: None,
+            already_enriched: false,
+            field_texts: Vec::new(),
+            new_notes: Vec::new(),
+            anki_reachable: true,
+        }
+    }
 }
 
 fn default_young_color() -> String {
