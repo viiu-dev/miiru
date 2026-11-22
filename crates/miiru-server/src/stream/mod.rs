@@ -45,12 +45,14 @@ impl LocalStream {
             connected_peers: 0,
             stream_ready: true,
             state_label: self.state_label.clone(),
+            duration_sec: None,
         }
     }
 }
 
 #[derive(Clone)]
 struct RemoteStream {
+    video_id: String,
     info_hash: String,
     source_url: String,
     name: String,
@@ -60,10 +62,25 @@ struct RemoteStream {
     length: u64,
     http_headers: Vec<(String, String)>,
     state_label: String,
+    local_growing_path: Option<PathBuf>,
+    local_final_path: Option<PathBuf>,
+    mux_done: Arc<std::sync::atomic::AtomicBool>,
+    duration_sec: Option<f64>,
+    subtitles: Vec<youtube::YoutubeSubtitleTrack>,
 }
 
 impl RemoteStream {
     fn to_stream_info(&self, torrent_id: usize) -> ActiveStreamInfo {
+        let downloaded = self
+            .local_final_path
+            .as_ref()
+            .and_then(|p| p.metadata().ok().map(|m| m.len()))
+            .or_else(|| {
+                self.local_growing_path
+                    .as_ref()
+                    .and_then(|p| p.metadata().ok().map(|m| m.len()))
+            })
+            .unwrap_or(0);
         ActiveStreamInfo {
             torrent_id,
             info_hash: self.info_hash.clone(),
@@ -71,17 +88,18 @@ impl RemoteStream {
             files: vec![StreamFileEntry {
                 file_id: 0,
                 name: self.file_name.clone(),
-                length: self.length,
+                length: self.length.max(downloaded),
                 is_video: true,
                 is_subtitle: false,
             }],
             selected_file_id: 0,
             download_speed_bps: 0,
             uploaded_bytes: 0,
-            downloaded_bytes: 0,
+            downloaded_bytes: downloaded,
             connected_peers: 0,
             stream_ready: true,
             state_label: self.state_label.clone(),
+            duration_sec: self.duration_sec,
         }
     }
 }
@@ -252,6 +270,7 @@ impl StreamManager {
         if let Some((&existing_id, existing)) =
             map.iter_mut().find(|(_, s)| s.info_hash == info_hash)
         {
+            existing.video_id = resolved.video_id;
             existing.source_url = source_url;
             existing.name = name;
             existing.file_name = file_name;
@@ -260,11 +279,17 @@ impl StreamManager {
             existing.length = resolved.content_length.unwrap_or(0);
             existing.http_headers = resolved.http_headers;
             existing.state_label = state_label.to_string();
+            existing.local_growing_path = resolved.local_growing_path;
+            existing.local_final_path = resolved.local_final_path;
+            existing.mux_done = resolved.mux_done;
+            existing.duration_sec = resolved.duration_sec;
+            existing.subtitles = resolved.subtitles;
             return existing.to_stream_info(existing_id);
         }
 
         let id = self.next_local_id.fetch_add(1, Ordering::Relaxed);
         let entry = RemoteStream {
+            video_id: resolved.video_id,
             info_hash,
             source_url,
             name,
@@ -274,6 +299,11 @@ impl StreamManager {
             length: resolved.content_length.unwrap_or(0),
             http_headers: resolved.http_headers,
             state_label: state_label.to_string(),
+            local_growing_path: resolved.local_growing_path,
+            local_final_path: resolved.local_final_path,
+            mux_done: resolved.mux_done,
+            duration_sec: resolved.duration_sec,
+            subtitles: resolved.subtitles,
         };
         let info = entry.to_stream_info(id);
         map.insert(id, entry);
@@ -456,6 +486,58 @@ impl StreamManager {
         http: &reqwest::Client,
         data_dir: &Path,
     ) -> Result<Response> {
+        // 1. If final muxed MP4 file is ready on disk, serve with full 206 byte-range support.
+        if let Some(ref final_path) = remote.local_final_path {
+            if final_path.is_file() {
+                if let Ok(meta) = tokio::fs::metadata(final_path).await {
+                    if meta.len() > 0 {
+                        let file = tokio::fs::File::open(final_path).await?;
+                        return Self::serve_file(file, meta.len(), "video/mp4", req_headers).await;
+                    }
+                }
+            }
+        }
+
+        // 2. If growing fMP4 file is being muxed by ffmpeg, stream from it as it grows (or serve_file once mux_done).
+        if let Some(ref growing_path) = remote.local_growing_path {
+            if remote.mux_done.load(Ordering::Acquire) && growing_path.is_file() {
+                if let Ok(meta) = tokio::fs::metadata(growing_path).await {
+                    if meta.len() > 0 {
+                        let file = tokio::fs::File::open(growing_path).await?;
+                        return Self::serve_file(file, meta.len(), "video/mp4", req_headers).await;
+                    }
+                }
+            }
+
+            let file = tokio::fs::File::open(growing_path)
+                .await
+                .with_context(|| format!("opening growing YouTube stream {}", growing_path.display()))?;
+            let mux_done = remote.mux_done.clone();
+            let stream = futures::stream::unfold((file, mux_done), |(mut f, done)| async move {
+                use tokio::io::AsyncReadExt;
+                let mut buf = vec![0u8; 64 * 1024];
+                loop {
+                    let is_done = done.load(Ordering::Acquire);
+                    match f.read(&mut buf).await {
+                        Ok(0) if is_done => return None,
+                        Ok(0) => {
+                            tokio::time::sleep(Duration::from_millis(30)).await;
+                        }
+                        Ok(n) => {
+                            buf.truncate(n);
+                            return Some((Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::from(buf)), (f, done)));
+                        }
+                        Err(e) => return Some((Err(e), (f, done))),
+                    }
+                }
+            });
+
+            let mut out_headers = HeaderMap::new();
+            out_headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("video/mp4"));
+            out_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            return Ok((StatusCode::OK, out_headers, Body::from_stream(stream)).into_response());
+        }
+
         let range_hdr = req_headers
             .get(header::RANGE)
             .and_then(|v| v.to_str().ok())
@@ -639,6 +721,12 @@ impl StreamManager {
     }
 
     async fn probe_media(&self, torrent_id: usize, file_id: usize) -> Result<MediaProbe> {
+        if self.remote_streams.lock().contains_key(&torrent_id) {
+            return Ok(MediaProbe {
+                chapters: Vec::new(),
+                subtitles: Vec::new(),
+            });
+        }
         let key = (self.torrent_hash(torrent_id)?, file_id);
         let slot = {
             let mut cache = self.media.lock();
@@ -682,7 +770,65 @@ impl StreamManager {
         file_id: usize,
         requested_stream_idx: Option<usize>,
         strip_ass_tags: bool,
+        http: &reqwest::Client,
+        data_dir: &Path,
     ) -> Result<EmbeddedSubtitlesResponse> {
+        let maybe_remote = self.remote_streams.lock().get(&torrent_id).cloned();
+        if let Some(remote) = maybe_remote {
+            let available_tracks: Vec<EmbeddedSubtitleInfo> = remote
+                .subtitles
+                .iter()
+                .map(|s| EmbeddedSubtitleInfo {
+                    stream_index: s.stream_index,
+                    language: Some(s.language.clone()),
+                    title: Some(s.title.clone()),
+                    codec: if s.is_original_auto {
+                        "youtube-orig".to_string()
+                    } else if s.is_auto {
+                        "youtube-auto".to_string()
+                    } else {
+                        "youtube".to_string()
+                    },
+                })
+                .collect();
+
+            let target_track = if let Some(idx) = requested_stream_idx {
+                remote.subtitles.iter().find(|t| t.stream_index == idx)
+            } else {
+                remote.subtitles.first()
+            };
+
+            let loaded_track = if let Some(track) = target_track {
+                if let Ok(vtt_text) = youtube::fetch_youtube_subtitle_vtt(
+                    http,
+                    data_dir,
+                    &remote.video_id,
+                    track,
+                )
+                .await
+                {
+                    let label = format!("YouTube: {} [{}]", track.title, track.language);
+                    Some(parse_subtitle_content(
+                        format!("yt-sub-{}", track.stream_index),
+                        label,
+                        Some(track.language.clone()),
+                        "youtube.vtt",
+                        &vtt_text,
+                        strip_ass_tags,
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            return Ok(EmbeddedSubtitlesResponse {
+                available_tracks,
+                loaded_track,
+            });
+        }
+
         let stream_url = self.file_url(torrent_id, file_id);
         let available_tracks = self.embedded_tracks(torrent_id, file_id).await?;
 
@@ -904,6 +1050,7 @@ fn build_stream_info(
         connected_peers,
         stream_ready: true,
         state_label: stats.state.to_string(),
+        duration_sec: None,
     })
 }
 

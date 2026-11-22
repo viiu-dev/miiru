@@ -143,10 +143,50 @@ fn parse_srt_or_vtt(content: &str, strip_tags: bool) -> Vec<SubtitleCue> {
     }
 
     cues.sort_by_key(|c| (c.start_ms, c.end_ms));
-    for (idx, cue) in cues.iter_mut().enumerate() {
+
+    // Collapse WebVTT rollup duplicates and 10ms transition freeze cues (e.g. YouTube auto-captions).
+    let mut deduped: Vec<SubtitleCue> = Vec::with_capacity(cues.len());
+    for mut cue in cues {
+        if let Some(prev) = deduped.last_mut() {
+            let adjacent = cue.start_ms <= prev.end_ms.saturating_add(250);
+            if adjacent {
+                if cue.text == prev.text {
+                    prev.end_ms = prev.end_ms.max(cue.end_ms);
+                    continue;
+                }
+                if cue.text.contains('\n') {
+                    let prev_last_line = prev.text.lines().last().unwrap_or(&prev.text).trim();
+                    let cue_lines: Vec<&str> = cue.text.lines().collect();
+                    let mut drop_count = 0;
+                    if cue_lines.first().map(|l| l.trim()) == Some(prev.text.trim()) {
+                        drop_count = 1;
+                    } else if !prev_last_line.is_empty()
+                        && cue_lines.first().map(|l| l.trim()) == Some(prev_last_line)
+                    {
+                        drop_count = 1;
+                    }
+                    if drop_count > 0 {
+                        let remaining = cue_lines[drop_count..].join("\n").trim().to_string();
+                        if remaining.is_empty() {
+                            prev.end_ms = prev.end_ms.max(cue.end_ms);
+                            continue;
+                        }
+                        cue.text = remaining;
+                        if cue.text == prev.text {
+                            prev.end_ms = prev.end_ms.max(cue.end_ms);
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        deduped.push(cue);
+    }
+
+    for (idx, cue) in deduped.iter_mut().enumerate() {
         cue.index = idx;
     }
-    cues
+    deduped
 }
 
 pub fn subtitle_speaker(line: &str) -> Option<String> {
@@ -419,22 +459,36 @@ fn clean_cue_text(input: &str, strip_tags: bool) -> String {
                 in_ass_brace = false;
                 continue;
             }
-            if ch == '<' {
-                in_html_tag = true;
-                continue;
-            }
-            if ch == '>' && in_html_tag {
-                in_html_tag = false;
-                continue;
-            }
+        }
+        if ch == '<' {
+            in_html_tag = true;
+            continue;
+        }
+        if ch == '>' && in_html_tag {
+            in_html_tag = false;
+            continue;
         }
         if !in_ass_brace && !in_html_tag {
             out.push(ch);
         }
     }
 
+    if out.contains('&') {
+        out = out
+            .replace("&gt;", ">")
+            .replace("&lt;", "<")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&apos;", "'")
+            .replace("&nbsp;", " ")
+            .replace("&amp;", "&");
+    }
+
     out.lines()
-        .map(str::trim)
+        .map(|l| {
+            let trimmed = l.trim();
+            trimmed.strip_prefix(">>").map(str::trim_start).unwrap_or(trimmed)
+        })
         .filter(|l| !l.is_empty())
         .collect::<Vec<_>>()
         .join("\n")
@@ -479,6 +533,38 @@ WEBVTT
         assert_eq!(track.cues[0].end_ms, 13_000);
         assert_eq!(track.cues[0].text, "言葉を探す");
         assert_eq!(track.cues[0].speaker.as_deref(), Some("花"));
+    }
+
+    #[test]
+    fn deduplicates_youtube_rollup_vtt_cues() {
+        let vtt = "\
+WEBVTT
+Kind: captions
+Language: ja
+
+00:00:07.000 --> 00:00:08.790 align:start position:0%
+ 
+&gt;&gt; 最初の行です。<00:00:07.480><c> テスト</c>
+
+00:00:08.790 --> 00:00:08.800 align:start position:0%
+&gt;&gt; 最初の行です。 テスト
+ 
+
+00:00:08.800 --> 00:00:11.310 align:start position:0%
+&gt;&gt; 最初の行です。 テスト
+二番目の行です。<00:00:09.760><c> 続き</c>
+
+00:00:11.310 --> 00:00:11.320 align:start position:0%
+二番目の行です。 続き
+";
+        let track = parse_subtitle_content("yt", "YouTube VTT", Some("ja".into()), "yt.vtt", vtt, false);
+        assert_eq!(track.cues.len(), 2);
+        assert_eq!(track.cues[0].start_ms, 7000);
+        assert_eq!(track.cues[0].end_ms, 8800);
+        assert_eq!(track.cues[0].text, "最初の行です。 テスト");
+        assert_eq!(track.cues[1].start_ms, 8800);
+        assert_eq!(track.cues[1].end_ms, 11320);
+        assert_eq!(track.cues[1].text, "二番目の行です。 続き");
     }
 
     #[test]

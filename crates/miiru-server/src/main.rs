@@ -555,24 +555,6 @@ async fn start_stream(
     }
 
     if let Some(video_id) = stream::youtube::extract_youtube_video_id(raw) {
-        if let Some((cached_path, cached_title)) =
-            stream::youtube::cached_local_youtube_path(&state.data_dir, &video_id)
-        {
-            let title = req
-                .title
-                .filter(|t| !t.trim().is_empty())
-                .unwrap_or(cached_title);
-            return match state.streams.register_local_file(
-                cached_path,
-                Some(format!("yt-{video_id}")),
-                Some(title),
-                "YouTube",
-            ) {
-                Ok(info) => Json(info).into_response(),
-                Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
-            };
-        }
-
         match stream::youtube::resolve_youtube_stream(&state.http, &state.data_dir, raw).await {
             Ok(resolved) => {
                 let title = req
@@ -768,7 +750,14 @@ async fn stream_embedded_subs(
         .unwrap_or(true);
     match state
         .streams
-        .extract_embedded_subtitles(torrent_id, file_id, query.stream_index, strip_ass)
+        .extract_embedded_subtitles(
+            torrent_id,
+            file_id,
+            query.stream_index,
+            strip_ass,
+            &state.http,
+            &state.data_dir,
+        )
         .await
     {
         Ok(res) => Json(res).into_response(),

@@ -568,7 +568,7 @@ pub struct StreamFileEntry {
     pub is_subtitle: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ActiveStreamInfo {
     pub torrent_id: usize,
     pub info_hash: String,
@@ -581,6 +581,8 @@ pub struct ActiveStreamInfo {
     pub connected_peers: usize,
     pub stream_ready: bool,
     pub state_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_sec: Option<f64>,
 }
 
 /// Periodic heartbeat sent from browser player to Rust server so the server knows

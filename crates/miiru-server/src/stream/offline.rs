@@ -103,6 +103,7 @@ impl Downloads {
             connected_peers: 0,
             stream_ready: true,
             state_label: "Offline".into(),
+            duration_sec: None,
         })
     }
 

@@ -358,7 +358,12 @@ pub fn PlayerPage(
             .and_then(|l| l.initial_seek_sec)
             .unwrap_or(0.0),
     );
-    let duration = RwSignal::new(0.0f64);
+    let duration = RwSignal::new(
+        initial
+            .as_ref()
+            .and_then(|l| l.stream.duration_sec)
+            .unwrap_or(0.0f64),
+    );
     let is_playing = RwSignal::new(false);
     let is_buffering = RwSignal::new(false);
     let volume = RwSignal::new(1.0f64);
@@ -1286,7 +1291,15 @@ pub fn PlayerPage(
         });
     }
 
-    // Auto-fetch subtitles for the active episode when enabled in General preferences
+    let is_youtube = Memo::new(move |_| {
+        stream_info.with(|s| {
+            s.as_ref().is_some_and(|i| {
+                i.state_label == "YouTube" || i.info_hash.starts_with("yt-")
+            })
+        })
+    });
+
+    // Auto-fetch subtitles for the active episode when enabled in General preferences (or always for YouTube)
     {
         let last_auto_fetched_fid = last_auto_fetched_fid.clone();
         Effect::new(move |_| {
@@ -1300,6 +1313,28 @@ pub fn PlayerPage(
                     return;
                 }
                 *guard = Some((info.torrent_id, fid));
+            }
+
+            let is_yt = info.state_label == "YouTube" || info.info_hash.starts_with("yt-");
+            if is_yt {
+                let tid = info.torrent_id;
+                embedded_busy.try_set(true);
+                leptos::task::spawn_local(async move {
+                    if let Ok(resp) = api::fetch_embedded_subtitles(tid, fid, None).await {
+                        embedded_list.try_set(resp.available_tracks);
+                        if let Some(track) = resp.loaded_track {
+                            if subtitle_track.try_get_untracked().flatten().is_none()
+                                && selected_file_id.try_get_untracked() == Some(fid)
+                            {
+                                subtitle_track.try_set(Some(track));
+                                subtitles_enabled.try_set(true);
+                                send_heartbeat_now();
+                            }
+                        }
+                    }
+                    embedded_busy.try_set(false);
+                });
+                return;
             }
 
             if subtitle_track.try_get_untracked().flatten().is_some() {
@@ -2620,9 +2655,19 @@ pub fn PlayerPage(
                         }
                         if let Some(Some(v)) = video_ref.try_get_untracked() {
                             current_time.try_set(v.current_time());
+                            let known_dur = stream_info
+                                .try_get_untracked()
+                                .flatten()
+                                .and_then(|s| s.duration_sec)
+                                .unwrap_or(0.0);
                             let dur = v.duration();
-                            if dur.is_finite() && dur > 0.0 {
-                                duration.try_set(dur);
+                            let best_dur = if dur.is_finite() && dur > 0.0 {
+                                dur.max(known_dur)
+                            } else {
+                                known_dur
+                            };
+                            if best_dur > 0.0 {
+                                duration.try_set(best_dur);
                             }
                             is_playing.try_set(!v.paused());
                         }
@@ -3382,17 +3427,20 @@ pub fn PlayerPage(
         let Some(info) = stream_info.get_untracked() else {
             return;
         };
+        let is_yt = info.state_label == "YouTube" || info.info_hash.starts_with("yt-");
         let fid = selected_file_id.get_untracked();
         embedded_busy.set(true);
         embedded_status.set(None);
         leptos::task::spawn_local(async move {
             match api::fetch_embedded_subtitles(info.torrent_id, fid, stream_idx).await {
                 Ok(resp) => {
+                    let has_tracks = !resp.available_tracks.is_empty();
                     embedded_list.try_set(resp.available_tracks);
                     if let Some(track) = resp.loaded_track {
                         if as_secondary {
                             embedded_status.try_set(Some(format!(
-                                "Loaded secondary embedded track: {} ({} cues)",
+                                "Loaded secondary {}: {} ({} cues)",
+                                if is_yt { "YouTube subtitle" } else { "embedded track" },
                                 track.label,
                                 track.cues.len()
                             )));
@@ -3401,13 +3449,21 @@ pub fn PlayerPage(
                             send_heartbeat_now();
                         } else {
                             embedded_status.try_set(Some(format!(
-                                "Loaded embedded subtitle track: {} ({} cues)",
+                                "Loaded {}: {} ({} cues)",
+                                if is_yt { "YouTube subtitle" } else { "embedded subtitle track" },
                                 track.label,
                                 track.cues.len()
                             )));
                             subtitle_track.try_set(Some(track));
                             subtitles_enabled.try_set(true);
                             send_heartbeat_now();
+                        }
+                    } else if is_yt {
+                        if !has_tracks {
+                            embedded_status.try_set(Some(
+                                "No subtitles or automatic captions available for this YouTube video."
+                                    .to_string(),
+                            ));
                         }
                     } else {
                         embedded_status.try_set(Some(
@@ -4751,9 +4807,19 @@ pub fn PlayerPage(
                         playsinline
                         on:loadedmetadata=move |_| {
                             if let Some(Some(v)) = video_ref.try_get_untracked() {
+                                let known_dur = stream_info
+                                    .try_get_untracked()
+                                    .flatten()
+                                    .and_then(|s| s.duration_sec)
+                                    .unwrap_or(0.0);
                                 let dur = v.duration();
-                                if dur.is_finite() && dur > 0.0 {
-                                    duration.try_set(dur);
+                                let best_dur = if dur.is_finite() && dur > 0.0 {
+                                    dur.max(known_dur)
+                                } else {
+                                    known_dur
+                                };
+                                if best_dur > 0.0 {
+                                    duration.try_set(best_dur);
                                 }
                                 buffered_ranges.try_set(preview::read_buffered_ranges(&v));
                                 let rate = settings.get_untracked().general.default_playback_rate;
@@ -4995,32 +5061,34 @@ pub fn PlayerPage(
                                 </div>
                             </Show>
 
-                            <SegmentedPicker
-                                name="player-sub-source"
-                                label="Subtitle source"
-                                size=ButtonSize::Small
-                                items=vec![
-                                    PickerItem::new("jimaku", "Jimaku.cc"),
-                                    PickerItem::new("embedded", "Embedded MKV"),
-                                    PickerItem::new("local", "Local File (.srt/.ass/.vtt)"),
-                                ]
-                                selected=Signal::derive(move || match sub_drawer_tab.get() {
-                                    SubtitleDrawerTab::Jimaku => "jimaku".to_string(),
-                                    SubtitleDrawerTab::Embedded => "embedded".to_string(),
-                                    SubtitleDrawerTab::LocalFile => "local".to_string(),
-                                })
-                                on_change=Callback::new(move |val: String| {
-                                    sub_drawer_tab.set(match val.as_str() {
-                                        "embedded" => SubtitleDrawerTab::Embedded,
-                                        "local" => SubtitleDrawerTab::LocalFile,
-                                        _ => SubtitleDrawerTab::Jimaku,
-                                    });
-                                })
-                            />
+                            <Show when=move || !is_youtube.get()>
+                                <SegmentedPicker
+                                    name="player-sub-source"
+                                    label="Subtitle source"
+                                    size=ButtonSize::Small
+                                    items=vec![
+                                        PickerItem::new("jimaku", "Jimaku.cc"),
+                                        PickerItem::new("embedded", "Embedded MKV"),
+                                        PickerItem::new("local", "Local File (.srt/.ass/.vtt)"),
+                                    ]
+                                    selected=Signal::derive(move || match sub_drawer_tab.get() {
+                                        SubtitleDrawerTab::Jimaku => "jimaku".to_string(),
+                                        SubtitleDrawerTab::Embedded => "embedded".to_string(),
+                                        SubtitleDrawerTab::LocalFile => "local".to_string(),
+                                    })
+                                    on_change=Callback::new(move |val: String| {
+                                        sub_drawer_tab.set(match val.as_str() {
+                                            "embedded" => SubtitleDrawerTab::Embedded,
+                                            "local" => SubtitleDrawerTab::LocalFile,
+                                            _ => SubtitleDrawerTab::Jimaku,
+                                        });
+                                    })
+                                />
+                            </Show>
                         </div>
                     </div>
 
-                    <Show when=move || sub_drawer_tab.get() == SubtitleDrawerTab::Jimaku>
+                    <Show when=move || !is_youtube.get() && sub_drawer_tab.get() == SubtitleDrawerTab::Jimaku>
                         <div class="jimaku-panel">
                             <div class="jimaku-search-row">
                                 <input
@@ -5380,24 +5448,34 @@ pub fn PlayerPage(
                         </div>
                     </Show>
 
-                    <Show when=move || sub_drawer_tab.get() == SubtitleDrawerTab::Embedded>
+                    <Show when=move || is_youtube.get() || sub_drawer_tab.get() == SubtitleDrawerTab::Embedded>
                         <div class="embedded-panel">
-                            <div class="ak-cluster">
-                                <Button
-                                    variant=ButtonVariant::Primary
-                                    disabled=Signal::derive(move || embedded_busy.get())
-                                    on_press=Callback::new(move |_| load_embedded_subs(None, false))
-                                >
-                                    {move || if embedded_busy.get() { "Scanning MKV..." } else { "Scan & Auto-Extract Japanese Track" }}
-                                </Button>
-                                <Button
-                                    variant=ButtonVariant::Secondary
-                                    disabled=Signal::derive(move || embedded_busy.get())
-                                    on_press=Callback::new(move |_| auto_extract_secondary_embedded())
-                                >
-                                    "Scan & Auto-Extract Secondary Track"
-                                </Button>
-                            </div>
+                            <Show when=move || !is_youtube.get()>
+                                <div class="ak-cluster">
+                                    <Button
+                                        variant=ButtonVariant::Primary
+                                        disabled=Signal::derive(move || embedded_busy.get())
+                                        on_press=Callback::new(move |_| load_embedded_subs(None, false))
+                                    >
+                                        {move || if embedded_busy.get() { "Scanning MKV..." } else { "Scan & Auto-Extract Japanese Track" }}
+                                    </Button>
+                                    <Button
+                                        variant=ButtonVariant::Secondary
+                                        disabled=Signal::derive(move || embedded_busy.get())
+                                        on_press=Callback::new(move |_| auto_extract_secondary_embedded())
+                                    >
+                                        "Scan & Auto-Extract Secondary Track"
+                                    </Button>
+                                </div>
+                            </Show>
+
+                            <Show when=move || is_youtube.get() && embedded_busy.get() && embedded_list.with(|l| l.is_empty())>
+                                <p class="miiru-muted-note">"Loading YouTube subtitles..."</p>
+                            </Show>
+
+                            <Show when=move || is_youtube.get() && !embedded_busy.get() && embedded_list.with(|l| l.is_empty())>
+                                <p class="miiru-muted-note">"No subtitles or automatic captions found for this YouTube video."</p>
+                            </Show>
 
                             <Show when=move || embedded_status.get().is_some()>
                                 <AkNotice tone=Tone::Info announce=true>
@@ -5411,13 +5489,22 @@ pub fn PlayerPage(
                                     key=|t| t.stream_index
                                     children=move |t| {
                                         let sidx = t.stream_index;
-                                        let label = format!(
-                                            "#{} [{}] {} ({})",
-                                            t.stream_index,
-                                            t.language.clone().unwrap_or_else(|| "und".into()),
-                                            t.title.clone().unwrap_or_else(|| "Untitled".into()),
-                                            t.codec
-                                        );
+                                        let is_yt_track = t.codec.starts_with("youtube");
+                                        let label = if is_yt_track {
+                                            format!(
+                                                "[{}] {}",
+                                                t.language.clone().unwrap_or_else(|| "und".into()),
+                                                t.title.clone().unwrap_or_else(|| "Subtitle".into())
+                                            )
+                                        } else {
+                                            format!(
+                                                "#{} [{}] {} ({})",
+                                                t.stream_index,
+                                                t.language.clone().unwrap_or_else(|| "und".into()),
+                                                t.title.clone().unwrap_or_else(|| "Untitled".into()),
+                                                t.codec
+                                            )
+                                        };
                                         view! {
                                             <div class="embedded-track-chip">
                                                 <span class="embedded-track-label">{label}</span>
@@ -5427,7 +5514,7 @@ pub fn PlayerPage(
                                                     disabled=Signal::derive(move || embedded_busy.get())
                                                     on_press=Callback::new(move |_| load_embedded_subs(Some(sidx), false))
                                                 >
-                                                    "Primary"
+                                                    {if is_yt_track { "Load" } else { "Primary" }}
                                                 </Button>
                                                 <Button
                                                     variant=ButtonVariant::Secondary
@@ -5436,7 +5523,7 @@ pub fn PlayerPage(
                                                     disabled=Signal::derive(move || embedded_busy.get())
                                                     on_press=Callback::new(move |_| load_embedded_subs(Some(sidx), true))
                                                 >
-                                                    "2nd"
+                                                    {if is_yt_track { "Load 2nd" } else { "2nd" }}
                                                 </Button>
                                             </div>
                                         }
@@ -5446,7 +5533,7 @@ pub fn PlayerPage(
                         </div>
                     </Show>
 
-                    <Show when=move || sub_drawer_tab.get() == SubtitleDrawerTab::LocalFile>
+                    <Show when=move || !is_youtube.get() && sub_drawer_tab.get() == SubtitleDrawerTab::LocalFile>
                         <div class="local-sub-grid">
                             <div class="local-sub-panel">
                                 <strong>"Primary Subtitle File"</strong>
