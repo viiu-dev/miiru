@@ -596,6 +596,54 @@ body {
   pointer-events: none;
 }
 
+/* Match cue sidebar height to the player & stack cue row action buttons vertically */
+@media (min-width: 56.01rem) {
+  .ak-ui .ak-player-layout {
+    --ak-player-sidebar-width: clamp(19rem, 24vw, 22.5rem);
+  }
+
+  .ak-ui .ak-player-layout-side {
+    position: relative;
+  }
+
+  .ak-ui .ak-player-sidebar {
+    position: absolute;
+    inset: 0;
+    inline-size: 100%;
+    min-inline-size: 0;
+    block-size: 100%;
+    max-block-size: none;
+  }
+}
+
+.ak-ui .ak-player-cue-row {
+  align-items: stretch;
+  gap: 0.15rem;
+}
+
+.ak-ui .ak-player-cue-btn {
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 0.16rem;
+  padding: 0.32rem 0.38rem;
+}
+
+.ak-ui .ak-player-cue-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.1rem;
+  padding: 0.1rem 0.08rem;
+  flex-shrink: 0;
+}
+
+.ak-ui .ak-player-cue-action {
+  inline-size: 1.4rem;
+  block-size: 1.4rem;
+}
+
 .miiru-subtitle-line {
   pointer-events: auto;
   user-select: text;

@@ -124,7 +124,21 @@ async fn resolve_yt_dlp_binary(http: &reqwest::Client, data_dir: &Path) -> Resul
     Ok(managed)
 }
 
+const ANDROID_VR_USER_AGENT: &str =
+    "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
+const ANDROID_USER_AGENT: &str =
+    "com.google.android.youtube/19.29.37 (Linux; U; Android 14) gzip";
+
+#[cfg(test)]
 fn parse_innertube_response(video_id: &str, body: &Value) -> Option<ResolvedYoutubeStream> {
+    parse_innertube_response_with_ua(video_id, body, ANDROID_VR_USER_AGENT)
+}
+
+fn parse_innertube_response_with_ua(
+    video_id: &str,
+    body: &Value,
+    user_agent: &str,
+) -> Option<ResolvedYoutubeStream> {
     let status = body
         .pointer("/playabilityStatus/status")
         .and_then(|v| v.as_str())
@@ -193,10 +207,7 @@ fn parse_innertube_response(video_id: &str, body: &Value) -> Option<ResolvedYout
         content_length,
         mime_type,
         file_ext,
-        http_headers: vec![(
-            "User-Agent".to_string(),
-            "com.google.android.youtube/19.29.37 (Linux; U; Android 14) gzip".to_string(),
-        )],
+        http_headers: vec![("User-Agent".to_string(), user_agent.to_string())],
     })
 }
 
@@ -204,42 +215,93 @@ async fn resolve_via_innertube(
     http: &reqwest::Client,
     video_id: &str,
 ) -> Option<ResolvedYoutubeStream> {
-    let payload = json!({
-        "context": {
-            "client": {
-                "clientName": "ANDROID",
-                "clientVersion": "19.29.37",
-                "androidSdkVersion": 34,
-                "hl": "en",
-                "gl": "US"
-            }
-        },
-        "videoId": video_id,
-        "contentCheckOk": true,
-        "racyCheckOk": true
-    });
+    let clients = [
+        (
+            "28",
+            "1.60.19",
+            ANDROID_VR_USER_AGENT,
+            json!({
+                "context": {
+                    "client": {
+                        "clientName": "ANDROID_VR",
+                        "clientVersion": "1.60.19",
+                        "deviceMake": "Oculus",
+                        "deviceModel": "Quest 3",
+                        "osName": "Android",
+                        "osVersion": "12L",
+                        "androidSdkVersion": 32,
+                        "hl": "en",
+                        "gl": "US"
+                    }
+                },
+                "videoId": video_id,
+                "contentCheckOk": true,
+                "racyCheckOk": true
+            }),
+        ),
+        (
+            "3",
+            "19.29.37",
+            ANDROID_USER_AGENT,
+            json!({
+                "context": {
+                    "client": {
+                        "clientName": "ANDROID",
+                        "clientVersion": "19.29.37",
+                        "androidSdkVersion": 34,
+                        "hl": "en",
+                        "gl": "US"
+                    }
+                },
+                "videoId": video_id,
+                "contentCheckOk": true,
+                "racyCheckOk": true
+            }),
+        ),
+    ];
 
-    let resp = tokio::time::timeout(
-        Duration::from_secs(7),
-        http.post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
-            .header(
-                "User-Agent",
-                "com.google.android.youtube/19.29.37 (Linux; U; Android 14) gzip",
-            )
-            .header("X-YouTube-Client-Name", "3")
-            .header("X-YouTube-Client-Version", "19.29.37")
-            .json(&payload)
-            .send(),
-    )
-    .await
-    .ok()?
-    .ok()?;
+    for (client_id, client_version, user_agent, payload) in clients {
+        let Ok(Ok(resp)) = tokio::time::timeout(
+            Duration::from_secs(6),
+            http.post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+                .header("User-Agent", user_agent)
+                .header("X-YouTube-Client-Name", client_id)
+                .header("X-YouTube-Client-Version", client_version)
+                .json(&payload)
+                .send(),
+        )
+        .await
+        else {
+            continue;
+        };
 
-    if !resp.status().is_success() {
-        return None;
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(body) = resp.json::<Value>().await else {
+            continue;
+        };
+        if let Some(resolved) = parse_innertube_response_with_ua(video_id, &body, user_agent) {
+            return Some(resolved);
+        }
     }
-    let body: Value = resp.json().await.ok()?;
-    parse_innertube_response(video_id, &body)
+    None
+}
+
+fn is_direct_progressive_format(fmt: &Value) -> bool {
+    let Some(url) = fmt.get("url").and_then(|x| x.as_str()).map(str::trim) else {
+        return false;
+    };
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return false;
+    }
+    let protocol = fmt.get("protocol").and_then(|x| x.as_str()).unwrap_or("");
+    if protocol.contains("m3u8") || protocol.contains("dash") || protocol == "mhtml" {
+        return false;
+    }
+    let vcodec = fmt.get("vcodec").and_then(|x| x.as_str()).unwrap_or("none");
+    let acodec = fmt.get("acodec").and_then(|x| x.as_str()).unwrap_or("none");
+    vcodec != "none" && acodec != "none"
 }
 
 fn parse_yt_dlp_json(video_id: &str, v: &Value) -> Result<ResolvedYoutubeStream> {
@@ -251,7 +313,37 @@ fn parse_yt_dlp_json(video_id: &str, v: &Value) -> Result<ResolvedYoutubeStream>
         .map(str::to_string)
         .unwrap_or_else(|| format!("YouTube ({video_id})"));
 
-    let stream_url = v
+    // Prefer top-level `url` if yt-dlp selected a direct progressive format, otherwise search `formats`.
+    let selected_fmt: &Value = if v
+        .get("url")
+        .and_then(|x| x.as_str())
+        .is_some_and(|u| !u.trim().is_empty() && !u.contains(".m3u8"))
+        && v.get("protocol")
+            .and_then(|x| x.as_str())
+            .is_none_or(|p| !p.contains("m3u8"))
+    {
+        v
+    } else if let Some(formats) = v.get("formats").and_then(|x| x.as_array()) {
+        let mut candidates: Vec<(u64, &Value)> = formats
+            .iter()
+            .filter(|fmt| is_direct_progressive_format(fmt))
+            .map(|fmt| {
+                let ext = fmt.get("ext").and_then(|x| x.as_str()).unwrap_or("");
+                let height = fmt.get("height").and_then(|x| x.as_u64()).unwrap_or(0);
+                let score = (if ext == "mp4" { 10_000 } else { 0 }) + height;
+                (score, fmt)
+            })
+            .collect();
+        candidates.sort_by(|a, b| b.0.cmp(&a.0));
+        candidates
+            .first()
+            .map(|(_, fmt)| *fmt)
+            .context("yt-dlp did not return any progressive HTTP stream format")?
+    } else {
+        v
+    };
+
+    let stream_url = selected_fmt
         .get("url")
         .and_then(|x| x.as_str())
         .map(str::trim)
@@ -259,8 +351,9 @@ fn parse_yt_dlp_json(video_id: &str, v: &Value) -> Result<ResolvedYoutubeStream>
         .context("yt-dlp did not return a direct progressive stream URL")?
         .to_string();
 
-    let file_ext = v
+    let file_ext = selected_fmt
         .get("ext")
+        .or_else(|| v.get("ext"))
         .and_then(|x| x.as_str())
         .unwrap_or("mp4")
         .to_string();
@@ -271,13 +364,17 @@ fn parse_yt_dlp_json(video_id: &str, v: &Value) -> Result<ResolvedYoutubeStream>
     }
     .to_string();
 
-    let content_length = v
+    let content_length = selected_fmt
         .get("filesize")
         .and_then(|x| x.as_u64())
-        .or_else(|| v.get("filesize_approx").and_then(|x| x.as_u64()));
+        .or_else(|| selected_fmt.get("filesize_approx").and_then(|x| x.as_u64()));
 
     let mut http_headers = Vec::new();
-    if let Some(obj) = v.get("http_headers").and_then(|x| x.as_object()) {
+    let headers_obj = selected_fmt
+        .get("http_headers")
+        .or_else(|| v.get("http_headers"))
+        .and_then(|x| x.as_object());
+    if let Some(obj) = headers_obj {
         for (k, val) in obj {
             if let Some(s) = val.as_str() {
                 http_headers.push((k.clone(), s.to_string()));
@@ -310,18 +407,36 @@ pub async fn resolve_youtube_stream(
 
     let ytdlp = resolve_yt_dlp_binary(http, data_dir).await?;
     let canonical_url = format!("https://www.youtube.com/watch?v={video_id}");
-    let out = tokio::process::Command::new(&ytdlp)
+    let mut out = tokio::process::Command::new(&ytdlp)
         .args([
             "--no-playlist",
             "--no-warnings",
+            "--extractor-args",
+            "youtube:player_client=android_vr,default",
             "--dump-single-json",
             "-f",
-            "22/18/b[ext=mp4]/b",
+            "22/18/b[protocol^=http][ext=mp4]/b[protocol^=http]/b",
             &canonical_url,
         ])
         .output()
         .await
         .context("running yt-dlp to resolve YouTube stream")?;
+
+    if !out.status.success() {
+        // Fallback: dump full format metadata without strict `-f` filter and let `parse_yt_dlp_json` pick from `formats`.
+        out = tokio::process::Command::new(&ytdlp)
+            .args([
+                "--no-playlist",
+                "--no-warnings",
+                "--extractor-args",
+                "youtube:player_client=android_vr,default",
+                "--dump-single-json",
+                &canonical_url,
+            ])
+            .output()
+            .await
+            .context("running yt-dlp fallback to resolve YouTube stream")?;
+    }
 
     ensure!(
         out.status.success(),

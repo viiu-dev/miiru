@@ -89,6 +89,7 @@ fn default_silence_min_gap_ms() -> u64 {
 
 /// Configuration for FlareSolverr Cloudflare bypass proxy.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct FlareSolverrConfig {
     pub enabled: bool,
     pub url: String,
@@ -119,6 +120,7 @@ pub struct FlareSolverrManageStatus {
 
 /// Subtitle providers (e.g. Jimaku.cc) and subtitle rendering preferences.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SubtitleProviderConfig {
     pub jimaku_enabled: bool,
     pub jimaku_api_key: String,
@@ -235,6 +237,7 @@ pub struct PlayerBarLayoutConfig {
 
 /// Playback and streaming cache preferences, plus mining media defaults.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct GeneralPreferences {
     pub stream_cache_mb: u64,
     pub default_playback_rate: f64,
@@ -455,6 +458,7 @@ pub struct DiscordStatusResponse {
 
 /// Full persisted application settings (scoped per user when accounts are added).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppSettings {
     pub theme: ThemeId,
     pub trackers: Vec<TrackerConfig>,

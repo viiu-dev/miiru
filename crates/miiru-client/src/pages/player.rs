@@ -1843,29 +1843,39 @@ pub fn PlayerPage(
 
     let toggle_blur_subtitles = move || {
         bump_controls();
-        let mut next = settings.get_untracked();
-        next.subtitles.blur_subtitles = !next.subtitles.blur_subtitles;
-        let msg = if next.subtitles.blur_subtitles {
+        let next_blur = !settings.with_untracked(|s| s.subtitles.blur_subtitles);
+        settings.update(|s| s.subtitles.blur_subtitles = next_blur);
+        let msg = if next_blur {
             "Subtitles blurred".to_string()
         } else {
             "Blur off".to_string()
         };
-        settings.try_set(next.clone());
-        let _ = persist_player_settings_cb.try_run((next, msg));
+        if !saved_settings.with_untracked(|s| s.atsumaru.client_id.trim().is_empty()) {
+            let mut to_persist = saved_settings.get_untracked();
+            to_persist.subtitles.blur_subtitles = next_blur;
+            let _ = persist_player_settings_cb.try_run((to_persist, msg));
+        } else {
+            let _ = show_mining_toast.try_run((true, msg));
+        }
     };
 
     let toggle_auto_pause_at_cue_end = move || {
         bump_controls();
-        let mut next = settings.get_untracked();
-        next.general.auto_pause_at_cue_end = !next.general.auto_pause_at_cue_end;
+        let next_ap = !settings.with_untracked(|s| s.general.auto_pause_at_cue_end);
+        settings.update(|s| s.general.auto_pause_at_cue_end = next_ap);
         autopause_state.try_set(AutoPauseCueState::default());
-        let msg = if next.general.auto_pause_at_cue_end {
+        let msg = if next_ap {
             "Auto-pause cue end: On".to_string()
         } else {
             "Auto-pause cue end: Off".to_string()
         };
-        settings.try_set(next.clone());
-        let _ = persist_player_settings_cb.try_run((next, msg));
+        if !saved_settings.with_untracked(|s| s.atsumaru.client_id.trim().is_empty()) {
+            let mut to_persist = saved_settings.get_untracked();
+            to_persist.general.auto_pause_at_cue_end = next_ap;
+            let _ = persist_player_settings_cb.try_run((to_persist, msg));
+        } else {
+            let _ = show_mining_toast.try_run((true, msg));
+        }
     };
 
     let mine_current = move || {
