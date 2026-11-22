@@ -89,6 +89,8 @@ pub struct Statistics {
     pub top_videos: Vec<VideoActivity>,
     pub progress: JapaneseProgress,
     pub history: Vec<MetricPoint>,
+    #[serde(default)]
+    pub histories: std::collections::BTreeMap<String, Vec<MetricPoint>>,
     pub pending: u64,
 }
 
@@ -268,6 +270,8 @@ pub struct Leaderboard {
     pub metrics: Vec<BoardMetric>,
     pub rows: Vec<Ranking>,
     pub participating: bool,
+    #[serde(default)]
+    pub unavailable_reason: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -282,4 +286,33 @@ pub struct Ranking {
     pub place: u64,
     pub name: String,
     pub amount: f64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct MetricPace {
+    pub current: f64,
+    pub per_day: f64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ForecastSnapshot {
+    pub today: String,
+    pub metrics: std::collections::BTreeMap<String, MetricPace>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CreateManualEntryRequest {
+    pub metric: String,
+    pub amount: f64,
+    pub occurred_at: Option<String>,
+    pub checkpoint: bool,
+    pub note: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ManualEntryResponse {
+    pub id: String,
+    pub metric: String,
+    pub amount: f64,
+    pub occurred_at: String,
 }

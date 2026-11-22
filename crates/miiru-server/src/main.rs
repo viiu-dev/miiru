@@ -259,6 +259,8 @@ async fn main() -> anyhow::Result<()> {
                 )
                 .route("/api/vocabulary-coverage", get(shinchoku_episode::coverage))
                 .route("/api/shinchoku/statistics", get(shinchoku::statistics))
+                .route("/api/shinchoku/forecasts", get(shinchoku::forecasts))
+                .route("/api/shinchoku/entries", post(shinchoku::create_manual_entry))
                 .route("/api/shinchoku/reports/{report}", get(shinchoku::report))
                 .route("/api/shinchoku/mined", get(shinchoku::mined_terms))
                 .route(

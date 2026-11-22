@@ -790,3 +790,15 @@ pub async fn sync_mining_statistics(action: &str) -> Result<usize, String> {
         .map_err(|error| format!("Network error: {error}"))?;
     Ok(parse_json_response::<SyncResult>(response).await?.queued)
 }
+
+pub async fn create_manual_entry(
+    req: &miiru_shared::shinchoku::CreateManualEntryRequest,
+) -> Result<miiru_shared::shinchoku::ManualEntryResponse, String> {
+    let response = Request::post("/api/shinchoku/entries")
+        .json(req)
+        .map_err(|error| format!("Serialize error: {error}"))?
+        .send()
+        .await
+        .map_err(|error| format!("Network error: {error}"))?;
+    parse_json_response(response).await
+}

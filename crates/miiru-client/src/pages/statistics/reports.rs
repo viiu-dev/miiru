@@ -1,5 +1,5 @@
 use aikyatchi::{
-    Badge, ButtonSize, Counter, EmptyState, LoadingSpinner, Notice, PickerItem, Section,
+    Badge, ButtonSize, Counter, EmptyState, Link, LoadingSpinner, Notice, PickerItem, Section,
     SegmentedPicker, Table, TableDensity, TableHeader, TableOptions, Tone,
 };
 use leptos::prelude::*;
@@ -131,10 +131,18 @@ fn Wrapped(data: LearningRecap) -> impl IntoView {
     .into_any()
 }
 
+fn leaderboard_href(base: &str) -> Option<String> {
+    let trimmed = base.trim().trim_end_matches('/');
+    (!trimmed.is_empty()).then(|| format!("{trimmed}/leaderboard"))
+}
+
 #[component]
-pub(super) fn LeaderboardPanel(revision: RwSignal<u64>) -> impl IntoView {
+pub(super) fn LeaderboardPanel(
+    revision: RwSignal<u64>,
+    shinchoku_url: Signal<String>,
+) -> impl IntoView {
     let period = RwSignal::new("month".to_string());
-    let metric = RwSignal::new(String::new());
+    let metric = RwSignal::new("mined_words".to_string());
     let board_state = RwSignal::new(None::<Result<Leaderboard, String>>);
     let fetch_seq = RwSignal::new(0_u64);
     let last_revision = RwSignal::new(revision.get_untracked());
@@ -143,10 +151,16 @@ pub(super) fn LeaderboardPanel(revision: RwSignal<u64>) -> impl IntoView {
         let rev = revision.get();
         let force_refresh = rev != last_revision.get_untracked();
         last_revision.set(rev);
+        let selected_metric = metric.get();
+        let effective_metric = if selected_metric.trim().is_empty() {
+            "mined_words"
+        } else {
+            selected_metric.as_str()
+        };
         let url = format!(
             "/api/shinchoku/reports/leaderboard?period={}&metric={}",
             period.get(),
-            urlencoding::encode(&metric.get())
+            urlencoding::encode(effective_metric)
         );
         super::spawn_cached_fetch::<Leaderboard, _>(
             url,
@@ -187,6 +201,9 @@ pub(super) fn LeaderboardPanel(revision: RwSignal<u64>) -> impl IntoView {
                     selected=Signal::derive(move || period.get())
                     on_change=Callback::new(move |value: String| period.set(value))
                 />
+                {move || leaderboard_href(&shinchoku_url.get()).map(|href| view! {
+                    <Link href=href>"Open Shinchoku Leaderboard"</Link>
+                })}
             </div>
 
             {move || {
@@ -197,6 +214,14 @@ pub(super) fn LeaderboardPanel(revision: RwSignal<u64>) -> impl IntoView {
                         <Notice tone=Tone::Danger announce=true>{error}</Notice>
                     }.into_any(),
                     Some(Ok(board)) => {
+                        if board.unavailable_reason.is_some() || (board.rows.is_empty() && board.metrics.is_empty()) {
+                            return view! {
+                                <EmptyState
+                                    title="No rankings available"
+                                    description="No learners have opted in yet. Opt in on Shinchoku to join."
+                                />
+                            }.into_any();
+                        }
                         let unit = board.metrics.iter()
                             .find(|item| item.key == board.metric)
                             .map(|item| item.unit.clone())
@@ -215,7 +240,7 @@ pub(super) fn LeaderboardPanel(revision: RwSignal<u64>) -> impl IntoView {
                             <div class="ak-stack">
                                 {(!board.participating).then(|| view! {
                                     <Notice tone=Tone::Info>
-                                        "Participation is disabled by default. Manage it from Shinchoku’s Leaderboard settings."
+                                        "Participation is off by default — opt in on Shinchoku to appear in rankings."
                                     </Notice>
                                 })}
                                 {(!metric_items.is_empty()).then(|| view! {
@@ -239,7 +264,7 @@ pub(super) fn LeaderboardPanel(revision: RwSignal<u64>) -> impl IntoView {
                                 {if empty {
                                     view! {
                                         <EmptyState
-                                            title="No rankings yet"
+                                            title="No entries yet"
                                             description="No shared activity for this period and metric."
                                         />
                                     }.into_any()

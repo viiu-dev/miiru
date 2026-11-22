@@ -9,7 +9,11 @@ use miiru_shared::shinchoku::{ActivityCounts, MetricPoint, MiningPage, Statistic
 
 use crate::api;
 use crate::icons::IconRefreshCw;
+mod forecasts;
+mod manual_entry;
 mod reports;
+use forecasts::ForecastsPanel;
+use manual_entry::ManualEntryPanel;
 use reports::{LeaderboardPanel, LearningWrapped};
 
 pub(super) fn format_grouped_decimal(value: f64, max_dp: usize) -> String {
@@ -186,12 +190,45 @@ pub(super) fn spawn_cached_fetch<T, R>(
     });
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StatsTab {
+    Overview,
+    Forecasts,
+    WatchMining,
+    LogEntry,
+}
+
+impl StatsTab {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Overview => "overview",
+            Self::Forecasts => "forecasts",
+            Self::WatchMining => "watch_mining",
+            Self::LogEntry => "log_entry",
+        }
+    }
+
+    fn from_key(key: &str) -> Self {
+        match key {
+            "forecasts" => Self::Forecasts,
+            "watch_mining" => Self::WatchMining,
+            "log_entry" => Self::LogEntry,
+            _ => Self::Overview,
+        }
+    }
+}
+
 #[component]
-pub fn StatisticsPage(configured: Signal<bool>, on_configure: Callback<()>) -> impl IntoView {
+pub fn StatisticsPage(
+    configured: Signal<bool>,
+    shinchoku_url: Signal<String>,
+    on_configure: Callback<()>,
+) -> impl IntoView {
+    let active_tab = RwSignal::new(StatsTab::Overview);
     let metric = RwSignal::new(Metric::Immersion);
     let days = RwSignal::new(30_i32);
     let revision = RwSignal::new(0_u64);
-    let stats_state = RwSignal::new(None::<Result<(Metric, Statistics), String>>);
+    let stats_state = RwSignal::new(None::<Result<Statistics, String>>);
     let fetch_seq = RwSignal::new(0_u64);
     let last_revision = RwSignal::new(0_u64);
     let refreshing = RwSignal::new(false);
@@ -199,8 +236,6 @@ pub fn StatisticsPage(configured: Signal<bool>, on_configure: Callback<()>) -> i
     Effect::new(move |_| {
         let rev = revision.get();
         let is_configured = configured.get();
-        let current_metric = metric.get();
-        let current_days = days.get();
         let force_refresh = rev != last_revision.get_untracked();
         last_revision.set(rev);
 
@@ -212,78 +247,50 @@ pub fn StatisticsPage(configured: Signal<bool>, on_configure: Callback<()>) -> i
             return;
         }
 
-        let url = format!(
-            "/api/shinchoku/statistics?metric={}&days={}",
-            current_metric.key(),
-            current_days
-        );
         spawn_cached_fetch::<Statistics, _>(
-            url,
+            "/api/shinchoku/statistics?days=365".to_string(),
             force_refresh,
             fetch_seq,
             stats_state,
             Some(refreshing),
-            move |stats| (current_metric, stats),
+            |stats| stats,
         );
     });
 
-    fn stats_metric_items() -> Vec<PickerItem> {
-        vec![
-            PickerItem::new("immersion", "Immersion"),
-            PickerItem::new("output", "Output"),
-            PickerItem::new("vocabulary", "Vocabulary"),
-            PickerItem::new("grammar", "Grammar"),
-        ]
-    }
-    fn stats_window_items() -> Vec<PickerItem> {
-        vec![
-            PickerItem::new("30", "30 days"),
-            PickerItem::new("90", "90 days"),
-            PickerItem::new("365", "365 days"),
-        ]
-    }
+    let tab_items = vec![
+        PickerItem::new("overview", "Overview"),
+        PickerItem::new("forecasts", "Forecasts"),
+        PickerItem::new("watch_mining", "Watch & Mining"),
+        PickerItem::new("log_entry", "Log Entry"),
+    ];
 
     view! {
         <div class="miiru-page ak-stack">
             <Section
                 title="Shinchoku Statistics"
-                description="Live watch telemetry, mined terms, and Japanese immersion progression."
+                description="Live watch telemetry, Japanese progression, forecasts, and manual logging."
             >
                 <Show when=move || configured.get()>
                     <div class="miiru-section-toolbar">
                         <SegmentedPicker
-                            name="stats-metric"
-                            label="Chart metric"
+                            name="stats-tab"
+                            label="Statistics sections"
                             size=ButtonSize::Small
-                            items=stats_metric_items()
-                            selected=Signal::derive(move || metric.get().key().to_string())
+                            items=tab_items.clone()
+                            selected=Signal::derive(move || active_tab.get().key().to_string())
                             on_change=Callback::new(move |value: String| {
-                                metric.set(Metric::from_key(&value));
+                                active_tab.set(StatsTab::from_key(&value));
                             })
                         />
-                        <div class="ak-cluster">
-                            <SegmentedPicker
-                                name="stats-days"
-                                label="Window"
-                                size=ButtonSize::Small
-                                items=stats_window_items()
-                                selected=Signal::derive(move || days.get().to_string())
-                                on_change=Callback::new(move |value: String| {
-                                    if let Ok(parsed) = value.parse::<i32>() {
-                                        days.set(parsed);
-                                    }
-                                })
-                            />
-                            <Button
-                                variant=ButtonVariant::Secondary
-                                size=ButtonSize::Small
-                                icon=statistics_refresh_icon
-                                disabled=Signal::derive(move || refreshing.get())
-                                on_press=Callback::new(move |_| revision.update(|n| *n += 1))
-                            >
-                                "Refresh"
-                            </Button>
-                        </div>
+                        <Button
+                            variant=ButtonVariant::Secondary
+                            size=ButtonSize::Small
+                            icon=statistics_refresh_icon
+                            disabled=Signal::derive(move || refreshing.get())
+                            on_press=Callback::new(move |_| revision.update(|n| *n += 1))
+                        >
+                            "Refresh"
+                        </Button>
                     </div>
                 </Show>
             </Section>
@@ -307,27 +314,57 @@ pub fn StatisticsPage(configured: Signal<bool>, on_configure: Callback<()>) -> i
                 }
             >
                 <div class="ak-stack">
-                    {move || match stats_state.get() {
-                        None => view! {
-                            <Section>
-                                <LoadingSpinner label="Loading Shinchoku statistics…" />
-                            </Section>
+                    {move || match active_tab.get() {
+                        StatsTab::Overview => view! {
+                            <div class="ak-stack">
+                                {move || match stats_state.get() {
+                                    None => view! {
+                                        <Section>
+                                            <LoadingSpinner label="Loading Shinchoku statistics…" />
+                                        </Section>
+                                    }.into_any(),
+                                    Some(Err(error)) => view! {
+                                        <Section>
+                                            <Notice tone=Tone::Danger announce=true>
+                                                {format!("Could not load Shinchoku statistics: {error}")}
+                                            </Notice>
+                                        </Section>
+                                    }.into_any(),
+                                    Some(Ok(stats)) => view! {
+                                        <OverviewDashboard stats=stats metric=metric days=days />
+                                    }.into_any(),
+                                }}
+                                <LearningWrapped revision=revision />
+                            </div>
                         }.into_any(),
-                        Some(Err(error)) => view! {
-                            <Section>
-                                <Notice tone=Tone::Danger announce=true>
-                                    {format!("Could not load Shinchoku statistics: {error}")}
-                                </Notice>
-                            </Section>
+                        StatsTab::Forecasts => view! {
+                            <ForecastsPanel revision=revision />
                         }.into_any(),
-                        Some(Ok((rendered_metric, stats))) => view! {
-                            <Dashboard stats=stats metric=rendered_metric />
+                        StatsTab::WatchMining => view! {
+                            <div class="ak-stack">
+                                {move || match stats_state.get() {
+                                    None => view! {
+                                        <Section title="Top videos" description="Last 30 days · UTC">
+                                            <LoadingSpinner label="Loading top videos…" />
+                                        </Section>
+                                    }.into_any(),
+                                    Some(Err(error)) => view! {
+                                        <Section title="Top videos" description="Last 30 days · UTC">
+                                            <Notice tone=Tone::Danger announce=true>{error}</Notice>
+                                        </Section>
+                                    }.into_any(),
+                                    Some(Ok(stats)) => view! {
+                                        <TopVideosSection videos=stats.top_videos />
+                                    }.into_any(),
+                                }}
+                                <MinedWords revision=revision />
+                                <LeaderboardPanel revision=revision shinchoku_url=shinchoku_url />
+                            </div>
+                        }.into_any(),
+                        StatsTab::LogEntry => view! {
+                            <ManualEntryPanel revision=revision />
                         }.into_any(),
                     }}
-
-                    <LearningWrapped revision=revision />
-                    <LeaderboardPanel revision=revision />
-                    <MinedWords revision=revision />
                 </div>
             </Show>
         </div>
@@ -368,29 +405,44 @@ fn Counts(counts: ActivityCounts) -> impl IntoView {
 }
 
 #[component]
-fn Dashboard(stats: Statistics, metric: Metric) -> impl IntoView {
+fn OverviewDashboard(
+    stats: Statistics,
+    metric: RwSignal<Metric>,
+    days: RwSignal<i32>,
+) -> impl IntoView {
     const VIISET_OVERVIEW: [(&str, &str, &str, u32, u8); 4] = [
         ("immersion", "Immersion", "Watch + listen + read · 40%", 1500, 40),
         ("output", "Output", "Speak + write · 10%", 100, 10),
-        ("vocabulary", "Vocabulary", "Target weight · 45%", 10000, 45),
-        ("grammar", "Grammar", "Target weight · 5%", 100, 5),
+        ("vocabulary", "Vocabulary", "45% weight", 10000, 45),
+        ("grammar", "Grammar", "5% weight", 100, 5),
     ];
     let progress_pct = (stats.progress.percentage.clamp(0.0, 100.0) * 100.0).round() / 100.0;
     let progress_metrics = stats.progress.metrics;
     let progress_opts = ProgressOptions {
         max: 100.0,
         animate: true,
-        show_percentage: true,
+        show_percentage: false,
         ..Default::default()
     };
-    let table_opts = TableOptions {
-        header: TableHeader::Tinted,
-        density: TableDensity::Compact,
-        striped: true,
-        hover_rows: true,
-        framed: true,
+    let pct_counter_opts = CounterOptions {
+        decimals: 2,
+        suffix: "%".into(),
         ..Default::default()
     };
+    let histories = stats.histories;
+    let fallback_history = stats.history;
+    let metric_items = vec![
+        PickerItem::new("immersion", "Immersion"),
+        PickerItem::new("output", "Output"),
+        PickerItem::new("vocabulary", "Vocabulary"),
+        PickerItem::new("grammar", "Grammar"),
+    ];
+    let window_items = vec![
+        PickerItem::new("7", "7 days"),
+        PickerItem::new("30", "30 days"),
+        PickerItem::new("90", "90 days"),
+        PickerItem::new("365", "365 days"),
+    ];
 
     view! {
         <div class="ak-stack">
@@ -400,32 +452,21 @@ fn Dashboard(stats: Statistics, metric: Metric) -> impl IntoView {
                 </Notice>
             })}
 
-            <div class="miiru-card-grid">
-                <Section
-                    title="Today"
-                    description=format!("{} · UTC", stats.date)
-                >
-                    <Counts counts=stats.today />
-                </Section>
-
-                <Section
-                    title="Last 30 days"
-                    description="Rolling UTC total"
-                >
-                    <Counts counts=stats.last_30_days />
-                </Section>
-            </div>
-
             <Section
                 title="Japanese learning progress"
-                description="Viiset stage progression computed from Immersion, Output, Vocabulary, and Grammar."
+                description="Weighted stage progression across your study goals."
             >
                 <div class="ak-stack">
-                    <div class="ak-cluster">
-                        <Badge tone=Tone::Info>
-                            {format!("Stage {} · {}", stats.progress.stage.stage, stats.progress.stage.title)}
-                        </Badge>
-                        <Badge tone=Tone::Neutral>{stats.progress.preset}</Badge>
+                    <div class="miiru-section-toolbar">
+                        <div class="ak-cluster">
+                            <Badge tone=Tone::Info>
+                                {format!("Stage {} · {}", stats.progress.stage.stage, stats.progress.stage.title)}
+                            </Badge>
+                            <Badge tone=Tone::Neutral>{stats.progress.preset}</Badge>
+                        </div>
+                        <strong class="miiru-kpi-value">
+                            <Counter value=progress_pct options=pct_counter_opts />
+                        </strong>
                     </div>
                     <ProgressBar
                         label="Stage completion"
@@ -459,55 +500,140 @@ fn Dashboard(stats: Statistics, metric: Metric) -> impl IntoView {
             </Section>
 
             <Section
-                title=format!("{} history", metric.label())
-                description="Daily progression across the selected window."
+                title="Metric history"
+                description="Daily progression across the selected metric and time range."
             >
-                <MetricHistory points=stats.history metric=metric />
+                <div class="ak-stack">
+                    <div class="miiru-section-toolbar">
+                        <SegmentedPicker
+                            name="stats-metric"
+                            label="Chart metric"
+                            size=ButtonSize::Small
+                            items=metric_items
+                            selected=Signal::derive(move || metric.get().key().to_string())
+                            on_change=Callback::new(move |value: String| {
+                                metric.set(Metric::from_key(&value));
+                            })
+                        />
+                        <SegmentedPicker
+                            name="stats-days"
+                            label="Window"
+                            size=ButtonSize::Small
+                            items=window_items
+                            selected=Signal::derive(move || days.get().to_string())
+                            on_change=Callback::new(move |value: String| {
+                                if let Ok(parsed) = value.parse::<i32>() {
+                                    days.set(parsed);
+                                }
+                            })
+                        />
+                    </div>
+                    {move || {
+                        let active = metric.get();
+                        let window = days.get().max(1) as usize;
+                        let all_points = histories
+                            .get(active.key())
+                            .cloned()
+                            .unwrap_or_else(|| fallback_history.clone());
+                        let points = if all_points.len() > window {
+                            all_points[all_points.len() - window..].to_vec()
+                        } else {
+                            all_points
+                        };
+                        view! { <MetricHistory points=points metric=active /> }
+                    }}
+                </div>
             </Section>
 
-            <Section
-                title="Top videos"
-                description="Last 30 days · UTC"
-            >
-                {if stats.top_videos.is_empty() {
-                    view! {
-                        <EmptyState
-                            title="No video activity recorded yet"
-                            description="Watch an episode while Shinchoku telemetry is enabled to populate top videos."
-                        />
-                    }.into_any()
-                } else {
-                    view! {
-                        <Table
-                            label="Top watched videos"
-                            options=table_opts
-                            head=|| view! {
-                                <tr>
-                                    <th scope="col">"Video"</th>
-                                    <th scope="col" data-align="end" data-nowrap="">"Watched"</th>
-                                    <th scope="col" data-align="end" data-nowrap="">"Pauses"</th>
-                                    <th scope="col" data-align="end" data-nowrap="">"Mined"</th>
-                                </tr>
-                            }
-                        >
-                            {stats.top_videos.into_iter().map(|video| view! {
-                                <tr>
-                                    <th scope="row">{video.title}</th>
-                                    <td data-align="end" data-nowrap="">{duration(video.counts.active_ms)}</td>
-                                    <td data-align="end" data-nowrap="">{video.counts.pause_count}</td>
-                                    <td data-align="end" data-nowrap="">{video.counts.terms_mined}</td>
-                                </tr>
-                            }).collect_view()}
-                        </Table>
-                    }.into_any()
-                }}
-            </Section>
+            <div class="miiru-card-grid">
+                <Section
+                    title="Today"
+                    description=format!("{} · UTC", stats.date)
+                >
+                    <Counts counts=stats.today />
+                </Section>
+
+                <Section
+                    title="Last 30 days"
+                    description="Rolling UTC total"
+                >
+                    <Counts counts=stats.last_30_days />
+                </Section>
+            </div>
         </div>
     }
 }
 
 #[component]
+fn TopVideosSection(videos: Vec<miiru_shared::shinchoku::VideoActivity>) -> impl IntoView {
+    let table_opts = TableOptions {
+        header: TableHeader::Tinted,
+        density: TableDensity::Compact,
+        striped: true,
+        hover_rows: true,
+        framed: true,
+        ..Default::default()
+    };
+
+    view! {
+        <Section
+            title="Top videos"
+            description="Last 30 days · UTC"
+        >
+            {if videos.is_empty() {
+                view! {
+                    <EmptyState
+                        title="No video activity recorded yet"
+                        description="Watch an episode while Shinchoku telemetry is enabled to populate top videos."
+                    />
+                }.into_any()
+            } else {
+                view! {
+                    <Table
+                        label="Top watched videos"
+                        options=table_opts
+                        head=|| view! {
+                            <tr>
+                                <th scope="col">"Video"</th>
+                                <th scope="col" data-align="end" data-nowrap="">"Watched"</th>
+                                <th scope="col" data-align="end" data-nowrap="">"Pauses"</th>
+                                <th scope="col" data-align="end" data-nowrap="">"Mined"</th>
+                            </tr>
+                        }
+                    >
+                        {videos.into_iter().map(|video| view! {
+                            <tr>
+                                <th scope="row">{video.title}</th>
+                                <td data-align="end" data-nowrap="">{duration(video.counts.active_ms)}</td>
+                                <td data-align="end" data-nowrap="">{video.counts.pause_count}</td>
+                                <td data-align="end" data-nowrap="">{video.counts.terms_mined}</td>
+                            </tr>
+                        }).collect_view()}
+                    </Table>
+                }.into_any()
+            }}
+        </Section>
+    }
+}
+
+fn trim_leading_zeros(points: Vec<MetricPoint>) -> Vec<MetricPoint> {
+    let start = points
+        .iter()
+        .position(|p| p.value.is_some_and(|v| v.is_finite() && v > 0.0))
+        .map(|idx| {
+            if idx > 0 && idx + 1 == points.len() {
+                idx - 1
+            } else {
+                idx
+            }
+        })
+        .unwrap_or(0);
+    points.into_iter().skip(start).collect()
+}
+
+#[component]
 fn MetricHistory(points: Vec<MetricPoint>, metric: Metric) -> impl IntoView {
+    let points = trim_leading_zeros(points);
     let finite: Vec<f64> = points
         .iter()
         .filter_map(|p| p.value)
