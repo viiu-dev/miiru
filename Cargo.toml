@@ -4,6 +4,7 @@ members = [
     "crates/miiru-shared",
     "crates/miiru-client",
     "crates/miiru-server",
+    "crates/miiru-launcher",
 ]
 
 [workspace.package]

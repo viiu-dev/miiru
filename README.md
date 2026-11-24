@@ -14,13 +14,14 @@ Miiru is a general-purpose language-learning media player. **No media files, tor
 
 ## Architecture
 
-Miiru is structured as a three-crate Cargo workspace so the client, server, and future mining/auth extensions stay cleanly separated:
+Miiru is structured as a four-crate Cargo workspace so the client, server, launcher, and future mining/auth extensions stay cleanly separated:
 
 ```text
 crates/
 ├── miiru-shared/   # Shared domain types, 13 aikyatchi theme keys, SRT/VTT/ASS subtitle parser
 ├── miiru-client/   # Leptos 0.8 + aikyatchi WebAssembly SPA (Search, Library, Player + Yomitan DOM overlay, Statistics, Settings)
-└── miiru-server/   # Axum HTTP API, librqbit ephemeral HTTP Range streaming, user-configured indexers, FlareSolverr, Jimaku.cc, SQLite
+├── miiru-server/   # Axum HTTP API, librqbit ephemeral HTTP Range streaming, user-configured indexers, FlareSolverr, Jimaku.cc, SQLite
+└── miiru-launcher/ # Lightweight native Rust desktop launcher (StatusNotifierItem tray, freedesktop notifications, single-instance)
 ```
 
 ### Key Design Decisions
@@ -41,7 +42,26 @@ crates/
 - For mining, Anki Desktop with the [AnkiConnect add-on](https://ankiweb.net/shared/info/2055492159), and Yomitan configured to add notes to Anki.
 - Optional: [FlareSolverr](https://github.com/FlareSolverr/FlareSolverr) running locally (default `http://localhost:8191/v1`) for user-configured sources protected by Cloudflare.
 
-### Start the Server
+### Install for Linux Desktop Launchers
+
+Build the full production release (Rust server, WebAssembly frontend, and native tray launcher) and install standard XDG user integration (`~/.local/bin`, `~/.local/share/miiru`, hicolor icons, and `miiru.desktop`):
+
+```sh
+./scripts/install.sh
+```
+
+Re-running `./scripts/install.sh` cleanly updates the binaries, frontend assets, icons, and desktop entry without touching existing user data. To uninstall while preserving your database and settings:
+
+```sh
+./scripts/uninstall.sh
+```
+
+Once installed, launch **Miiru** from any freedesktop-compliant Linux launcher (rofi, fuzzel, wofi, Noctalia, KDE, GNOME, etc.) or run `miiru` (or `miiru --no-browser` for tray-only startup):
+- Runs `miiru-server` in the background with a standard StatusNotifierItem (`Active`) system tray icon and desktop startup notification.
+- Clicking the tray icon (or launching Miiru again while already running) opens `http://127.0.0.1:3000` in your default browser via `xdg-open` without spawning duplicates.
+- Stores user data in `$XDG_DATA_HOME/miiru` (`~/.local/share/miiru`), optional config in `$XDG_CONFIG_HOME/miiru/config.json` (`~/.config/miiru/config.json`), and logs in `$XDG_STATE_HOME/miiru/miiru.log` (or `$XDG_DATA_HOME/miiru/logs/miiru.log`).
+
+### Start the Server (Development)
 `miiru-server`'s `build.rs` compiles `miiru-client` to WebAssembly and generates `wasm-bindgen` bindings automatically during `cargo build` / `cargo run`:
 
 ```bash
@@ -52,8 +72,10 @@ Then open **http://127.0.0.1:3000** in your browser (where Yomitan is installed)
 
 Environment variables:
 - `MIIRU_PORT` — HTTP port (default: `3000`)
-- `MIIRU_DB_PATH` — SQLite database path (default: `miiru.db`)
-- `MIIRU_TRACKERS_FILE` — Optional path to a local JSON array of `TrackerConfig` objects loaded on startup (default: `.miiru-trackers.json`, gitignored)
+- `MIIRU_DB_PATH` — SQLite database path (default: `./miiru.db` in a repo checkout with an existing database, otherwise `$XDG_DATA_HOME/miiru/miiru.db`)
+- `MIIRU_DATA_DIR` — Runtime data directory for downloads, FlareSolverr, and YouTube cache
+- `MIIRU_ASSETS_DIR` — Static frontend assets directory override
+- `MIIRU_TRACKERS_FILE` — Optional path to a local JSON array of `TrackerConfig` objects loaded on startup (default: `$XDG_CONFIG_HOME/miiru/trackers.json` or `.miiru-trackers.json`, gitignored)
 - `MIIRU_ANNOUNCE_TRACKERS` — Optional comma-separated list of announce URLs appended to synthesized magnet URIs when an indexer item provides an info hash
 - `MIIRU_DISCORD_CLIENT_ID` — Optional Discord Application ID for local Discord Rich Presence updates (shows active media title, total words mined, and latest mined word)
 

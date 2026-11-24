@@ -3,6 +3,7 @@ mod discord;
 mod episode;
 mod jimaku;
 mod mining;
+mod paths;
 mod releases;
 mod shinchoku;
 mod shinchoku_episode;
@@ -90,22 +91,22 @@ async fn main() -> anyhow::Result<()> {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(3000);
-    let db_path = std::env::var("MIIRU_DB_PATH")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("miiru.db"));
+    let db_path = paths::resolve_db_path();
+    let assets_dir = paths::resolve_assets_dir();
+    let data_dir = paths::resolve_data_dir(&db_path);
+    std::fs::create_dir_all(&data_dir)?;
+    tracing::info!(
+        "Miiru paths: db={}, data={}, assets={}",
+        db_path.display(),
+        data_dir.display(),
+        assets_dir.display()
+    );
 
-    let assets_dir = resolve_assets_dir();
     let db = Arc::new(Database::open(&db_path)?);
     let initial_settings = db.get_settings(None)?;
     let http = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(60))
         .build()?;
-
-    let data_dir = db_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(|p| p.join(".miiru-data"))
-        .unwrap_or_else(|| PathBuf::from(".miiru-data"));
     let streams = Arc::new(
         StreamManager::new(
             initial_settings.general.stream_cache_mb,
@@ -173,6 +174,7 @@ async fn main() -> anyhow::Result<()> {
 
     let app = Router::new()
         .route("/", get(serve_index))
+        .route("/api/health", get(health_check))
         .route("/style.css", get(serve_css))
         .route("/assets/aikyatchi.css", get(serve_aikyatchi_css))
         .route("/assets/aikyatchi.js", get(serve_aikyatchi_js))
@@ -327,16 +329,12 @@ async fn shutdown_signal() {
     }
 }
 
-fn resolve_assets_dir() -> PathBuf {
-    let manifest_assets = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets");
-    if manifest_assets.exists() {
-        return manifest_assets;
-    }
-    let cwd_assets = PathBuf::from("crates/miiru-server/assets");
-    if cwd_assets.exists() {
-        return cwd_assets;
-    }
-    PathBuf::from("assets")
+async fn health_check() -> impl IntoResponse {
+    Json(serde_json::json!({
+        "status": "ok",
+        "app": "miiru",
+        "version": env!("CARGO_PKG_VERSION"),
+    }))
 }
 
 async fn serve_index(State(state): State<AppState>) -> Response {

@@ -1417,8 +1417,7 @@ fn ensure_builtin_trackers(trackers: &mut Vec<TrackerConfig>) {
         }
     }
 
-    let local_path = std::env::var("MIIRU_TRACKERS_FILE")
-        .unwrap_or_else(|_| ".miiru-trackers.json".to_string());
+    let local_path = crate::paths::resolve_trackers_file();
     if let Ok(raw) = std::fs::read_to_string(&local_path) {
         if let Ok(extra) = serde_json::from_str::<Vec<TrackerConfig>>(&raw) {
             for item in extra {
