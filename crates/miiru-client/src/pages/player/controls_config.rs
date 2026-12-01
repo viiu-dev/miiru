@@ -74,6 +74,16 @@ fn icon_prev_cue() -> AnyView {
 fn icon_next_cue() -> AnyView {
     view! { <IconChevronRight size=15 /> }.into_any()
 }
+fn icon_pitch_black() -> AnyView {
+    view! {
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor"
+            stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="2" y="4" width="20" height="16" rx="2" />
+            <rect x="5" y="7" width="14" height="10" fill="currentColor" stroke="none" />
+        </svg>
+    }
+    .into_any()
+}
 
 /// Declarative registry of all player controls available in Miiru's player bar and settings popover.
 pub fn miiru_player_controls() -> Vec<PlayerCustomControl> {
@@ -149,6 +159,14 @@ pub fn miiru_player_controls() -> Vec<PlayerCustomControl> {
             .with_icon(icon_blur_sub)
             .with_kind(PlayerControlKind::Toggle)
             .with_priority(PlayerControlPriority::Secondary),
+        PlayerCustomControl::new(
+            "pitch-black-borders",
+            "Pitch-black video borders",
+            PlayerBarZone::SettingsPopover,
+        )
+        .with_icon(icon_pitch_black)
+        .with_kind(PlayerControlKind::Toggle)
+        .with_priority(PlayerControlPriority::Secondary),
         PlayerCustomControl::new("prev-cue", "Previous cue", PlayerBarZone::SettingsPopover)
             .with_icon(icon_prev_cue)
             .with_kind(PlayerControlKind::Action)

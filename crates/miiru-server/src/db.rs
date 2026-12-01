@@ -1444,6 +1444,7 @@ mod tests {
         let settings = db.get_settings(None).unwrap();
         assert_eq!(settings.theme, ThemeId::CatppuccinMocha);
         assert!(settings.general.auto_fetch_subtitles);
+        assert!(!settings.general.pitch_black_video_borders);
         let ids: Vec<_> = settings.trackers.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(ids, vec!["magnet"]);
     }
@@ -1455,6 +1456,7 @@ mod tests {
         settings.theme = ThemeId::RosePineMoon;
         settings.subtitles.jimaku_api_key = "secret-jimaku-key".to_string();
         settings.general.auto_fetch_subtitles = false;
+        settings.general.pitch_black_video_borders = true;
         settings.trackers.push(TrackerConfig {
             id: "custom-feed".into(),
             name: "Example RSS".into(),
@@ -1472,6 +1474,7 @@ mod tests {
         assert_eq!(reloaded.theme, ThemeId::RosePineMoon);
         assert_eq!(reloaded.subtitles.jimaku_api_key, "secret-jimaku-key");
         assert!(!reloaded.general.auto_fetch_subtitles);
+        assert!(reloaded.general.pitch_black_video_borders);
         assert!(reloaded.trackers.iter().any(|t| t.id == "custom-feed"));
     }
 

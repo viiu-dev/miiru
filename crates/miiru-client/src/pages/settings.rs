@@ -1260,6 +1260,13 @@ pub fn SettingsPage(
                                             })
                                         />
                                         <Checkbox
+                                            label="Pitch-black video borders (pure #000000 letterbox and pillarbox backdrop)"
+                                            checked=Signal::derive(move || settings.get().general.pitch_black_video_borders)
+                                            on_change=Callback::new(move |checked| {
+                                                settings.update(|s| s.general.pitch_black_video_borders = checked);
+                                            })
+                                        />
+                                        <Checkbox
                                             label="Auto-hide controls and cursor during playback"
                                             checked=Signal::derive(move || settings.get().general.auto_hide_controls)
                                             on_change=Callback::new(move |checked| {

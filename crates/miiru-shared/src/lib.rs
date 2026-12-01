@@ -255,6 +255,8 @@ pub struct GeneralPreferences {
     pub controls_hide_timeout_sec: u32,
     #[serde(default = "default_true")]
     pub transparent_control_bar: bool,
+    #[serde(default)]
+    pub pitch_black_video_borders: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub player_bar_layout: Option<PlayerBarLayoutConfig>,
     pub step_seconds: f64,
@@ -297,6 +299,7 @@ impl Default for GeneralPreferences {
             auto_hide_controls: true,
             controls_hide_timeout_sec: default_hide_timeout(),
             transparent_control_bar: true,
+            pitch_black_video_borders: false,
             player_bar_layout: None,
             step_seconds: 5.0,
             auto_fast_forward_silence: false,

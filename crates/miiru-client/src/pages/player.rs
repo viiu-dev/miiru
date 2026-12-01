@@ -46,8 +46,9 @@ use wasm_bindgen::{JsCast, closure::Closure};
 use web_sys::{FileReader, HtmlElement, HtmlInputElement};
 
 use aikyatchi::{
-    Badge, BufferedRange, Button, ButtonSize, ButtonVariant, Checkbox, EmptyState, MediaPlayer,
-    Notice as AkNotice, PickerItem, PlayerActionButton, PlayerActionPill, PlayerActionState,
+    Badge, BufferedRange, Button, ButtonSize, ButtonVariant, Checkbox, EmptyState, LoadingSpinner,
+    MediaPlayer, Notice as AkNotice, PickerItem, PlayerActionButton, PlayerActionPill,
+    PlayerActionState,
     PlayerControlBar, PlayerControlButton, PlayerControlPriority, PlayerControlSeparator,
     PlayerCueAction, PlayerCueItem, PlayerCueSidebar, PlayerFeedback, PlayerFeedbackEvent,
     PlayerFeedbackState, PlayerLayout, PlayerNotification, PlayerNotificationState,
@@ -1913,6 +1914,20 @@ pub fn PlayerPage(
         }
     };
 
+    let toggle_pitch_black_borders = move || {
+        bump_controls();
+        let next = !settings.with_untracked(|s| s.general.pitch_black_video_borders);
+        settings.update(|s| s.general.pitch_black_video_borders = next);
+        let msg = if next {
+            "Pitch-black video borders: On".to_string()
+        } else {
+            "Pitch-black video borders: Off".to_string()
+        };
+        let mut to_persist = saved_settings.get_untracked();
+        to_persist.general.pitch_black_video_borders = next;
+        let _ = persist_player_settings_cb.try_run((to_persist, msg));
+    };
+
     let mine_current = move || {
         bump_controls();
         let cues = active_cues.try_get_untracked().unwrap_or_default();
@@ -3609,6 +3624,7 @@ pub fn PlayerPage(
             info.as_ref().is_some_and(|s| {
                 s.state_label == "Offline"
                     || s.state_label == "Local"
+                    || s.info_hash.starts_with("local-")
                     || s.info_hash.starts_with("local:")
             })
         })
@@ -3625,18 +3641,14 @@ pub fn PlayerPage(
         let thumbnailer_hover = thumbnailer.clone();
         Effect::new(move |_| {
             let t = hover_time.get();
-            let allow_frame = match t {
-                Some(sec) => {
-                    is_offline_or_local.get()
-                        || buffered_ranges.with(|ranges| preview::is_time_buffered(sec, ranges))
-                }
-                None => false,
-            };
-            thumbnailer_hover.update_hover(t, allow_frame);
+            let dur = duration.get_untracked();
+            let fast = is_offline_or_local.get_untracked();
+            thumbnailer_hover.update_hover(t, dur, fast);
         });
     }
 
     let hover_thumb = thumbnailer.active_thumbnail();
+    let hover_thumb_loading = thumbnailer.is_loading();
     let timeline_segments = Memo::new(move |_| {
         let dur = duration.get();
         let (show_ch, hi_oped) =
@@ -3657,12 +3669,11 @@ pub fn PlayerPage(
         let offset = subtitle_offset_ms.get();
         let caption = subtitle_track
             .with(|track| preview::subtitle_at_time(track.as_ref(), t, offset));
-        let thumb_url = hover_thumb.get();
         Some(TimelinePreview {
             time: t,
             title,
             caption,
-            thumbnail_url: thumb_url,
+            thumbnail_url: None,
             thumbnail_alt: Some(format!("Frame at {}", format_player_time(t))),
         })
     });
@@ -3736,6 +3747,11 @@ pub fn PlayerPage(
                     "blur-sub",
                     "Blur subtitles",
                     settings.with(|s| s.subtitles.blur_subtitles),
+                )),
+                "pitch-black-borders" => out.push(PlayerSettingToggle::new(
+                    "pitch-black-borders",
+                    "Pitch-black video borders",
+                    settings.with(|s| s.general.pitch_black_video_borders),
                 )),
                 "loop-cue" => out.push(PlayerSettingToggle::new(
                     "loop-cue",
@@ -4036,6 +4052,22 @@ pub fn PlayerPage(
                 }
                 .into_any()
             }
+            "pitch-black-borders" => view! {
+                <PlayerControlButton
+                    label="Pitch-black video borders"
+                    active=Signal::derive(move || settings.with(|s| s.general.pitch_black_video_borders))
+                    priority=PlayerControlPriority::Secondary
+                    icon=|| view! {
+                        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor"
+                            stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <rect x="2" y="4" width="20" height="16" rx="2" />
+                            <rect x="5" y="7" width="14" height="10" fill="currentColor" stroke="none" />
+                        </svg>
+                    }.into_any()
+                    on_press=Callback::new(move |_| toggle_pitch_black_borders())
+                />
+            }
+            .into_any(),
             "prev-cue" => {
                 let sc = first_shortcut(Action::PrevCue).unwrap_or_default();
                 view! {
@@ -4681,6 +4713,32 @@ pub fn PlayerPage(
                                 buffered=buffered_ranges
                                 buffering=is_buffering
                                 preview=timeline_preview
+                                preview_thumbnail=move || {
+                                    view! {
+                                        {move || {
+                                            if let Some(url) = hover_thumb.get() {
+                                                let alt = hover_time
+                                                    .get_untracked()
+                                                    .map(|t| format!("Frame at {}", format_player_time(t)))
+                                                    .unwrap_or_else(|| "Preview frame".to_string());
+                                                view! {
+                                                    <img class="miiru-preview-thumb-img" src=url alt=alt />
+                                                }.into_any()
+                                            } else if hover_thumb_loading.get() {
+                                                view! {
+                                                    <div class="miiru-preview-thumb-loading">
+                                                        <LoadingSpinner label="Loading preview" />
+                                                    </div>
+                                                }.into_any()
+                                            } else {
+                                                view! {
+                                                    <div class="miiru-preview-thumb-empty"></div>
+                                                }.into_any()
+                                            }
+                                        }}
+                                    }
+                                    .into_any()
+                                }
                                 on_seek=Callback::new(move |time| {
                                     seek_to(time);
                                 })
@@ -4743,6 +4801,11 @@ pub fn PlayerPage(
                                                             toggle_blur_subtitles();
                                                         }
                                                     }
+                                                    "pitch-black-borders" => {
+                                                        if settings.with_untracked(|s| s.general.pitch_black_video_borders) != checked {
+                                                            toggle_pitch_black_borders();
+                                                        }
+                                                    }
                                                     "loop-cue" => {
                                                         if checked {
                                                             if loop_cue.get_untracked().is_none() {
@@ -4802,6 +4865,9 @@ pub fn PlayerPage(
                     <video
                         node_ref=video_ref
                         src=move || stream_url.get()
+                        data-pitch-black-borders=move || {
+                            settings.with(|s| s.general.pitch_black_video_borders).then_some("")
+                        }
                         preload="metadata"
                         autoplay=true
                         playsinline

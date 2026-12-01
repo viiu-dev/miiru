@@ -51,6 +51,8 @@ features = [
     "Storage",
     "Blob",
     "BlobPropertyBag",
+    "AbortController",
+    "AbortSignal",
     "Url",
     "UrlSearchParams",
     "HtmlAnchorElement",
