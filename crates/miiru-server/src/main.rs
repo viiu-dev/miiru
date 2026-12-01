@@ -196,6 +196,10 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/stream/{torrent_id}", delete(stop_stream))
         .route("/api/stream/{torrent_id}/{file_id}", get(stream_video))
         .route(
+            "/api/stream/{torrent_id}/{file_id}/thumbnail",
+            get(stream_thumbnail),
+        )
+        .route(
             "/api/stream/{torrent_id}/{file_id}/embedded-subs",
             get(stream_embedded_subs),
         )
@@ -728,6 +732,43 @@ async fn stream_video(
     {
         Ok(resp) => resp,
         Err(e) => json_error(StatusCode::BAD_GATEWAY, format!("{e:#}")),
+    }
+}
+
+#[derive(Deserialize)]
+struct ThumbnailQuery {
+    t: f64,
+}
+
+async fn stream_thumbnail(
+    State(state): State<AppState>,
+    Path((torrent_id, file_id)): Path<(usize, usize)>,
+    Query(query): Query<ThumbnailQuery>,
+) -> Response {
+    if !query.t.is_finite() || query.t < 0.0 {
+        return json_error(StatusCode::BAD_REQUEST, "Invalid thumbnail timestamp");
+    }
+    match state
+        .streams
+        .preview_thumbnail(torrent_id, file_id, query.t)
+        .await
+    {
+        Ok(jpeg) => {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::CONTENT_TYPE,
+                header::HeaderValue::from_static("image/jpeg"),
+            );
+            headers.insert(
+                header::CACHE_CONTROL,
+                header::HeaderValue::from_static("public, max-age=3600, immutable"),
+            );
+            (StatusCode::OK, headers, Body::from(jpeg)).into_response()
+        }
+        Err(e) => {
+            tracing::debug!(torrent_id, file_id, t = query.t, error = %e, "Preview thumbnail unavailable");
+            json_error(StatusCode::SERVICE_UNAVAILABLE, format!("{e:#}"))
+        }
     }
 }
 

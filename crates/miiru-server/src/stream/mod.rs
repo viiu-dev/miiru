@@ -1,5 +1,6 @@
 pub mod offline;
 pub mod storage;
+pub mod thumbnails;
 pub mod youtube;
 
 use std::{
@@ -168,6 +169,7 @@ pub struct StreamManager {
     next_local_id: AtomicUsize,
     media: parking_lot::Mutex<BTreeMap<(String, usize), Arc<tokio::sync::OnceCell<MediaProbe>>>>,
     pending_stop: tokio::sync::Mutex<BTreeSet<usize>>,
+    thumbnails: thumbnails::ThumbnailService,
 }
 
 impl StreamManager {
@@ -208,6 +210,7 @@ impl StreamManager {
             next_local_id: AtomicUsize::new(LOCAL_ID_START),
             media: Default::default(),
             pending_stop: Default::default(),
+            thumbnails: thumbnails::ThumbnailService::new(),
         })
     }
 
@@ -395,14 +398,19 @@ impl StreamManager {
     }
 
     pub async fn stop_stream(&self, torrent_id: usize) -> Result<()> {
-        if self.local_streams.lock().remove(&torrent_id).is_some() {
+        if let Some(local) = self.local_streams.lock().remove(&torrent_id) {
+            self.thumbnails.purge_stream(&local.info_hash);
             return Ok(());
         }
-        if self.remote_streams.lock().remove(&torrent_id).is_some() {
+        if let Some(remote) = self.remote_streams.lock().remove(&torrent_id) {
+            self.thumbnails.purge_stream(&remote.info_hash);
             return Ok(());
         }
         if self.downloads.hash_for_id(torrent_id).is_some() {
             return Ok(());
+        }
+        if let Ok(hash) = self.torrent_hash(torrent_id) {
+            self.thumbnails.purge_stream(&hash);
         }
         let mut pending = self.pending_stop.lock().await;
         if self.downloads.busy(torrent_id) {
@@ -710,6 +718,65 @@ impl StreamManager {
 
     pub async fn chapters(&self, torrent_id: usize, file_id: usize) -> Result<Vec<Chapter>> {
         Ok(self.probe_media(torrent_id, file_id).await?.chapters)
+    }
+
+    pub async fn preview_thumbnail(
+        &self,
+        torrent_id: usize,
+        file_id: usize,
+        time_sec: f64,
+    ) -> Result<bytes::Bytes> {
+        let (info_hash, source) = {
+            if let Some(local) = self.local_streams.lock().get(&torrent_id).cloned() {
+                (
+                    local.info_hash,
+                    thumbnails::ThumbnailSource::LocalFile(local.path),
+                )
+            } else if let Some(remote) = self.remote_streams.lock().get(&torrent_id).cloned() {
+                let source = if let Some(ref final_path) = remote.local_final_path {
+                    if final_path.is_file()
+                        && final_path.metadata().map(|m| m.len() > 0).unwrap_or(false)
+                    {
+                        thumbnails::ThumbnailSource::LocalFile(final_path.clone())
+                    } else {
+                        thumbnails::ThumbnailSource::HttpUrl(self.file_url(torrent_id, file_id))
+                    }
+                } else if remote.mux_done.load(Ordering::Acquire) {
+                    if let Some(ref growing_path) = remote.local_growing_path {
+                        if growing_path.is_file()
+                            && growing_path
+                                .metadata()
+                                .map(|m| m.len() > 0)
+                                .unwrap_or(false)
+                        {
+                            thumbnails::ThumbnailSource::LocalFile(growing_path.clone())
+                        } else {
+                            thumbnails::ThumbnailSource::HttpUrl(self.file_url(torrent_id, file_id))
+                        }
+                    } else {
+                        thumbnails::ThumbnailSource::HttpUrl(self.file_url(torrent_id, file_id))
+                    }
+                } else {
+                    thumbnails::ThumbnailSource::HttpUrl(self.file_url(torrent_id, file_id))
+                };
+                (remote.info_hash, source)
+            } else {
+                let hash = self.torrent_hash(torrent_id)?;
+                if let Some(path) = self.downloads.file(&hash, file_id) {
+                    (hash, thumbnails::ThumbnailSource::LocalFile(path))
+                } else {
+                    let _handle = self.torrent_handle(torrent_id)?;
+                    (
+                        hash,
+                        thumbnails::ThumbnailSource::HttpUrl(self.file_url(torrent_id, file_id)),
+                    )
+                }
+            }
+        };
+
+        self.thumbnails
+            .get_or_extract(info_hash, file_id, source, time_sec)
+            .await
     }
 
     pub async fn embedded_tracks(

@@ -644,6 +644,49 @@ body {
   block-size: 1.4rem;
 }
 
+/* Default video backdrop follows the active aikyatchi theme background */
+.ak-ui .ak-player-media:has(video) {
+  background: var(--ak-bg);
+}
+
+/* Pitch-black video borders (normal, theater/wide, fullscreen, and Document PiP) */
+.ak-ui .ak-player:has(video[data-pitch-black-borders]),
+.ak-ui .ak-player[data-fullscreen]:has(video[data-pitch-black-borders]),
+.ak-ui .ak-player:fullscreen:has(video[data-pitch-black-borders]),
+.ak-ui .ak-player:-webkit-full-screen:has(video[data-pitch-black-borders]),
+.ak-ui .ak-player-media:has(video[data-pitch-black-borders]),
+.ak-ui .ak-player-media > video[data-pitch-black-borders] {
+  background: #000000;
+  background-color: #000000;
+}
+
+.ak-ui .ak-player:has(video[data-pitch-black-borders]) {
+  border-color: #000000;
+}
+
+.ak-ui .ak-player:has(video[data-pitch-black-borders])::backdrop {
+  background: #000000;
+}
+
+/* Timeline hover preview thumbnail states */
+.ak-ui .ak-player-preview-thumb > .miiru-preview-thumb-img {
+  inline-size: 100%;
+  block-size: 100%;
+  object-fit: contain;
+  background: #000000;
+  display: block;
+}
+
+.ak-ui .ak-player-preview-thumb > .miiru-preview-thumb-loading,
+.ak-ui .ak-player-preview-thumb > .miiru-preview-thumb-empty {
+  inline-size: 100%;
+  block-size: 100%;
+  display: grid;
+  place-items: center;
+  background: var(--ak-subtle);
+  --ak-spinner-size: 1.4rem;
+}
+
 .miiru-subtitle-line {
   pointer-events: auto;
   user-select: text;
