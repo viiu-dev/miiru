@@ -20,7 +20,7 @@ dependencies = [
 [[package]]
 name = "aikyatchi"
 version = "0.1.0"
-source = "git+https://github.com/kouzan-org/aikyatchi#d9d510a27f49fd0f7bd9ec633d35af93d5c514fa"
+source = "git+https://github.com/kouzan-org/aikyatchi#7e6892d4fa4109ef81963b343ad27005d8b1d853"
 dependencies = [
  "leptos",
  "pulldown-cmark",
