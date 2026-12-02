@@ -479,7 +479,7 @@ pub fn HomePage(
             view! {
                 <Section
                     title="Currently Watching"
-                    description="Resume local playback sessions or join active Atsumaru Watch Together rooms."
+                    description="Resume local playback sessions or join active Watch Together rooms."
                 >
                     <div class="miiru-section-toolbar">
                         <div class="ak-cluster">

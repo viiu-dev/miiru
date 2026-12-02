@@ -26,7 +26,7 @@ fn standalone_url(base: &str, endpoint: &str) -> Result<Url> {
         format!("http://{base}")
     };
     let mut url =
-        Url::parse(&normalized).map_err(|_| anyhow::anyhow!("Enter a valid Atsumaru URL."))?;
+        Url::parse(&normalized).map_err(|_| anyhow::anyhow!("Enter a valid server URL."))?;
     if !matches!(url.scheme(), "http" | "https")
         || url.host().is_none()
         || !url.username().is_empty()
@@ -34,7 +34,7 @@ fn standalone_url(base: &str, endpoint: &str) -> Result<Url> {
         || url.query().is_some()
         || url.fragment().is_some()
     {
-        bail!("Enter an Atsumaru base URL without credentials, a query, or a fragment.");
+        bail!("Enter a server URL without credentials, a query, or a fragment.");
     }
     url.set_path(&format!(
         "{}/api/{endpoint}",
@@ -63,12 +63,12 @@ async fn request(
     query: &[(&str, &str)],
 ) -> Result<RequestBuilder> {
     if !config.is_configured(shinchoku) {
-        if config.use_shinchoku {
+        if config.uses_shinchoku() {
             bail!("Enter the server URL and account in Settings → Shinchoku.");
         }
-        bail!("Enter the server URL and API key in Settings → Atsumaru.");
+        bail!("Enter the server URL and API key in Settings → Watch together.");
     }
-    if config.use_shinchoku {
+    if config.uses_shinchoku() {
         let connection = Connection::new(&state.shinchoku_http, shinchoku).await?;
         return Ok(connection.watch_together_request(method, endpoint, query));
     }
@@ -125,11 +125,17 @@ async fn forward_atsumaru_json(
         Err(e) => {
             return json_error(
                 StatusCode::BAD_GATEWAY,
-                format!("Could not reach Atsumaru server: {e}"),
+                format!("Could not reach the Watch Together server: {e}"),
             );
         }
     };
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    if status == StatusCode::UNAUTHORIZED {
+        return json_error(
+            status,
+            "Authentication failed. Check your connection settings.",
+        );
+    }
     if status == StatusCode::NO_CONTENT {
         return StatusCode::NO_CONTENT.into_response();
     }
@@ -140,7 +146,7 @@ async fn forward_atsumaru_json(
         json_error(
             status,
             if text.is_empty() {
-                "Atsumaru error".to_string()
+                "Watch Together request failed".to_string()
             } else {
                 text
             },
@@ -188,7 +194,12 @@ pub(super) async fn test(
             Ok(h) if h.ok => Json(AtsumaruTestResponse {
                 ok: true,
                 message: format!(
-                    "Connected to Atsumaru ({} active room(s)).",
+                    "Connected to {} ({} active rooms).",
+                    if cfg.uses_shinchoku() {
+                        "Shinchoku"
+                    } else {
+                        "the server"
+                    },
                     h.active_rooms.unwrap_or(0)
                 ),
                 active_rooms: h.active_rooms.unwrap_or(0),
@@ -196,17 +207,17 @@ pub(super) async fn test(
             .into_response(),
             Ok(_) | Err(_) => Json(AtsumaruTestResponse {
                 ok: false,
-                message: "Unexpected response from Atsumaru server.".to_string(),
+                message: "Unexpected response from the Watch Together server.".to_string(),
                 active_rooms: 0,
             })
             .into_response(),
         },
         Ok(r) if r.status() == reqwest::StatusCode::UNAUTHORIZED => Json(AtsumaruTestResponse {
             ok: false,
-            message: if cfg.use_shinchoku {
+            message: if cfg.uses_shinchoku() {
                 "Authentication failed. Check your account in Settings → Shinchoku."
             } else {
-                "Authentication failed. Check the Atsumaru API key."
+                "Authentication failed. Check the server API key."
             }
             .to_string(),
             active_rooms: 0,
@@ -214,13 +225,16 @@ pub(super) async fn test(
         .into_response(),
         Ok(r) => Json(AtsumaruTestResponse {
             ok: false,
-            message: format!("Atsumaru returned HTTP {}.", r.status().as_u16()),
+            message: format!(
+                "The Watch Together server returned HTTP {}.",
+                r.status().as_u16()
+            ),
             active_rooms: 0,
         })
         .into_response(),
         Err(e) => Json(AtsumaruTestResponse {
             ok: false,
-            message: format!("Could not connect to Atsumaru: {e}"),
+            message: format!("Could not connect to the Watch Together server: {e}"),
             active_rooms: 0,
         })
         .into_response(),

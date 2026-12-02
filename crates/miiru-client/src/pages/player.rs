@@ -1971,7 +1971,7 @@ pub fn PlayerPage(
             .unwrap_or_else(|| info.name.clone());
         if !settings.with_untracked(AppSettings::watch_together_configured) {
             wt_error.try_set(Some(
-                "Configure Watch Together in Settings → Atsumaru.".to_string(),
+                "Set up Watch together in Settings → Watch together.".to_string(),
             ));
             return;
         }
@@ -4295,7 +4295,7 @@ pub fn PlayerPage(
                                     variant=ButtonVariant::Secondary
                                     size=ButtonSize::Small
                                     pressed=Signal::derive(move || wt_room_id.get().is_some())
-                                    accessible_label="Watch Together on Atsumaru"
+                                    accessible_label="Watch together"
                                     on_press=Callback::new(move |_| {
                                         wt_modal_open.set(true);
                                         if wt_room_id.get_untracked().is_none() {
@@ -6064,11 +6064,11 @@ pub fn PlayerPage(
                             on:click=move |ev| ev.stop_propagation()
                         >
                             <Section
-                                title="Watch Together — Atsumaru"
-                                description="Peers connected to the same Atsumaru server see this title in Currently Watching. Pausing lets you mine words without stopping others, and resuming speeds up playback until you catch up."
+                                title="Watch together"
+                                description="People on the same server can join from Currently Watching. Pausing lets you mine words without stopping others, and resuming speeds up playback until you catch up."
                             >
                                 <div id="wt-host-modal-title" class="ak-visually-hidden">
-                                    "Watch Together — Atsumaru"
+                                    "Watch together"
                                 </div>
                                 <div class="ak-stack">
                                     <Show when=move || wt_room_id.get().is_some()>

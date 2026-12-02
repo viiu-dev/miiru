@@ -39,7 +39,7 @@ pub enum SettingsTab {
     Player,
     General,
     Mining,
-    Atsumaru,
+    WatchTogether,
     Discord,
     Shinchoku,
     Binds,
@@ -55,7 +55,7 @@ impl SettingsTab {
             SettingsTab::Player => "player",
             SettingsTab::General => "general",
             SettingsTab::Mining => "mining",
-            SettingsTab::Atsumaru => "atsumaru",
+            SettingsTab::WatchTogether => "watch-together",
             SettingsTab::Discord => "discord",
             SettingsTab::Shinchoku => "shinchoku",
             SettingsTab::Binds => "binds",
@@ -71,7 +71,7 @@ impl SettingsTab {
             "player" => Some(SettingsTab::Player),
             "general" => Some(SettingsTab::General),
             "mining" => Some(SettingsTab::Mining),
-            "atsumaru" => Some(SettingsTab::Atsumaru),
+            "watch-together" | "atsumaru" => Some(SettingsTab::WatchTogether),
             "discord" => Some(SettingsTab::Discord),
             "shinchoku" => Some(SettingsTab::Shinchoku),
             "binds" => Some(SettingsTab::Binds),
@@ -99,7 +99,7 @@ fn tab_icon_general() -> AnyView {
 fn tab_icon_mining() -> AnyView {
     view! { <IconSparkles size=15 /> }.into_any()
 }
-fn tab_icon_atsumaru() -> AnyView {
+fn tab_icon_watch_together() -> AnyView {
     view! { <IconUsers size=15 /> }.into_any()
 }
 fn tab_icon_discord() -> AnyView {
@@ -322,7 +322,7 @@ pub fn SettingsPage(
         NavItem::new("player", "Player", "#settings/player").with_icon(tab_icon_player),
         NavItem::new("general", "General", "#settings/general").with_icon(tab_icon_general),
         NavItem::new("mining", "Anki Mining", "#settings/mining").with_icon(tab_icon_mining),
-        NavItem::new("atsumaru", "Atsumaru", "#settings/atsumaru").with_icon(tab_icon_atsumaru),
+        NavItem::new("watch-together", "Watch together", "#settings/watch-together").with_icon(tab_icon_watch_together),
         NavItem::new("discord", "Discord RPC", "#settings/discord").with_icon(tab_icon_discord),
         NavItem::new("shinchoku", "Shinchoku", "#settings/shinchoku").with_icon(tab_icon_shinchoku),
         NavItem::new("binds", "Keybinds", "#settings/binds").with_icon(tab_icon_binds),
@@ -1567,39 +1567,43 @@ pub fn SettingsPage(
                         <MiningSettingsPanel settings=settings on_save=save_current_action />
                     </Show>
 
-                    // 6. Atsumaru
-                    <Show when=move || active_tab.get() == SettingsTab::Atsumaru>
+                    // 6. Watch together
+                    <Show when=move || active_tab.get() == SettingsTab::WatchTogether>
                         <Section
-                            title="Atsumaru (Watch Together)"
+                            title="Watch together"
                             description="Watch episodes in sync and share mined Anki cards."
                         >
                             <div class="ak-stack">
                                 <div class="miiru-form-grid">
                                     <label
                                         class="ak-cluster"
-                                        for="atsumaru-use-shinchoku"
+                                        for="watch-together-use-standalone"
                                         style="min-block-size: 48px"
                                     >
                                         <input
-                                            id="atsumaru-use-shinchoku"
+                                            id="watch-together-use-standalone"
                                             type="checkbox"
-                                            prop:checked=move || settings.with(|s| s.atsumaru.use_shinchoku)
+                                            prop:checked=move || !settings.with(|s| s.atsumaru.uses_shinchoku())
                                             on:change=move |ev| {
                                                 let checked = event_target_checked(&ev);
-                                                settings.update(|s| s.atsumaru.use_shinchoku = checked);
+                                                settings.update(|s| s.atsumaru.use_shinchoku = Some(!checked));
                                                 show_atsumaru_key.set(false);
                                                 atsumaru_test_status.set(None);
                                             }
                                         />
-                                        "Use my Shinchoku account"
+                                        "Use a standalone server"
                                     </label>
                                     <Show
-                                        when=move || !settings.with(|s| s.atsumaru.use_shinchoku)
+                                        when=move || !settings.with(|s| s.atsumaru.uses_shinchoku())
                                         fallback=|| view! {
-                                            <p>"Set up your server URL and account in Settings → Shinchoku."</p>
+                                            <p>
+                                                "Watch together uses your Shinchoku account. Connect it in "
+                                                <a href="#settings/shinchoku">"Shinchoku settings"</a>
+                                                "."
+                                            </p>
                                         }
                                     >
-                                        <Field label="Atsumaru Server URL">
+                                        <Field label="Server URL">
                                             <input
                                                 class="ak-input"
                                                 type="url"
@@ -1617,7 +1621,6 @@ pub fn SettingsPage(
                                                 <input
                                                     class="ak-input miiru-flex-1"
                                                     type=move || if show_atsumaru_key.get() { "text" } else { "password" }
-                                                    placeholder="Generated api_key from atsumaru config.toml"
                                                     prop:value=move || settings.get().atsumaru.api_key
                                                     on:input=move |ev| {
                                                         let v = event_target_value(&ev);
