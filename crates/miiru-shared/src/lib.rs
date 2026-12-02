@@ -328,6 +328,7 @@ fn default_atsumaru_display_name() -> String {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AtsumaruConfig {
+    pub use_shinchoku: Option<bool>,
     pub url: String,
     pub api_key: String,
     pub client_id: String,
@@ -338,6 +339,7 @@ pub struct AtsumaruConfig {
 impl Default for AtsumaruConfig {
     fn default() -> Self {
         Self {
+            use_shinchoku: None,
             url: String::new(),
             api_key: String::new(),
             client_id: String::new(),
@@ -347,8 +349,18 @@ impl Default for AtsumaruConfig {
 }
 
 impl AtsumaruConfig {
-    pub fn is_configured(&self) -> bool {
-        !self.url.trim().is_empty() && !self.api_key.trim().is_empty()
+    pub fn uses_shinchoku(&self) -> bool {
+        // Older settings stored only a standalone URL and API key.
+        self.use_shinchoku
+            .unwrap_or_else(|| self.url.trim().is_empty() && self.api_key.trim().is_empty())
+    }
+
+    pub fn is_configured(&self, shinchoku: &shinchoku::ShinchokuConfig) -> bool {
+        if self.uses_shinchoku() {
+            shinchoku.is_configured()
+        } else {
+            !self.url.trim().is_empty() && !self.api_key.trim().is_empty()
+        }
     }
 }
 
@@ -498,6 +510,10 @@ impl Default for AppSettings {
 }
 
 impl AppSettings {
+    pub fn watch_together_configured(&self) -> bool {
+        self.atsumaru.is_configured(&self.shinchoku)
+    }
+
     pub fn anki_highlights(&self) -> mining::AnkiHighlights {
         self.subtitles
             .anki_highlights
@@ -2390,6 +2406,24 @@ mod tests {
         assert!(css.contains("background-color: rgba(30, 30, 46, 0.50);"));
         assert!(css.contains("font-size: 34px;"));
         assert!(css.contains("3px 3px 2px"));
+    }
+
+    #[test]
+    fn watch_together_defaults_to_shinchoku_and_preserves_an_existing_server() {
+        assert!(AtsumaruConfig::default().uses_shinchoku());
+        let old_empty: AtsumaruConfig =
+            serde_json::from_str(r#"{"url":"","api_key":""}"#).unwrap();
+        assert!(old_empty.uses_shinchoku());
+        let old_standalone: AtsumaruConfig =
+            serde_json::from_str(r#"{"url":"http://localhost:4000","api_key":"local-test"}"#)
+                .unwrap();
+        assert!(!old_standalone.uses_shinchoku());
+        assert!(old_standalone.is_configured(&shinchoku::ShinchokuConfig::default()));
+        let switched = AtsumaruConfig {
+            use_shinchoku: Some(true),
+            ..old_standalone
+        };
+        assert!(switched.uses_shinchoku());
     }
 
     #[test]

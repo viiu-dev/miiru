@@ -156,7 +156,7 @@ fn unwrap_account_key(value: &WrappedKey, salt: &str, wrapping: &[u8; 32]) -> Re
     Ok(clear.try_into()?)
 }
 
-struct Connection<'a> {
+pub(super) struct Connection<'a> {
     http: &'a reqwest::Client,
     base: Url,
     username: &'a str,
@@ -164,7 +164,7 @@ struct Connection<'a> {
 }
 
 impl<'a> Connection<'a> {
-    async fn new(http: &'a reqwest::Client, config: &'a ShinchokuConfig) -> Result<Self> {
+    pub(super) async fn new(http: &'a reqwest::Client, config: &'a ShinchokuConfig) -> Result<Self> {
         validate_settings(config)?;
         if !config.is_configured() {
             bail!("Connect an account in Settings → Shinchoku to view statistics.");
@@ -280,6 +280,15 @@ impl<'a> Connection<'a> {
         self.http
             .request(method, Self::url(&self.base, endpoint, query))
             .basic_auth(self.username, Some(&self.credentials.sign_in))
+    }
+
+    pub(super) fn watch_together_request(
+        &self,
+        method: reqwest::Method,
+        endpoint: &str,
+        query: &[(&str, &str)],
+    ) -> reqwest::RequestBuilder {
+        self.request(method, &format!("atsumaru/{endpoint}"), query)
     }
 
     async fn get<T: DeserializeOwned>(&self, endpoint: &str, query: &[(&str, &str)]) -> Result<T> {

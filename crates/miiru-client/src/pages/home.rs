@@ -95,7 +95,7 @@ pub fn HomePage(
         if !is_active.get() {
             return;
         }
-        let configured_atsumaru = settings.with(|s| s.atsumaru.is_configured());
+        let configured_atsumaru = settings.with(|s| s.watch_together_configured());
         let refresh = move || {
             leptos::task::spawn_local(async move {
                 if let Ok(list) = api::get_json("/api/downloads").await {
@@ -390,7 +390,7 @@ pub fn HomePage(
     };
 
     let refresh_library_action = Callback::new(move |_| {
-        let configured_atsumaru = settings.with_untracked(|s| s.atsumaru.is_configured());
+        let configured_atsumaru = settings.with_untracked(|s| s.watch_together_configured());
         leptos::task::spawn_local(async move {
             if let Ok(list) = api::fetch_watch_sessions().await {
                 sessions.try_set(list);
@@ -479,7 +479,7 @@ pub fn HomePage(
             view! {
                 <Section
                     title="Currently Watching"
-                    description="Resume local playback sessions or join active Atsumaru Watch Together rooms."
+                    description="Resume local playback sessions or join active Watch Together rooms."
                 >
                     <div class="miiru-section-toolbar">
                         <div class="ak-cluster">
