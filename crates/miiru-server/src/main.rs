@@ -1,3 +1,4 @@
+mod atsumaru;
 mod db;
 mod discord;
 mod episode;
@@ -29,9 +30,8 @@ use jimaku::JimakuClient;
 use miiru_shared::{
     clean_anime_title, extract_anime_title_candidates, normalize_anime_group_key,
     mining::{MiningCaptureRequest, MiningCatalogRequest, MiningStealRequest},
-    AppSettings, AtsumaruConfig, AtsumaruRoomSummary, AtsumaruTestResponse, CreateAtsumaruRoomRequest,
-    CreateBookmarkRequest, FlareSolverrConfig, JoinAtsumaruRoomRequest, PlaybackHeartbeat,
-    ShareMinedWordRequest, StartStreamRequest, SyncAtsumaruRoomRequest, UpsertFavouriteRequest,
+    AppSettings, CreateBookmarkRequest, FlareSolverrConfig, PlaybackHeartbeat, StartStreamRequest,
+    UpsertFavouriteRequest,
 };
 use serde::{Deserialize, Serialize};
 use stream::StreamManager;
@@ -285,20 +285,20 @@ async fn main() -> anyhow::Result<()> {
                 .route("/api/mining/known-words", get(get_known_anki_words))
                 .route("/api/bookmarks", get(get_bookmarks).post(post_bookmark))
                 .route("/api/bookmarks/{id}", delete(delete_bookmark))
-                .route("/api/atsumaru/test", post(atsumaru_test))
+                .route("/api/atsumaru/test", post(atsumaru::test))
                 .route(
                     "/api/atsumaru/rooms",
-                    get(atsumaru_list_rooms).post(atsumaru_create_room),
+                    get(atsumaru::list_rooms).post(atsumaru::create_room),
                 )
-                .route("/api/atsumaru/rooms/{room_id}/join", post(atsumaru_join_room))
-                .route("/api/atsumaru/rooms/{room_id}/sync", post(atsumaru_sync_room))
+                .route("/api/atsumaru/rooms/{room_id}/join", post(atsumaru::join_room))
+                .route("/api/atsumaru/rooms/{room_id}/sync", post(atsumaru::sync_room))
                 .route("/api/discord/status", get(get_discord_status))
                 .route("/api/discord/test", post(test_discord_connection))
                 .route(
                     "/api/atsumaru/rooms/{room_id}/mined",
-                    post(atsumaru_share_mined).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
+                    post(atsumaru::share_mined).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
                 )
-                .route("/api/atsumaru/rooms/{room_id}", delete(atsumaru_leave_room))
+                .route("/api/atsumaru/rooms/{room_id}", delete(atsumaru::leave_room))
                 .route_layer(middleware::from_fn(local_origin)),
         )
         .layer(TraceLayer::new_for_http())
@@ -1448,319 +1448,6 @@ async fn delete_bookmark(State(state): State<AppState>, Path(id): Path<i64>) -> 
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
-}
-
-fn atsumaru_endpoint(base: &str, suffix: &str) -> Result<String, Response> {
-    let trimmed = base.trim().trim_end_matches('/');
-    if trimmed.is_empty() {
-        return Err(json_error(
-            StatusCode::BAD_REQUEST,
-            "Configure Atsumaru server URL and API key in Settings → Atsumaru.",
-        ));
-    }
-    let normalized = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        trimmed.to_string()
-    } else {
-        format!("http://{trimmed}")
-    };
-    let parsed = url::Url::parse(&normalized)
-        .map_err(|e| json_error(StatusCode::BAD_REQUEST, format!("Invalid Atsumaru URL: {e}")))?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return Err(json_error(
-            StatusCode::BAD_REQUEST,
-            "Atsumaru URL must use HTTP or HTTPS.",
-        ));
-    }
-    Ok(format!(
-        "{}{}",
-        normalized.trim_end_matches('/'),
-        suffix
-    ))
-}
-
-fn atsumaru_cfg_from_db(state: &AppState) -> Result<AtsumaruConfig, Response> {
-    let settings = state
-        .db
-        .get_settings(None)
-        .map_err(|e| json_error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    if !settings.atsumaru.is_configured() {
-        return Err(json_error(
-            StatusCode::BAD_REQUEST,
-            "Atsumaru is not configured in Settings → Atsumaru.",
-        ));
-    }
-    Ok(settings.atsumaru)
-}
-
-async fn forward_atsumaru_json(
-    http: &reqwest::Client,
-    method: reqwest::Method,
-    url: &str,
-    api_key: &str,
-    body: Option<serde_json::Value>,
-) -> Response {
-    let mut builder = http
-        .request(method, url)
-        .timeout(std::time::Duration::from_secs(10))
-        .header(header::AUTHORIZATION, format!("Bearer {}", api_key.trim()));
-    if let Some(json_body) = body {
-        builder = builder.json(&json_body);
-    }
-    let resp = match builder.send().await {
-        Ok(r) => r,
-        Err(e) => {
-            return json_error(
-                StatusCode::BAD_GATEWAY,
-                format!("Could not reach Atsumaru server: {e}"),
-            );
-        }
-    };
-    let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-    if status == StatusCode::NO_CONTENT {
-        return StatusCode::NO_CONTENT.into_response();
-    }
-    let text = resp.text().await.unwrap_or_default();
-    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
-        (status, Json(val)).into_response()
-    } else if !status.is_success() {
-        json_error(status, if text.is_empty() { "Atsumaru error".to_string() } else { text })
-    } else {
-        status.into_response()
-    }
-}
-
-async fn atsumaru_test(
-    State(state): State<AppState>,
-    Json(cfg): Json<AtsumaruConfig>,
-) -> Response {
-    let url = match atsumaru_endpoint(&cfg.url, "/api/health") {
-        Ok(u) => u,
-        Err(_) => {
-            return Json(AtsumaruTestResponse {
-                ok: false,
-                message: "Enter a valid Atsumaru HTTP/HTTPS URL.".to_string(),
-                active_rooms: 0,
-            })
-            .into_response();
-        }
-    };
-    if cfg.api_key.trim().is_empty() {
-        return Json(AtsumaruTestResponse {
-            ok: false,
-            message: "Enter the API key from Atsumaru config.toml.".to_string(),
-            active_rooms: 0,
-        })
-        .into_response();
-    }
-    #[derive(Deserialize)]
-    struct UpstreamHealth {
-        ok: bool,
-        active_rooms: Option<usize>,
-    }
-    match state
-        .http
-        .get(&url)
-        .timeout(std::time::Duration::from_secs(6))
-        .header(header::AUTHORIZATION, format!("Bearer {}", cfg.api_key.trim()))
-        .send()
-        .await
-    {
-        Ok(r) if r.status().is_success() => match r.json::<UpstreamHealth>().await {
-            Ok(h) if h.ok => Json(AtsumaruTestResponse {
-                ok: true,
-                message: format!(
-                    "Connected to Atsumaru ({} active room(s)).",
-                    h.active_rooms.unwrap_or(0)
-                ),
-                active_rooms: h.active_rooms.unwrap_or(0),
-            })
-            .into_response(),
-            Ok(_) | Err(_) => Json(AtsumaruTestResponse {
-                ok: false,
-                message: "Unexpected response from Atsumaru server.".to_string(),
-                active_rooms: 0,
-            })
-            .into_response(),
-        },
-        Ok(r) if r.status() == reqwest::StatusCode::UNAUTHORIZED => Json(AtsumaruTestResponse {
-            ok: false,
-            message: "Authentication failed: check the Atsumaru API key.".to_string(),
-            active_rooms: 0,
-        })
-        .into_response(),
-        Ok(r) => Json(AtsumaruTestResponse {
-            ok: false,
-            message: format!("Atsumaru returned HTTP {}.", r.status().as_u16()),
-            active_rooms: 0,
-        })
-        .into_response(),
-        Err(e) => Json(AtsumaruTestResponse {
-            ok: false,
-            message: format!("Could not connect to Atsumaru: {e}"),
-            active_rooms: 0,
-        })
-        .into_response(),
-    }
-}
-
-async fn atsumaru_list_rooms(State(state): State<AppState>) -> Response {
-    let settings = match state.db.get_settings(None) {
-        Ok(s) => s,
-        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
-    };
-    if !settings.atsumaru.is_configured() {
-        return Json(Vec::<AtsumaruRoomSummary>::new()).into_response();
-    }
-    let url = match atsumaru_endpoint(&settings.atsumaru.url, "/api/rooms") {
-        Ok(u) => u,
-        Err(resp) => return resp,
-    };
-    forward_atsumaru_json(
-        &state.http,
-        reqwest::Method::GET,
-        &url,
-        &settings.atsumaru.api_key,
-        None,
-    )
-    .await
-}
-
-async fn atsumaru_create_room(
-    State(state): State<AppState>,
-    Json(mut req): Json<CreateAtsumaruRoomRequest>,
-) -> Response {
-    let cfg = match atsumaru_cfg_from_db(&state) {
-        Ok(c) => c,
-        Err(resp) => return resp,
-    };
-    if req.host_client_id.trim().is_empty() {
-        req.host_client_id = cfg.client_id.clone();
-    }
-    if req.host_name.trim().is_empty() {
-        req.host_name = cfg.display_name.clone();
-    }
-    if req.anime_title.is_none() {
-        let cleaned = clean_anime_title(&req.torrent_title);
-        if !cleaned.is_empty() {
-            req.anime_title = Some(cleaned);
-        }
-    }
-    let url = match atsumaru_endpoint(&cfg.url, "/api/rooms") {
-        Ok(u) => u,
-        Err(resp) => return resp,
-    };
-    let val = serde_json::to_value(req).unwrap_or_default();
-    forward_atsumaru_json(&state.http, reqwest::Method::POST, &url, &cfg.api_key, Some(val)).await
-}
-
-async fn atsumaru_join_room(
-    State(state): State<AppState>,
-    Path(room_id): Path<String>,
-    Json(mut req): Json<JoinAtsumaruRoomRequest>,
-) -> Response {
-    let cfg = match atsumaru_cfg_from_db(&state) {
-        Ok(c) => c,
-        Err(resp) => return resp,
-    };
-    if req.client_id.trim().is_empty() {
-        req.client_id = cfg.client_id.clone();
-    }
-    if req.display_name.trim().is_empty() {
-        req.display_name = cfg.display_name.clone();
-    }
-    let url = match atsumaru_endpoint(
-        &cfg.url,
-        &format!("/api/rooms/{}/join", urlencoding::encode(&room_id)),
-    ) {
-        Ok(u) => u,
-        Err(resp) => return resp,
-    };
-    let val = serde_json::to_value(req).unwrap_or_default();
-    forward_atsumaru_json(&state.http, reqwest::Method::POST, &url, &cfg.api_key, Some(val)).await
-}
-
-async fn atsumaru_sync_room(
-    State(state): State<AppState>,
-    Path(room_id): Path<String>,
-    Json(mut req): Json<SyncAtsumaruRoomRequest>,
-) -> Response {
-    let cfg = match atsumaru_cfg_from_db(&state) {
-        Ok(c) => c,
-        Err(resp) => return resp,
-    };
-    if req.client_id.trim().is_empty() {
-        req.client_id = cfg.client_id.clone();
-    }
-    if req.display_name.trim().is_empty() {
-        req.display_name = cfg.display_name.clone();
-    }
-    let url = match atsumaru_endpoint(
-        &cfg.url,
-        &format!("/api/rooms/{}/sync", urlencoding::encode(&room_id)),
-    ) {
-        Ok(u) => u,
-        Err(resp) => return resp,
-    };
-    let val = serde_json::to_value(req).unwrap_or_default();
-    forward_atsumaru_json(&state.http, reqwest::Method::POST, &url, &cfg.api_key, Some(val)).await
-}
-
-async fn atsumaru_share_mined(
-    State(state): State<AppState>,
-    Path(room_id): Path<String>,
-    Json(mut req): Json<ShareMinedWordRequest>,
-) -> Response {
-    let cfg = match atsumaru_cfg_from_db(&state) {
-        Ok(c) => c,
-        Err(resp) => return resp,
-    };
-    if req.client_id.trim().is_empty() {
-        req.client_id = cfg.client_id.clone();
-    }
-    if req.miner_name.trim().is_empty() {
-        req.miner_name = cfg.display_name.clone();
-    }
-    let url = match atsumaru_endpoint(
-        &cfg.url,
-        &format!("/api/rooms/{}/mined", urlencoding::encode(&room_id)),
-    ) {
-        Ok(u) => u,
-        Err(resp) => return resp,
-    };
-    let val = serde_json::to_value(req).unwrap_or_default();
-    forward_atsumaru_json(&state.http, reqwest::Method::POST, &url, &cfg.api_key, Some(val)).await
-}
-
-#[derive(Deserialize)]
-struct LeaveRoomQuery {
-    client_id: Option<String>,
-}
-
-async fn atsumaru_leave_room(
-    State(state): State<AppState>,
-    Path(room_id): Path<String>,
-    Query(query): Query<LeaveRoomQuery>,
-) -> Response {
-    let cfg = match atsumaru_cfg_from_db(&state) {
-        Ok(c) => c,
-        Err(resp) => return resp,
-    };
-    let cid = query
-        .client_id
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| cfg.client_id.clone());
-    let url = match atsumaru_endpoint(
-        &cfg.url,
-        &format!(
-            "/api/rooms/{}?client_id={}",
-            urlencoding::encode(&room_id),
-            urlencoding::encode(&cid)
-        ),
-    ) {
-        Ok(u) => u,
-        Err(resp) => return resp,
-    };
-    forward_atsumaru_json(&state.http, reqwest::Method::DELETE, &url, &cfg.api_key, None).await
 }
 
 #[cfg(test)]

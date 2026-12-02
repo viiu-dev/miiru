@@ -1571,51 +1571,76 @@ pub fn SettingsPage(
                     <Show when=move || active_tab.get() == SettingsTab::Atsumaru>
                         <Section
                             title="Atsumaru (Watch Together)"
-                            description="Connect Miiru to a centralized Atsumaru matchmaking server to watch episodes in sync and share mined Anki cards."
+                            description="Watch episodes in sync and share mined Anki cards."
                         >
                             <div class="ak-stack">
                                 <div class="miiru-form-grid">
-                                    <Field label="Atsumaru Server URL">
+                                    <label
+                                        class="ak-cluster"
+                                        for="atsumaru-use-shinchoku"
+                                        style="min-block-size: 48px"
+                                    >
                                         <input
-                                            class="ak-input"
-                                            type="url"
-                                            placeholder="http://127.0.0.1:4242"
-                                            prop:value=move || settings.get().atsumaru.url
-                                            on:input=move |ev| {
-                                                let v = event_target_value(&ev);
-                                                settings.update(|s| s.atsumaru.url = v);
+                                            id="atsumaru-use-shinchoku"
+                                            type="checkbox"
+                                            prop:checked=move || settings.with(|s| s.atsumaru.use_shinchoku)
+                                            on:change=move |ev| {
+                                                let checked = event_target_checked(&ev);
+                                                settings.update(|s| s.atsumaru.use_shinchoku = checked);
+                                                show_atsumaru_key.set(false);
                                                 atsumaru_test_status.set(None);
                                             }
                                         />
-                                    </Field>
-                                    <Field label="API Key">
-                                        <div class="miiru-input-action-row">
+                                        "Use my Shinchoku account"
+                                    </label>
+                                    <Show
+                                        when=move || !settings.with(|s| s.atsumaru.use_shinchoku)
+                                        fallback=|| view! {
+                                            <p>"Set up your server URL and account in Settings → Shinchoku."</p>
+                                        }
+                                    >
+                                        <Field label="Atsumaru Server URL">
                                             <input
-                                                class="ak-input miiru-flex-1"
-                                                type=move || if show_atsumaru_key.get() { "text" } else { "password" }
-                                                placeholder="Generated api_key from atsumaru config.toml"
-                                                prop:value=move || settings.get().atsumaru.api_key
+                                                class="ak-input"
+                                                type="url"
+                                                placeholder="http://127.0.0.1:4242"
+                                                prop:value=move || settings.get().atsumaru.url
                                                 on:input=move |ev| {
                                                     let v = event_target_value(&ev);
-                                                    settings.update(|s| s.atsumaru.api_key = v);
+                                                    settings.update(|s| s.atsumaru.url = v);
                                                     atsumaru_test_status.set(None);
                                                 }
                                             />
-                                            <Button
-                                                variant=ButtonVariant::Ghost
-                                                size=ButtonSize::Small
-                                                accessible_label="Toggle API key visibility"
-                                                on_press=Callback::new(move |_| show_atsumaru_key.update(|v| *v = !*v))
-                                            >
-                                                <Show
-                                                    when=move || show_atsumaru_key.get()
-                                                    fallback=|| view! { <IconEye size=15 /> }
+                                        </Field>
+                                        <Field label="API Key">
+                                            <div class="miiru-input-action-row">
+                                                <input
+                                                    class="ak-input miiru-flex-1"
+                                                    type=move || if show_atsumaru_key.get() { "text" } else { "password" }
+                                                    placeholder="Generated api_key from atsumaru config.toml"
+                                                    prop:value=move || settings.get().atsumaru.api_key
+                                                    on:input=move |ev| {
+                                                        let v = event_target_value(&ev);
+                                                        settings.update(|s| s.atsumaru.api_key = v);
+                                                        atsumaru_test_status.set(None);
+                                                    }
+                                                />
+                                                <Button
+                                                    variant=ButtonVariant::Ghost
+                                                    size=ButtonSize::Small
+                                                    accessible_label="Toggle API key visibility"
+                                                    on_press=Callback::new(move |_| show_atsumaru_key.update(|v| *v = !*v))
                                                 >
-                                                    <IconEyeOff size=15 />
-                                                </Show>
-                                            </Button>
-                                        </div>
-                                    </Field>
+                                                    <Show
+                                                        when=move || show_atsumaru_key.get()
+                                                        fallback=|| view! { <IconEye size=15 /> }
+                                                    >
+                                                        <IconEyeOff size=15 />
+                                                    </Show>
+                                                </Button>
+                                            </div>
+                                        </Field>
+                                    </Show>
                                     <Field label="Display Name">
                                         <input
                                             class="ak-input"

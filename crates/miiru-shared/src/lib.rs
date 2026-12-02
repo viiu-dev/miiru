@@ -328,6 +328,7 @@ fn default_atsumaru_display_name() -> String {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AtsumaruConfig {
+    pub use_shinchoku: bool,
     pub url: String,
     pub api_key: String,
     pub client_id: String,
@@ -338,6 +339,7 @@ pub struct AtsumaruConfig {
 impl Default for AtsumaruConfig {
     fn default() -> Self {
         Self {
+            use_shinchoku: false,
             url: String::new(),
             api_key: String::new(),
             client_id: String::new(),
@@ -347,8 +349,12 @@ impl Default for AtsumaruConfig {
 }
 
 impl AtsumaruConfig {
-    pub fn is_configured(&self) -> bool {
-        !self.url.trim().is_empty() && !self.api_key.trim().is_empty()
+    pub fn is_configured(&self, shinchoku: &shinchoku::ShinchokuConfig) -> bool {
+        if self.use_shinchoku {
+            shinchoku.is_configured()
+        } else {
+            !self.url.trim().is_empty() && !self.api_key.trim().is_empty()
+        }
     }
 }
 
@@ -498,6 +504,10 @@ impl Default for AppSettings {
 }
 
 impl AppSettings {
+    pub fn watch_together_configured(&self) -> bool {
+        self.atsumaru.is_configured(&self.shinchoku)
+    }
+
     pub fn anki_highlights(&self) -> mining::AnkiHighlights {
         self.subtitles
             .anki_highlights

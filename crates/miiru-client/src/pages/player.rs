@@ -1578,7 +1578,7 @@ pub fn PlayerPage(
                                 (wt_room_id.try_get_untracked().flatten(), result.shared_card.clone())
                             {
                                 let cfg_wt = settings.get_untracked().atsumaru;
-                                if cfg_wt.is_configured() {
+                                if settings.with_untracked(AppSettings::watch_together_configured) {
                                     leptos::task::spawn_local(async move {
                                         let _ = api::share_atsumaru_mined_word(
                                             &rid,
@@ -1969,10 +1969,9 @@ pub fn PlayerPage(
             .find(|f| f.file_id == fid)
             .map(|f| f.name.clone())
             .unwrap_or_else(|| info.name.clone());
-        let cfg = settings.get_untracked().atsumaru;
-        if !cfg.is_configured() {
+        if !settings.with_untracked(AppSettings::watch_together_configured) {
             wt_error.try_set(Some(
-                "Configure Atsumaru Server URL and API key in Settings → Atsumaru.".to_string(),
+                "Configure Watch Together in Settings → Atsumaru.".to_string(),
             ));
             return;
         }
@@ -2233,7 +2232,7 @@ pub fn PlayerPage(
                             stream_info.try_get_untracked(),
                         ) {
                             let cfg_wt = settings.get_untracked().atsumaru;
-                            if cfg_wt.is_configured() {
+                            if settings.with_untracked(AppSettings::watch_together_configured) {
                                 last_wt_sync_ms.try_set(now_wt_ms);
                                 wt_sync_started_ms.try_set(now_wt_ms);
                                 let raw_cfg_cid = cfg_wt.client_id.trim().to_string();
@@ -4291,7 +4290,7 @@ pub fn PlayerPage(
                                 <span>{move || if is_current_favourited.get() { "Saved" } else { "Favourite" }}</span>
                             </Button>
 
-                            <Show when=move || settings.with(|s| s.atsumaru.is_configured()) || wt_room_id.get().is_some()>
+                            <Show when=move || settings.with(|s| s.watch_together_configured()) || wt_room_id.get().is_some()>
                                 <Button
                                     variant=ButtonVariant::Secondary
                                     size=ButtonSize::Small
