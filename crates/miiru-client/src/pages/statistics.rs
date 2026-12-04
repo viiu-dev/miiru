@@ -1,9 +1,9 @@
 use aikyatchi::{
-    Badge, Button, ButtonSize, ButtonVariant, ChartAxis, ChartOptions, ChartPoint, Counter,
-    CounterOptions, EmptyState, Field, LineChart, LineCurve, Link, LoadingSpinner, Notice,
-    PickerItem, ProgressBar, ProgressOptions, Section, SegmentedPicker, Table, TableDensity,
-    TableHeader, TableOptions, Tone,
+    Badge, Button, ButtonSize, ButtonVariant, ChartAxis, ChartOptions, ChartPoint, ColumnChart, ColumnEntry, Counter,
+    CounterOptions, EmptyState, Field, LineChart, Link, LoadingSpinner, Notice,
+    PickerItem, PieChart, PieOptions, PieSlice, ProgressBar, ProgressOptions, Section, SegmentedPicker, Tone,
 };
+use chrono::NaiveDate;
 use leptos::prelude::*;
 use miiru_shared::shinchoku::{ActivityCounts, MetricPoint, MiningPage, Statistics};
 
@@ -80,16 +80,6 @@ impl Metric {
             Self::Vocabulary => "vocabulary",
             Self::Kanji => "kanji",
             Self::Grammar => "grammar",
-        }
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Immersion => "Immersion",
-            Self::Output => "Output",
-            Self::Vocabulary => "Vocabulary",
-            Self::Kanji => "Kanji",
-            Self::Grammar => "Grammar",
         }
     }
 
@@ -235,7 +225,7 @@ pub fn StatisticsPage(
     } else {
         Metric::Immersion
     });
-    let days = RwSignal::new(30_i32);
+    let days = RwSignal::new(7_i32);
     let revision = RwSignal::new(0_u64);
     let stats_state = RwSignal::new(None::<Result<Statistics, String>>);
     let fetch_seq = RwSignal::new(0_u64);
@@ -284,34 +274,29 @@ pub fn StatisticsPage(
 
     view! {
         <div class="miiru-page ak-stack">
-            <Section
-                title="Shinchoku Statistics"
-                description="Live watch telemetry, Japanese progression, forecasts, and manual logging."
-            >
-                <Show when=move || configured.get()>
-                    <div class="miiru-section-toolbar">
-                        <SegmentedPicker
-                            name="stats-tab"
-                            label="Statistics sections"
-                            size=ButtonSize::Small
-                            items=tab_items.clone()
-                            selected=Signal::derive(move || active_tab.get().key().to_string())
-                            on_change=Callback::new(move |value: String| {
-                                active_tab.set(StatsTab::from_key(&value));
-                            })
-                        />
-                        <Button
-                            variant=ButtonVariant::Secondary
-                            size=ButtonSize::Small
-                            icon=statistics_refresh_icon
-                            disabled=Signal::derive(move || refreshing.get())
-                            on_press=Callback::new(move |_| revision.update(|n| *n += 1))
-                        >
-                            "Refresh"
-                        </Button>
-                    </div>
-                </Show>
-            </Section>
+            <Show when=move || configured.get()>
+                <div class="miiru-section-toolbar">
+                    <SegmentedPicker
+                        name="stats-tab"
+                        label="Statistics sections"
+                        size=ButtonSize::Small
+                        items=tab_items.clone()
+                        selected=Signal::derive(move || active_tab.get().key().to_string())
+                        on_change=Callback::new(move |value: String| {
+                            active_tab.set(StatsTab::from_key(&value));
+                        })
+                    />
+                    <Button
+                        variant=ButtonVariant::Secondary
+                        size=ButtonSize::Small
+                        icon=statistics_refresh_icon
+                        disabled=Signal::derive(move || refreshing.get())
+                        on_press=Callback::new(move |_| revision.update(|n| *n += 1))
+                    >
+                        "Refresh"
+                    </Button>
+                </div>
+            </Show>
 
             <Show
                 when=move || configured.get()
@@ -331,7 +316,7 @@ pub fn StatisticsPage(
                     </Section>
                 }
             >
-                <div class="ak-stack">
+                <div data-ak-motion=move || active_tab.get().key() class="ak-stack">
                     {move || match active_tab.get() {
                         StatsTab::Overview => view! {
                             <div class="ak-stack">
@@ -359,7 +344,7 @@ pub fn StatisticsPage(
                             <ForecastsPanel revision=revision />
                         }.into_any(),
                         StatsTab::WatchMining => view! {
-                            <div class="ak-stack">
+                            <div class="miiru-watch-mining">
                                 {move || match stats_state.get() {
                                     None => view! {
                                         <Section title="Top videos" description="Last 30 days · UTC">
@@ -458,8 +443,60 @@ fn OverviewDashboard(
         suffix: "%".into(),
         ..Default::default()
     };
-    let histories = stats.histories;
-    let fallback_history = stats.history;
+    let fallback_metric = if is_tenset { Metric::Vocabulary } else { Metric::Immersion };
+    let through = stats.date.parse::<NaiveDate>().ok();
+    let study_days = overview_defs.iter().filter_map(|&(key, label, ..)| {
+        let through = through?;
+        let history = stats.histories.get(key).or_else(|| (key == fallback_metric.key()).then_some(&stats.history))?;
+        let days = history.windows(2).filter(|pair| {
+            pair[1].date.parse::<NaiveDate>().is_ok_and(|date| {
+                (0..30).contains(&(through - date).num_days())
+            }) && daily_change(&pair[0], &pair[1]).is_some_and(|delta| delta > 0.0)
+        }).count();
+        (days > 0).then(|| PieSlice::new(key, label, days as f64))
+    }).collect::<Vec<_>>();
+    let histories = StoredValue::new((stats.histories, stats.history));
+    let columns = RwSignal::new(true);
+    let history = Signal::derive(move || {
+        let metric = metric.get();
+        let window = days.get().max(1) as usize;
+        let daily = columns.get();
+        histories.with_value(|(by_metric, fallback)| {
+            let full = by_metric.get(metric.key()).map(Vec::as_slice).unwrap_or_else(|| {
+                if metric == fallback_metric { fallback } else { &[] }
+            });
+            let first = full.len().saturating_sub(window);
+            let index = if daily {
+                first
+            } else {
+                first + trim_leading_zeros(&full[first..])
+            };
+            let has_previous = daily && index > 0;
+            (full[index - usize::from(has_previous)..].to_vec(), has_previous)
+        })
+    });
+    let history_points = Signal::derive(move || {
+        let daily = columns.get();
+        history.with(|(points, has_previous)| {
+            points
+                .iter()
+                .enumerate()
+                .skip(usize::from(*has_previous))
+                .map(|(index, current)| {
+                    let value = if daily {
+                        index.checked_sub(1)
+                            .and_then(|previous| daily_change(&points[previous], current))
+                    } else {
+                        current.value
+                    };
+                    let mut point = ChartPoint::new(current.date.clone(), current.date.clone(), value);
+                    point.axis_label = Some(current.date.get(5..).unwrap_or(&current.date).to_string());
+                    point
+                })
+                .collect()
+        })
+    });
+    let chart_options = Signal::derive(move || metric_chart_options(metric.get(), columns.get()));
     let metric_items = if is_tenset {
         vec![
             PickerItem::new("vocabulary", "Vocabulary"),
@@ -483,12 +520,6 @@ fn OverviewDashboard(
 
     view! {
         <div class="ak-stack">
-            {(stats.pending > 0).then(|| view! {
-                <Notice tone=Tone::Info>
-                    {format!("{} watch interval(s) queued to sync with Shinchoku.", stats.pending)}
-                </Notice>
-            })}
-
             <Section
                 title="Japanese learning progress"
                 description="Weighted stage progression across your study goals."
@@ -536,10 +567,13 @@ fn OverviewDashboard(
                 </div>
             </Section>
 
-            <Section
-                title="Metric history"
-                description="Daily progression across the selected metric and time range."
-            >
+            {(stats.pending > 0).then(|| view! {
+                <Notice tone=Tone::Info>
+                    {format!("{} watch interval(s) queued to sync with Shinchoku.", stats.pending)}
+                </Notice>
+            })}
+
+            <Section title="Metric history">
                 <div class="ak-stack">
                     <div class="miiru-section-toolbar">
                         <SegmentedPicker
@@ -565,21 +599,45 @@ fn OverviewDashboard(
                             })
                         />
                     </div>
+                    <SegmentedPicker
+                        name="stats-chart"
+                        label="Chart view"
+                        size=ButtonSize::Small
+                        items=vec![PickerItem::new("trend", "Trend"), PickerItem::new("changes", "Daily change")]
+                        selected=Signal::derive(move || if columns.get() { "changes" } else { "trend" }.to_string())
+                        on_change=Callback::new(move |value: String| columns.set(value == "changes"))
+                    />
                     {move || {
                         let active = metric.get();
-                        let window = days.get().max(1) as usize;
-                        let all_points = histories
-                            .get(active.key())
-                            .cloned()
-                            .unwrap_or_else(|| fallback_history.clone());
-                        let points = if all_points.len() > window {
-                            all_points[all_points.len() - window..].to_vec()
-                        } else {
-                            all_points
-                        };
-                        view! { <MetricHistory points=points metric=active /> }
+                        history.with(|(points, has_previous)| {
+                            let points = &points[usize::from(*has_previous)..];
+                            let values = points.iter().filter_map(|point| point.value.filter(|v| v.is_finite()));
+                            let latest = values.clone().next_back()?;
+                            let peak = values.fold(latest, f64::max);
+                            Some(view! {
+                                <div class="miiru-chart-summary">
+                                    <div><span>"Latest total"</span><strong>{active.display(latest)}</strong></div>
+                                    <div><span>"Peak in range"</span><strong>{active.display(peak)}</strong></div>
+                                </div>
+                            })
+                        })
                     }}
+                    <Show when=move || columns.get()
+                        fallback=move || view! { <LineChart label="Metric trend" points=history_points options=chart_options /> }>
+                        <ColumnChart label="Daily metric change" points=history_points options=chart_options />
+                    </Show>
                 </div>
+            </Section>
+
+            <Section title="Study activity by category"
+                description="Last 30 days · Each day counts once per category whose recorded total increased.">
+                <PieChart label="Active study days by category" slices=study_days
+                    options=PieOptions {
+                        hole: 0.65, size: "14rem".into(), unit: " days".into(),
+                        precision: 0, empty_message: "No recorded increases in the last 30 days".into(),
+                        ..Default::default()
+                    }
+                />
             </Section>
 
             <div class="miiru-card-grid">
@@ -603,58 +661,30 @@ fn OverviewDashboard(
 
 #[component]
 fn TopVideosSection(videos: Vec<miiru_shared::shinchoku::VideoActivity>) -> impl IntoView {
-    let table_opts = TableOptions {
-        header: TableHeader::Tinted,
-        density: TableDensity::Compact,
-        striped: true,
-        hover_rows: true,
-        framed: true,
-        ..Default::default()
-    };
-
+    let longest = videos.iter().map(|video| video.counts.active_ms).max().unwrap_or(0).max(1);
     view! {
-        <Section
-            title="Top videos"
-            description="Last 30 days · UTC"
-        >
+        <Section title="Top videos" description="Last 30 days · UTC">
             {if videos.is_empty() {
-                view! {
-                    <EmptyState
-                        title="No video activity recorded yet"
-                        description="Watch an episode while Shinchoku telemetry is enabled to populate top videos."
-                    />
-                }.into_any()
+                view! { <p>"No watch activity in this period."</p> }.into_any()
             } else {
                 view! {
-                    <Table
-                        label="Top watched videos"
-                        options=table_opts
-                        head=|| view! {
-                            <tr>
-                                <th scope="col">"Video"</th>
-                                <th scope="col" data-align="end" data-nowrap="">"Watched"</th>
-                                <th scope="col" data-align="end" data-nowrap="">"Pauses"</th>
-                                <th scope="col" data-align="end" data-nowrap="">"Mined"</th>
-                            </tr>
-                        }
-                    >
+                    <ol class="miiru-watch-ranking">
                         {videos.into_iter().map(|video| view! {
-                            <tr>
-                                <th scope="row">{video.title}</th>
-                                <td data-align="end" data-nowrap="">{duration(video.counts.active_ms)}</td>
-                                <td data-align="end" data-nowrap="">{video.counts.pause_count}</td>
-                                <td data-align="end" data-nowrap="">{video.counts.terms_mined}</td>
-                            </tr>
+                            <li>
+                                <div><strong>{video.title}</strong><b>{duration(video.counts.active_ms)}</b></div>
+                                <progress aria-hidden="true" max=longest value=video.counts.active_ms />
+                                <small>{format!("{} pauses · {} mined", video.counts.pause_count, video.counts.terms_mined)}</small>
+                            </li>
                         }).collect_view()}
-                    </Table>
+                    </ol>
                 }.into_any()
             }}
         </Section>
     }
 }
 
-fn trim_leading_zeros(points: Vec<MetricPoint>) -> Vec<MetricPoint> {
-    let start = points
+fn trim_leading_zeros(points: &[MetricPoint]) -> usize {
+    points
         .iter()
         .position(|p| p.value.is_some_and(|v| v.is_finite() && v > 0.0))
         .map(|idx| {
@@ -664,101 +694,47 @@ fn trim_leading_zeros(points: Vec<MetricPoint>) -> Vec<MetricPoint> {
                 idx
             }
         })
-        .unwrap_or(0);
-    points.into_iter().skip(start).collect()
+        .unwrap_or(0)
 }
 
-#[component]
-fn MetricHistory(points: Vec<MetricPoint>, metric: Metric) -> impl IntoView {
-    let points = trim_leading_zeros(points);
-    let finite: Vec<f64> = points
-        .iter()
-        .filter_map(|p| p.value)
-        .filter(|v| v.is_finite())
-        .collect();
+fn daily_change(previous: &MetricPoint, current: &MetricPoint) -> Option<f64> {
+    let prior_date = previous.date.parse::<NaiveDate>().ok()?;
+    let date = current.date.parse::<NaiveDate>().ok()?;
+    let delta = current.value? - previous.value?;
+    (prior_date.succ_opt() == Some(date) && delta.is_finite()).then_some(delta)
+}
 
-    if finite.is_empty() {
-        return view! {
-            <EmptyState
-                title="No chart history yet"
-                description="Recorded metric points appear here once daily snapshots are logged."
-            />
-        }
-        .into_any();
-    }
-
-    let first_date = points.first().map(|p| p.date.as_str()).unwrap_or_default().to_owned();
-    let last_date = points.last().map(|p| p.date.as_str()).unwrap_or_default().to_owned();
-    let latest_text = points
-        .iter()
-        .rev()
-        .find_map(|p| p.value)
-        .map(|v| metric.display(v))
-        .unwrap_or_else(|| "—".to_string());
-    let peak = finite.iter().copied().fold(0.0_f64, f64::max);
-
-    let chart_points: Vec<ChartPoint> = points
-        .into_iter()
-        .map(|p| {
-            let short_axis = p.date.get(5..).unwrap_or(&p.date).to_string();
-            let mut cp = ChartPoint::new(p.date.clone(), p.date, p.value);
-            cp.axis_label = Some(short_axis);
-            cp.detail = p.value.map(|v| metric.display(v));
-            cp
-        })
-        .collect();
-
-    let unit = match metric {
-        Metric::Grammar => "%",
-        Metric::Immersion | Metric::Output => " h",
-        Metric::Vocabulary | Metric::Kanji => "",
-    }
-    .to_string();
-
-    let options = ChartOptions {
+fn metric_chart_options(metric: Metric, columns: bool) -> ChartOptions {
+    let (unit, precision) = match metric {
+        Metric::Immersion | Metric::Output => (" h", 2),
+        Metric::Vocabulary | Metric::Kanji => ("", 0),
+        Metric::Grammar => (if columns { " pp" } else { "%" }, 1),
+    };
+    ChartOptions {
         x_axis: ChartAxis {
             title: None,
             ticks: 6,
         },
-        y_axis: ChartAxis {
-            title: Some(metric.label().to_string()),
-            ticks: 5,
-        },
-        minimum: Some(0.0),
-        maximum: (metric == Metric::Grammar).then_some(100.0),
-        include_zero: true,
-        show_grid: true,
-        show_points: false,
-        show_fill: true,
-        interactive: true,
-        show_hover_dot: true,
-        curve: LineCurve::Smooth,
-        unit,
-        precision: match metric {
-            Metric::Vocabulary | Metric::Kanji => 0,
-            Metric::Grammar => 1,
-            Metric::Immersion | Metric::Output => 2,
-        },
-        format_value: Some(metric.formatter()),
+        minimum: (!columns).then_some(0.0),
+        maximum: (!columns && metric == Metric::Grammar).then_some(100.0),
+        format_value: (!columns).then(|| metric.formatter()),
+        unit: unit.into(),
+        precision,
         height: 240,
+        show_zero_line: columns,
+        negative_color: Some("var(--ak-danger)".into()),
+        column_opacity: 0.88,
+        column_width: 0.78,
+        column_radius: 5.0,
+        column_entry: ColumnEntry::Staggered,
+        entry_ms: if columns { 720 } else { 460 },
+        empty_message: if columns {
+            "No consecutive daily values in this range".into()
+        } else {
+            "No chart history in this range".into()
+        },
         ..Default::default()
-    };
-
-    view! {
-        <div class="ak-stack">
-            <div class="ak-cluster">
-                <Badge tone=Tone::Info>{format!("Latest: {latest_text}")}</Badge>
-                <Badge tone=Tone::Neutral>{format!("Peak: {}", metric.display(peak))}</Badge>
-                <Badge tone=Tone::Neutral>{format!("{first_date} -> {last_date}")}</Badge>
-            </div>
-            <LineChart
-                label=format!("{} progression", metric.label())
-                points=Signal::derive(move || chart_points.clone())
-                options=Signal::derive(move || options.clone())
-            />
-        </div>
     }
-    .into_any()
 }
 
 #[component]
@@ -806,19 +782,10 @@ fn MinedWords(revision: RwSignal<u64>) -> impl IntoView {
         });
     };
 
-    let table_opts = TableOptions {
-        header: TableHeader::Tinted,
-        density: TableDensity::Compact,
-        striped: true,
-        hover_rows: true,
-        framed: true,
-        ..Default::default()
-    };
 
     view! {
         <Section
             title="Mined words"
-            description="Search synced terms or push mining history and Anki retention to Shinchoku while Anki is open."
         >
             <div class="ak-stack">
                 <form
@@ -835,7 +802,6 @@ fn MinedWords(revision: RwSignal<u64>) -> impl IntoView {
                             class="ak-input"
                             type="search"
                             maxlength="1200"
-                            placeholder="Search mined terms..."
                             prop:value=move || input.get()
                             on:input=move |ev| input.set(event_target_value(&ev))
                         />
@@ -844,22 +810,28 @@ fn MinedWords(revision: RwSignal<u64>) -> impl IntoView {
                         <Button kind=aikyatchi::ButtonType::Submit variant=ButtonVariant::Primary>
                             "Search"
                         </Button>
+                    </div>
+                </form>
+                <details class="miiru-mining-sync">
+                    <summary>"Sync with Anki"</summary>
+                    <p>"Open Anki before syncing."</p>
+                    <div class="ak-cluster">
                         <Button
                             variant=ButtonVariant::Secondary
                             disabled=Signal::derive(move || busy.get())
                             on_press=Callback::new(move |_| sync("history"))
                         >
-                            "Sync mining history"
+                            "Mining history"
                         </Button>
                         <Button
                             variant=ButtonVariant::Secondary
                             disabled=Signal::derive(move || busy.get())
                             on_press=Callback::new(move |_| sync("retention"))
                         >
-                            "Sync Anki retention"
+                            "Retention"
                         </Button>
                     </div>
-                </form>
+                </details>
 
                 {move || status.get().map(|(ok, message)| {
                     let tone = if ok { Tone::Success } else { Tone::Danger };
@@ -867,7 +839,6 @@ fn MinedWords(revision: RwSignal<u64>) -> impl IntoView {
                 })}
 
                 {move || {
-                    let table_opts = table_opts.clone();
                     match events_state.get() {
                         None => view! { <LoadingSpinner label="Loading mined words…" /> }.into_any(),
                         Some(Err(error)) => view! {
@@ -904,42 +875,23 @@ fn MinedWords(revision: RwSignal<u64>) -> impl IntoView {
                                 });
                                 let title = event.metadata.anime_title.or_else(|| event.resource.map(|r| r.title));
                                 view! {
-                                    <tr>
-                                        <th scope="row">{event.term}</th>
-                                        <td>
-                                            <div class="ak-stack" style="gap: 4px;">
-                                                {event.metadata.sentence.map(|s| view! { <span lang="ja">{s}</span> })}
-                                                {source.map(|url| view! {
-                                                    <Link href=url>"Open source"</Link>
-                                                })}
-                                            </div>
-                                        </td>
-                                        <td>{title.unwrap_or_default()}</td>
-                                        <td data-nowrap="">{date}</td>
-                                        <td data-align="end" data-nowrap="">
-                                            {format!("{} in {} titles", event.later_encounters, event.later_titles)}
-                                        </td>
-                                    </tr>
+                                    <li>
+                                        <div><strong lang="ja">{event.term}</strong><time>{date}</time></div>
+                                        {event.metadata.sentence.map(|s| view! { <p lang="ja">{s}</p> })}
+                                        <footer>
+                                            {match source {
+                                                Some(url) => view! { <Link href=url>{title.unwrap_or_else(|| "Source".into())}</Link> }.into_any(),
+                                                None => title.into_any(),
+                                            }}
+                                            <small>{format!("{} later encounters in {} titles", event.later_encounters, event.later_titles)}</small>
+                                        </footer>
+                                    </li>
                                 }
                             }).collect_view();
 
                             view! {
                                 <div class="ak-stack">
-                                    <Table
-                                        label="Synced mined words"
-                                        options=table_opts.clone()
-                                        head=|| view! {
-                                            <tr>
-                                                <th scope="col">"Term"</th>
-                                                <th scope="col">"Context"</th>
-                                                <th scope="col">"Title"</th>
-                                                <th scope="col" data-nowrap="">"Date"</th>
-                                                <th scope="col" data-align="end" data-nowrap="">"Encounters"</th>
-                                            </tr>
-                                        }
-                                    >
-                                        {rows}
-                                    </Table>
+                                    <ul class="miiru-mined-terms">{rows}</ul>
                                     {(previous.is_some() || next.is_some()).then(|| view! {
                                         <div class="ak-cluster">
                                             {previous.map(|prev_offset| view! {

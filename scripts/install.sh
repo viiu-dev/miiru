@@ -166,6 +166,8 @@ do_install() {
         "$SERVER_BIN" \
         "$SRC_ASSETS/index.html" \
         "$SRC_ASSETS/style.css" \
+        "$SRC_ASSETS/pkg/aikyatchi.css" \
+        "$SRC_ASSETS/pkg/aikyatchi.js" \
         "$SRC_ASSETS/pkg/miiru_client.js" \
         "$SRC_ASSETS/pkg/miiru_client_bg.wasm" \
         "$SRC_ICONS/scalable/apps/miiru.svg"
@@ -189,6 +191,7 @@ do_install() {
     mkdir -p "$STAGE_ASSETS/pkg"
     cp "$SRC_ASSETS/index.html" "$STAGE_ASSETS/index.html"
     cp "$SRC_ASSETS/style.css" "$STAGE_ASSETS/style.css"
+    cp "$SRC_ASSETS/pkg/aikyatchi.css" "$SRC_ASSETS/pkg/aikyatchi.js" "$STAGE_ASSETS/pkg/"
     cp "$SRC_ASSETS/pkg/miiru_client.js" "$STAGE_ASSETS/pkg/miiru_client.js"
     cp "$SRC_ASSETS/pkg/miiru_client_bg.wasm" "$STAGE_ASSETS/pkg/miiru_client_bg.wasm"
     if [ -d "$ASSETS_DIR" ]; then

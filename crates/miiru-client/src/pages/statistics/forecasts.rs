@@ -1,45 +1,26 @@
-use aikyatchi::{
-    Badge, ButtonSize, Field, LoadingSpinner, Notice, PickerItem, Section, SegmentedPicker, Table,
-    TableDensity, TableHeader, TableOptions, Tone,
-};
+use aikyatchi::{Field, LoadingSpinner, Notice, Section, Tone};
 use leptos::prelude::*;
 use miiru_shared::shinchoku::{ForecastSnapshot, MetricPace};
 
-const MONTHS: [&str; 12] = [
-    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+use aikyatchi::{
+    ChartAnnotation, ChartOptions, ChartPoint, GoalProgress, LineChart, LineSeries, Reveal,
+};
+use chrono::{Datelike, Days, NaiveDate};
+
+use std::collections::BTreeMap;
+
+const METRICS: [(&str, &str); 3] = [
+    ("vocabulary", "Words"),
+    ("kanji", "Kanji"),
+    ("immersion", "Immersion (h)"),
 ];
-
-fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
-    let y = y - i64::from(m <= 2);
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let m = i64::from(m);
-    let d = i64::from(d);
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = mp + if mp < 10 { 3 } else { -9 };
-    (y + i64::from(m <= 2), m as u32, d as u32)
-}
-
-fn parse_ymd(date: &str) -> Option<(i64, u32, u32)> {
-    let mut parts = date.split('-');
-    let y = parts.next()?.parse::<i64>().ok()?;
-    let m = parts.next()?.parse::<u32>().ok()?;
-    let d = parts.next()?.parse::<u32>().ok()?;
-    Some((y, m, d))
-}
+const LEVELS: [(&str, [u32; 3]); 5] = [
+    ("N5", [800, 100, 120]),
+    ("N4", [1500, 300, 225]),
+    ("N3", [3750, 650, 563]),
+    ("N2", [6000, 1000, 900]),
+    ("N1", [10000, 2000, 1500]),
+];
 
 fn days_until_goal(pace: MetricPace, goal: f64) -> Option<u64> {
     if !goal.is_finite() || goal <= 0.0 {
@@ -62,36 +43,23 @@ fn format_forecast_date(today: &str, days: Option<u64>) -> String {
     match days {
         None => "More history needed".into(),
         Some(0) => "Target reached".into(),
-        Some(days) if days <= 365 * 10 => match parse_ymd(today) {
-            Some((y, m, d)) => {
-                let target_days = days_from_civil(y, m, d) + days as i64;
-                let (ty, tm, td) = civil_from_days(target_days);
-                let month = MONTHS.get((tm.saturating_sub(1)) as usize).copied().unwrap_or("");
-                format!("{td:02} {month} {ty}")
-            }
-            None => "Date unavailable".into(),
-        },
+        Some(days) if days <= 3650 => today
+            .parse::<NaiveDate>()
+            .ok()
+            .and_then(|date| date.checked_add_days(Days::new(days)))
+            .map(|date| date.format("%d %b %Y").to_string())
+            .unwrap_or_else(|| "Date unavailable".into()),
         Some(_) => "Over 10 years at this pace".into(),
     }
 }
 
-fn format_metric_value(key: &str, value: f64) -> String {
-    match key {
-        "immersion" | "output" => super::format_hours(value),
-        "grammar" => super::format_percentage(value),
-        _ => super::format_count(value),
-    }
-}
-
-fn format_pace_rate(key: &str, per_day: f64) -> String {
-    if per_day <= 1e-9 {
-        return "—".into();
-    }
-    match key {
-        "immersion" | "output" => format!("{} h/day", super::format_grouped_decimal(per_day, 2)),
-        "grammar" => format!("{}%/day", super::format_grouped_decimal(per_day, 2)),
-        _ => format!("{}/day", super::format_grouped_decimal(per_day, 1)),
-    }
+fn joint_days(paces: &[MetricPace], targets: &[f64]) -> Option<u64> {
+    paces
+        .iter()
+        .zip(targets)
+        .try_fold(0, |latest, (&pace, &goal)| {
+            days_until_goal(pace, goal).map(|days| latest.max(days))
+        })
 }
 
 #[component]
@@ -99,8 +67,10 @@ pub(super) fn ForecastsPanel(revision: RwSignal<u64>) -> impl IntoView {
     let forecast_state = RwSignal::new(None::<Result<ForecastSnapshot, String>>);
     let fetch_seq = RwSignal::new(0_u64);
     let last_revision = RwSignal::new(revision.get_untracked());
-    let selected_metric = RwSignal::new("vocabulary".to_string());
-    let target_input = RwSignal::new("10000".to_string());
+    let goals = ["10000", "2136", "1500"].map(|value| RwSignal::new(value.to_owned()));
+    let word_rate = RwSignal::new(String::new());
+    let immersion = RwSignal::new(false);
+    let near_term = RwSignal::new(false);
 
     Effect::new(move |_| {
         let rev = revision.get();
@@ -116,28 +86,9 @@ pub(super) fn ForecastsPanel(revision: RwSignal<u64>) -> impl IntoView {
         );
     });
 
-    let metric_items = vec![
-        PickerItem::new("vocabulary", "Vocabulary"),
-        PickerItem::new("kanji", "Kanji"),
-        PickerItem::new("immersion", "Immersion"),
-        PickerItem::new("output", "Output"),
-        PickerItem::new("grammar", "Grammar"),
-    ];
-
-    let table_opts = TableOptions {
-        header: TableHeader::Tinted,
-        density: TableDensity::Compact,
-        striped: true,
-        hover_rows: true,
-        framed: true,
-        ..Default::default()
-    };
-
     view! {
         <div class="ak-stack">
             {move || {
-                let table_opts = table_opts.clone();
-                let metric_items = metric_items.clone();
                 match forecast_state.get() {
                     None => view! {
                         <Section title="Learning forecasts">
@@ -150,133 +101,98 @@ pub(super) fn ForecastsPanel(revision: RwSignal<u64>) -> impl IntoView {
                         </Section>
                     }.into_any(),
                     Some(Ok(snapshot)) => {
-                        let vocab_pace = snapshot.metrics.get("vocabulary").copied().unwrap_or_default();
-                        let kanji_pace = snapshot.metrics.get("kanji").copied().unwrap_or_default();
-                        let today = snapshot.today.clone();
-                        let milestones = [
-                            ("N5", 800_u32, 100_u32),
-                            ("N4", 1_500, 300),
-                            ("N3", 3_750, 650),
-                            ("N2", 6_000, 1_000),
-                            ("N1", 10_000, 2_000),
-                        ];
-                        let rows = milestones.into_iter().map(|(level, words, kanji)| {
-                            let days = days_until_goal(vocab_pace, f64::from(words))
-                                .zip(days_until_goal(kanji_pace, f64::from(kanji)))
-                                .map(|(w, k)| w.max(k));
-                            let estimate = format_forecast_date(&today, days);
-                            view! {
-                                <tr>
-                                    <th scope="row">{level}</th>
-                                    <td data-align="end" data-nowrap="">{super::format_count(f64::from(words))}</td>
-                                    <td data-align="end" data-nowrap="">{super::format_count(f64::from(kanji))}</td>
-                                    <td data-align="end" data-nowrap="">{estimate}</td>
-                                </tr>
-                            }
-                        }).collect_view();
-
-                        let metrics_map = snapshot.metrics.clone();
-                        let today_goal = snapshot.today.clone();
-
+                        let viiset = snapshot.preset == "viiset";
+                        let snapshot = StoredValue::new(snapshot);
+                        let include_hours = Signal::derive(move || viiset && immersion.get());
+                        let plotted = Memo::new(move |_| snapshot.with_value(|data| projection(data, &forecast_paces(data, include_hours.get()), &goal_values(goals, include_hours.get()), &word_rate.get(), near_term.get())));
+                        let boundary = snapshot.with_value(|data| data.today.parse::<NaiveDate>().ok().map(|date| date.num_days_from_ce().to_string()));
                         view! {
                             <div class="ak-stack">
-                                <Section
-                                    title="JLPT study milestones"
-                                    description="Estimated dates when both vocabulary and kanji targets are reached based on up to 90 days of net growth."
-                                >
-                                    <div class="ak-stack">
-                                        <div class="ak-cluster">
-                                            <Badge tone=Tone::Neutral>
-                                                {format!("Vocabulary: {} ({})", format_metric_value("vocabulary", vocab_pace.current), format_pace_rate("vocabulary", vocab_pace.per_day))}
-                                            </Badge>
-                                            <Badge tone=Tone::Neutral>
-                                                {format!("Kanji: {} ({})", format_metric_value("kanji", kanji_pace.current), format_pace_rate("kanji", kanji_pace.per_day))}
-                                            </Badge>
-                                        </div>
-                                        <Table
-                                            label="JLPT milestones"
-                                            options=table_opts
-                                            head=|| view! {
-                                                <tr>
-                                                    <th scope="col">"Level"</th>
-                                                    <th scope="col" data-align="end" data-nowrap="">"Word target"</th>
-                                                    <th scope="col" data-align="end" data-nowrap="">"Kanji target"</th>
-                                                    <th scope="col" data-align="end" data-nowrap="">"Estimated milestone"</th>
-                                                </tr>
-                                            }
-                                        >
-                                            {rows}
-                                        </Table>
-                                    </div>
+                                <Section title="JLPT study milestones" description="Estimated months for reaching both word and kanji targets, using recent and longer-term growth.">
+                                    {viiset.then(|| view! {
+                                        <aikyatchi::Checkbox label="Include immersion hours" checked=Signal::derive(move || immersion.get())
+                                            on_change=Callback::new(move |value| immersion.set(value)) />
+                                    })}
+                                    <ol class="miiru-milestones">{LEVELS.into_iter().enumerate().map(|(i,(level,targets))| {
+                                        let days = Memo::new(move |_| snapshot.with_value(|data| joint_days(&forecast_paces(data, include_hours.get()), &targets.map(f64::from))));
+                                        let next = move || snapshot.with_value(|data| {
+                                            let paces = forecast_paces(data, include_hours.get());
+                                            days.get() != Some(0) && (i == 0 || joint_days(&paces, &LEVELS[i-1].1.map(f64::from)) == Some(0))
+                                        });
+                                        let date = move || plotted.with(|calendar| calendar.level_estimate(level, days.get()));
+                                        view! { <aikyatchi::MilestoneCard label=level upcoming=Signal::derive(next) complete=Signal::derive(move || days.get()==Some(0)) estimate=Signal::derive(date)>
+                                            {snapshot.with_value(|data| forecast_paces(data,viiset).into_iter().enumerate().map(|(index,pace)| {
+                                                let target = f64::from(targets[index]);
+                                                let remaining = (target-pace.current).max(0.0);
+                                                let reading = if remaining == 0.0 { super::format_count(target) } else { format!("{} / {}",super::format_count(pace.current),super::format_count(target)) };
+                                                let row = view! { <GoalProgress label=METRICS[index].1 current=pace.current target=target reading=reading
+                                                    remaining=(remaining > 0.0).then(|| format!("{} left", super::format_count(remaining))) /> };
+                                                if index == 2 { view! { <Reveal open=include_hours>{row}</Reveal> }.into_any() } else { row.into_any() }
+                                            }).collect_view())}
+                                        </aikyatchi::MilestoneCard> }
+                                    }).collect_view()}</ol>
                                 </Section>
+                                <aikyatchi::TrendCard title="Forecast calendar"
+                                    controls=Box::new(move || view! { <aikyatchi::SegmentedPicker name="forecast-horizon" label="Calendar range"
+                                        size=aikyatchi::ButtonSize::Small items=vec![aikyatchi::PickerItem::new("all","All milestones"), aikyatchi::PickerItem::new("near","Next 90 days")]
+                                        selected=Signal::derive(move || if near_term.get() { "near".to_owned() } else { "all".to_owned() })
+                                        on_change=Callback::new(move |value: String| near_term.set(value == "near")) /> }.into_any())
+                                    summary=Box::new(move || {
+                                        let next = Memo::new(move |_| snapshot.with_value(|data| {
+                                            let paces = forecast_paces(data, include_hours.get());
+                                            LEVELS.iter().find_map(|(level, targets)| {
+                                                let days = joint_days(&paces, &targets.map(f64::from));
+                                                (days != Some(0)).then(|| (format!("{} milestone",level),plotted.with(|calendar| calendar.level_estimate(level, days))))
+                                            }).unwrap_or_else(|| ("N1 milestone".into(),"Target reached".into()))
+                                        }));
+                                        view! { <div class="miiru-forecast-summary">
+                                            <p><strong data-ak-motion=move || next.get().1>{move || next.get().1}</strong>" "{move || next.get().0}</p>
+                                            <div class="miiru-forecast-pace" aria-label="Current daily pace">
+                                                {snapshot.with_value(|data| forecast_paces(data, viiset).into_iter().enumerate().map(|(index, pace)| {
+                                                    let reading = view! { <span>{format!("{} {}/day",super::format_grouped_decimal(pace.per_day,2),["words","kanji","h immersion"][index])}</span> };
+                                                    if index == 2 { view! { <Reveal open=include_hours>{reading}</Reveal> }.into_any() } else { reading.into_any() }
+                                                }).collect_view())}
+                                            </div>
+                                        </div> }.into_any()
+                                    })>
+                                    <div class="miiru-forecast-key"><span>"Recorded"</span><span>"Projected"</span></div>
+                                    <div class="miiru-calendar-plot">
+                                    <LineChart label="JLPT forecast calendar" class="miiru-forecast-chart" series_label="Words"
+                                        points=Signal::derive(move || plotted.with(|calendar| calendar.series.first().map(|line|line.points.clone()).unwrap_or_default()))
+                                        series=Signal::derive(move || plotted.with(|calendar| calendar.series.iter().skip(1).cloned().collect::<Vec<_>>()))
+                                        data_summary=std::sync::Arc::new(move || view! {
+                                            <dl class="miiru-calendar-dates">{move || plotted.with(|calendar| calendar.dates.iter().map(|(name,date)| view! {
+                                                <div><dt>{*name}</dt><dd>{date.clone()}</dd></div>
+                                            }).collect_view())}</dl>
+                                        }.into_any())
+                                        options=Signal::derive(move || ChartOptions { bands:plotted.with(|calendar| calendar.bands.clone()), explicit_axis_labels:true, annotation_snap_px:14, show_annotation_labels:true, numeric_key_spacing:true, projected_after:boundary.clone(), height:268,
+                                            projection_label: Some("Today".into()),
+                                            minimum:Some(0.0), unit:"%".into(), precision:1, ..Default::default() }) />
 
-                                <Section
-                                    title="Custom goal estimator"
-                                    description="Pick a metric and target to estimate a completion date (needs 14+ days of positive pace)."
-                                >
-                                    <div class="ak-stack">
-                                        <SegmentedPicker
-                                            name="forecast-metric"
-                                            label="Forecast metric"
-                                            size=ButtonSize::Small
-                                            items=metric_items
-                                            selected=Signal::derive(move || selected_metric.get())
-                                            on_change=Callback::new(move |value: String| {
-                                                let default_target = match value.as_str() {
-                                                    "kanji" => "2136",
-                                                    "immersion" => "1500",
-                                                    "output" => "100",
-                                                    "grammar" => "100",
-                                                    _ => "10000",
-                                                };
-                                                selected_metric.set(value);
-                                                target_input.set(default_target.to_string());
-                                            })
-                                        />
-                                        <div class="miiru-inline-form">
-                                            <Field label="Target value">
-                                                <input
-                                                    class="ak-input"
-                                                    type="number"
-                                                    min="0.01"
-                                                    step="any"
-                                                    prop:value=move || target_input.get()
-                                                    on:input=move |ev| target_input.set(event_target_value(&ev))
-                                                />
-                                            </Field>
-                                        </div>
-                                        {move || {
-                                            let key = selected_metric.get();
-                                            let pace = metrics_map.get(&key).copied().unwrap_or_default();
-                                            let parsed = target_input.get().trim().parse::<f64>().ok();
-                                            let valid = parsed.filter(|&v| {
-                                                v.is_finite()
-                                                    && v > 0.0
-                                                    && (key != "grammar" || v <= 100.0)
-                                                    && (!matches!(key.as_str(), "vocabulary" | "kanji") || (v - v.round()).abs() < 1e-9)
-                                            });
-                                            let estimate = match valid {
-                                                Some(goal) => format_forecast_date(&today_goal, days_until_goal(pace, goal)),
-                                                None => "Enter a valid positive target".into(),
-                                            };
-                                            view! {
-                                                <div class="miiru-kpi-grid">
-                                                    <div class="miiru-kpi-card">
-                                                        <span class="miiru-kpi-label">"Current"</span>
-                                                        <strong class="miiru-kpi-value">{format_metric_value(&key, pace.current)}</strong>
-                                                    </div>
-                                                    <div class="miiru-kpi-card">
-                                                        <span class="miiru-kpi-label">"90-day pace"</span>
-                                                        <strong class="miiru-kpi-value">{format_pace_rate(&key, pace.per_day)}</strong>
-                                                    </div>
-                                                    <div class="miiru-kpi-card">
-                                                        <span class="miiru-kpi-label">"Estimated date"</span>
-                                                        <strong class="miiru-kpi-value">{estimate}</strong>
-                                                    </div>
-                                                </div>
-                                            }
-                                        }}
                                     </div>
+                                </aikyatchi::TrendCard>
+                                <Section title="Goal estimate">
+                                    <div class="miiru-joint-goals" data-hours=move || include_hours.get().then_some("")>
+                                        {snapshot.with_value(|data| forecast_paces(data,viiset).into_iter().enumerate().map(|(index, pace)| {
+                                            let input = goals[index];
+                                            let field = view! { <div class="miiru-goal-field"><Field label=METRICS[index].1><input class="ak-input" type="number"
+                                                min=if index==2 {"0.01"} else {"1"} step=if index==2 {"any"} else {"1"}
+                                                prop:value=move || input.get() on:input=move |ev| input.set(event_target_value(&ev)) /></Field>
+                                                <small>{format!("Current {} · {}/day",super::format_grouped_decimal(pace.current,2),super::format_grouped_decimal(pace.per_day,2))}</small></div> };
+                                            if index==2 { view! { <Reveal open=include_hours>{field}</Reveal> }.into_any() } else {field.into_any()}
+                                        }).collect_view())}
+                                        <div class="miiru-joint-date" aria-live="polite"><small>"All goals reached by"</small>
+                                            {let date = Memo::new(move |_| snapshot.with_value(|data| {
+                                                let targets = goal_values(goals,include_hours.get());
+                                                if targets.iter().any(|v|!v.is_finite()) {"Enter valid targets".into()}
+                                                else if let Some(paces) = goal_paces(&forecast_paces(data,include_hours.get()), &word_rate.get()) {
+                                                    format_forecast_date(&data.today,joint_days(&paces,&targets))
+                                                } else {"Enter a positive word pace".into()}
+                                            })); view! {<strong data-ak-motion=move || date.get()>{move || date.get()}</strong>} }
+                                        </div>
+                                    </div>
+                                    <Field label="Custom word pace (words/day)"><input class="ak-input miiru-word-rate" type="number" min="0.01" step="any"
+                                        placeholder="Use recorded pace" prop:value=move || word_rate.get() on:input=move |ev| word_rate.set(event_target_value(&ev)) /></Field>
                                 </Section>
                             </div>
                         }.into_any()
@@ -287,9 +203,365 @@ pub(super) fn ForecastsPanel(revision: RwSignal<u64>) -> impl IntoView {
     }
 }
 
+fn forecast_paces(snapshot: &ForecastSnapshot, immersion: bool) -> Vec<MetricPace> {
+    METRICS[..if immersion { 3 } else { 2 }]
+        .iter()
+        .map(|(key, _)| snapshot.metrics.get(*key).copied().unwrap_or_default())
+        .collect()
+}
+
+fn goal_values(inputs: [RwSignal<String>; 3], immersion: bool) -> Vec<f64> {
+    inputs[..if immersion { 3 } else { 2 }]
+        .iter()
+        .enumerate()
+        .map(|(index, input)| {
+            input
+                .get()
+                .parse::<f64>()
+                .ok()
+                .filter(|n| n.is_finite() && *n > 0.0 && (index == 2 || n.fract() == 0.0))
+                .unwrap_or(f64::NAN)
+        })
+        .collect()
+}
+
+#[derive(Clone, Default, PartialEq)]
+struct ForecastCalendar {
+    bands: Vec<aikyatchi::ChartBand>,
+    windows: BTreeMap<&'static str, String>,
+    series: Vec<LineSeries>,
+    dates: Vec<(&'static str, String)>,
+}
+
+impl ForecastCalendar {
+    fn level_estimate(&self, level: &str, days: Option<u64>) -> String {
+        match days {
+            Some(0) => "Target reached".into(),
+            Some(n) if n > 3650 => "Over 10 years at this pace".into(),
+            _ => self
+                .windows
+                .get(level)
+                .cloned()
+                .unwrap_or_else(|| "More history needed".into()),
+        }
+    }
+}
+
+fn goal_paces(paces: &[MetricPace], rate: &str) -> Option<Vec<MetricPace>> {
+    let mut scenario = paces.to_vec();
+    if !rate.trim().is_empty() {
+        scenario.first_mut()?.per_day = rate
+            .parse::<f64>()
+            .ok()
+            .filter(|rate| rate.is_finite() && *rate > 0.0)?;
+    }
+    Some(scenario)
+}
+
+fn projection(
+    snapshot: &ForecastSnapshot,
+    paces: &[MetricPace],
+    goals: &[f64],
+    word_rate: &str,
+    near_term: bool,
+) -> ForecastCalendar {
+    let Ok(today) = snapshot.today.parse::<NaiveDate>() else {
+        return ForecastCalendar::default();
+    };
+    let histories: Vec<BTreeMap<i64, f64>> = METRICS
+        .iter()
+        .take(paces.len())
+        .map(|(key, _)| {
+            snapshot
+                .histories
+                .get(*key)
+                .into_iter()
+                .flatten()
+                .filter_map(|point| {
+                    let day = (point.date.parse::<NaiveDate>().ok()? - today).num_days();
+                    Some((
+                        day,
+                        point.value.filter(|value| value.is_finite() && day <= 0)?,
+                    ))
+                })
+                .collect()
+        })
+        .collect();
+    let first = histories
+        .iter()
+        .filter_map(|series| series.first_key_value().map(|(&day, _)| day))
+        .min()
+        .unwrap_or(0)
+        .min(-1);
+    let recent: Vec<_> = histories
+        .iter()
+        .zip(paces)
+        .map(|(history, &pace)| {
+            let samples: Vec<_> = history.range(-30..0).collect();
+            let rate = samples
+                .first()
+                .zip(samples.last())
+                .and_then(|(&(a, x), &(b, y))| {
+                    (samples.len() >= 14 && b > a).then(|| (y - x) / (b - a) as f64)
+                })
+                .filter(|rate| rate.is_finite() && *rate > 0.0);
+            MetricPace {
+                per_day: rate.unwrap_or(pace.per_day),
+                ..pace
+            }
+        })
+        .collect();
+    let scenario = goal_paces(paces, word_rate);
+    let mut bands = Vec::new();
+    let mut windows = BTreeMap::new();
+    let milestones = LEVELS
+        .iter()
+        .map(|(name, values)| (*name, values.map(f64::from).to_vec()))
+        .chain(std::iter::once(("Goal", goals.to_vec())));
+    let mut events = Vec::new();
+    for (label, targets) in milestones {
+        let paces = if label == "Goal" {
+            let Some(scenario) = scenario.as_deref() else {
+                continue;
+            };
+            scenario
+        } else {
+            paces
+        };
+        let Some(days) = joint_days(paces, &targets) else {
+            continue;
+        };
+        if days > 3650 {
+            continue;
+        }
+        let day = if days == 0 {
+            (first..=0)
+                .find(|day| {
+                    histories.iter().zip(&targets).all(|(series, target)| {
+                        series.get(day).is_some_and(|value| value >= target)
+                    })
+                })
+                .unwrap_or(0)
+        } else {
+            days as i64
+        };
+        let limiting = paces
+            .iter()
+            .zip(&targets)
+            .enumerate()
+            .max_by(|(_, (a, ga)), (_, (b, gb))| {
+                let crossing = |p: &MetricPace, goal: f64| {
+                    if p.per_day > 0.0 {
+                        (goal - p.current) / p.per_day
+                    } else {
+                        f64::NEG_INFINITY
+                    }
+                };
+                crossing(a, **ga).total_cmp(&crossing(b, **gb))
+            })
+            .map_or(0, |(i, _)| i);
+        if label != "Goal" {
+            let other = if day <= 0 {
+                day
+            } else {
+                joint_days(&recent, &targets).unwrap_or(days).min(3650) as i64
+            };
+            let early = today + chrono::Duration::days(day.min(other));
+            let late = today + chrono::Duration::days(day.max(other));
+            let start = early.with_day(1).unwrap();
+            let end = late.with_day(1).unwrap() + chrono::Months::new(1);
+            let reading = if start.year() == late.year() && start.month() == late.month() {
+                late.format("%b %Y").to_string()
+            } else {
+                format!("{} – {}", start.format("%b %Y"), late.format("%b %Y"))
+            };
+            windows.insert(label, reading);
+            let color = match label {
+                "N5" => "success",
+                "N4" => "accent",
+                "N3" => "secondary",
+                "N2" => "warning",
+                _ => "danger",
+            };
+            bands.push(aikyatchi::ChartBand {
+                label: label.into(),
+                start: f64::from(start.num_days_from_ce()),
+                end: f64::from(end.num_days_from_ce()),
+                color: format!("var(--ak-{color})"),
+            });
+        }
+        events.push((label, day, limiting));
+    }
+    let end = events
+        .iter()
+        .map(|(_, day, _)| *day)
+        .chain(
+            bands
+                .iter()
+                .map(|band| band.end as i64 - i64::from(today.num_days_from_ce())),
+        )
+        .max()
+        .unwrap_or(0)
+        .max(30);
+    let end = if near_term { 90 } else { end };
+    events.retain(|(_, day, _)| *day <= end);
+    let mut days = (first..=0).collect::<std::collections::BTreeSet<_>>();
+    let step = (end / 100).max(1) as usize;
+    days.extend((1..=end).step_by(step));
+    let starts: Vec<_> = (first..=end)
+        .filter(|day| *day == first || (today + chrono::Duration::days(*day)).day() == 1)
+        .collect();
+    let months: Vec<_> = starts
+        .iter()
+        .zip(starts.iter().copied().skip(1).chain([end + 1]))
+        .map(|(start, next)| (start + next - 1).div_euclid(2))
+        .collect();
+    days.extend(&months);
+    days.insert(end);
+    days.extend(events.iter().map(|(_, day, _)| *day));
+    events.sort_by_key(|(_, day, _)| *day);
+    let dates = events
+        .iter()
+        .map(|&(label, day, _)| {
+            let date = today + chrono::Duration::days(day);
+            let date = date.format("%d %b %Y");
+            (
+                label,
+                if let Some(window) = windows.get(label) {
+                    window.clone()
+                } else if day <= 0 {
+                    format!("Reached by {date}")
+                } else {
+                    date.to_string()
+                },
+            )
+        })
+        .collect();
+    let series = paces
+        .iter()
+        .enumerate()
+        .map(|(index, pace)| {
+            let scale = f64::from(LEVELS[4].1[index]);
+            let points = days
+                .iter()
+                .map(|&day| {
+                    let date = today + chrono::Duration::days(day);
+                    let value = if day == 0 {
+                        Some(pace.current)
+                    } else if day < 0 {
+                        histories[index].get(&day).copied()
+                    } else {
+                        (pace.per_day > 0.0).then_some(pace.current + pace.per_day * day as f64)
+                    };
+                    let mut point = ChartPoint::new(
+                        date.num_days_from_ce().to_string(),
+                        date.format("%d %b %Y").to_string(),
+                        value.map(|v| 100.0 * v / scale),
+                    );
+                    point.axis_label = months.binary_search(&day).is_ok().then(|| {
+                        date.format(if day == months[0] || date.month() == 1 {
+                            "%b %Y"
+                        } else {
+                            "%b"
+                        })
+                        .to_string()
+                    });
+                    point.detail = value.map(|v| {
+                        format!(
+                            "{} {}{}",
+                            super::format_grouped_decimal(v, if index == 2 { 1 } else { 0 }),
+                            ["words", "kanji", "h"][index],
+                            if day > 0 { " projected" } else { " recorded" }
+                        )
+                    });
+                    let labels: Vec<_> = events
+                        .iter()
+                        .filter(|(label, d, i)| *label == "Goal" && *d == day && *i == index)
+                        .map(|(label, _, _)| *label)
+                        .collect();
+                    if index == 0 {
+                        let key = f64::from(date.num_days_from_ce());
+                        for band in bands
+                            .iter()
+                            .filter(|band| key >= band.start && key < band.end)
+                        {
+                            point
+                                .detail
+                                .get_or_insert_with(String::new)
+                                .push_str(&format!(
+                                    " · {} window ({})",
+                                    band.label,
+                                    windows[band.label.as_str()]
+                                ));
+                        }
+                    }
+                    if !labels.is_empty() {
+                        let value = point.value.unwrap_or(100.0 * goals[index] / scale);
+                        point.emphasis_marker = labels.contains(&"Goal");
+                        point.annotation = Some(ChartAnnotation {
+                            label: labels.join(" · "),
+                            value,
+                        });
+                    }
+                    point
+                })
+                .collect();
+            LineSeries::new(
+                METRICS[index].0,
+                METRICS[index].1,
+                points,
+                [
+                    "var(--ak-accent)",
+                    "var(--ak-secondary)",
+                    "var(--ak-success)",
+                ][index],
+            )
+        })
+        .collect();
+    ForecastCalendar {
+        series,
+        dates,
+        bands,
+        windows,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_require_both_metrics_and_manual_pace_only_moves_the_personal_goal() {
+        let snapshot = ForecastSnapshot {
+            today: "2027-01-01".into(),
+            ..Default::default()
+        };
+        let paces = [
+            MetricPace {
+                current: 1400.0,
+                per_day: 10.0,
+            },
+            MetricPace {
+                current: 200.0,
+                per_day: 1.0,
+            },
+        ];
+        let goal = [2400.0, 200.0];
+        let recorded = projection(&snapshot, &paces, &goal, "", false);
+        let manual = projection(&snapshot, &paces, &goal, "100", false);
+        assert_eq!(recorded.windows["N4"], "Apr 2027");
+        assert_eq!(recorded.windows, manual.windows);
+        assert!(manual.dates.contains(&("Goal", "11 Jan 2027".into())));
+        assert!(!recorded.dates.contains(&("Goal", "11 Jan 2027".into())));
+        assert!(goal_paces(&paces, "-1").is_none());
+        let mut with_hours = paces.to_vec();
+        with_hours.push(MetricPace::default());
+        assert!(
+            projection(&snapshot, &with_hours, &[2400.0, 200.0, 225.0], "", false)
+                .bands
+                .is_empty()
+        );
+    }
 
     #[test]
     fn formats_forecast_dates_and_edge_cases() {
@@ -308,7 +580,13 @@ mod tests {
         assert_eq!(
             format_forecast_date(
                 "2026-11-19",
-                days_until_goal(MetricPace { current: 10.0, per_day: 0.0 }, 15.0)
+                days_until_goal(
+                    MetricPace {
+                        current: 10.0,
+                        per_day: 0.0
+                    },
+                    15.0
+                )
             ),
             "More history needed"
         );

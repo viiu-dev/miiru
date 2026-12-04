@@ -288,7 +288,7 @@ impl<'a> Connection<'a> {
         endpoint: &str,
         query: &[(&str, &str)],
     ) -> reqwest::RequestBuilder {
-        self.request(method, &format!("atsumaru/{endpoint}"), query)
+        self.request(method, &format!("watch-together/{endpoint}"), query)
     }
 
     async fn get<T: DeserializeOwned>(&self, endpoint: &str, query: &[(&str, &str)]) -> Result<T> {
@@ -1153,8 +1153,8 @@ pub fn refresh_cached_statistics(
         });
     }
 
-    if keys.iter().any(|raw| raw == "forecasts:v1") {
-        let cache_key = CacheKey::new(NS_SHINCHOKU, scope.clone(), "forecasts:v1");
+    if keys.iter().any(|raw| raw == "forecasts:v2") {
+        let cache_key = CacheKey::new(NS_SHINCHOKU, scope.clone(), "forecasts:v2");
         let http = http.clone();
         let config = config.clone();
         cache.trigger_refresh(cache_key, move || {
@@ -1277,17 +1277,8 @@ async fn fetch_forecasts_upstream(
             .await
         }
     };
-    let (vocab, kanji, watch, listen, read, speak, write, grammar) = tokio::try_join!(
-        fetch_raw("vocabulary"),
-        fetch_raw("kanji"),
-        fetch_raw("watch_time"),
-        fetch_raw("listen_time"),
-        fetch_raw("read_time"),
-        fetch_raw("speak_time"),
-        fetch_raw("write_time"),
-        fetch_raw("grammar"),
-    )
-    .map_err(FetchError::bad_gateway)?;
+    let (vocab, kanji) = tokio::try_join!(fetch_raw("vocabulary"), fetch_raw("kanji"))
+        .map_err(FetchError::bad_gateway)?;
 
     let mut metrics = BTreeMap::new();
     let cp = |h: &History| -> Vec<String> { h.checkpoints.iter().map(|c| c.date.clone()).collect() };
@@ -1299,27 +1290,26 @@ async fn fetch_forecasts_upstream(
         "kanji".into(),
         pace_from_history(&kanji.points, &cp(&kanji), &today_str),
     );
-    let mut immersion_cps = cp(&watch);
-    immersion_cps.extend(cp(&listen));
-    immersion_cps.extend(cp(&read));
-    let immersion_points = combine_sum_histories(&[watch.points, listen.points, read.points]);
-    metrics.insert(
-        "immersion".into(),
-        pace_from_history(&immersion_points, &immersion_cps, &today_str),
-    );
-    let mut output_cps = cp(&speak);
-    output_cps.extend(cp(&write));
-    let output_points = combine_sum_histories(&[speak.points, write.points]);
-    metrics.insert(
-        "output".into(),
-        pace_from_history(&output_points, &output_cps, &today_str),
-    );
-    metrics.insert(
-        "grammar".into(),
-        pace_from_history(&grammar.points, &cp(&grammar), &today_str),
-    );
+    let mut histories = BTreeMap::from([
+        ("vocabulary".into(), vocab.points),
+        ("kanji".into(), kanji.points),
+    ]);
+    let preset = config.normalized_preset();
+    if preset == "viiset" {
+        let (watch, listen, read) = tokio::try_join!(
+            fetch_raw("watch_time"), fetch_raw("listen_time"), fetch_raw("read_time")
+        ).map_err(FetchError::bad_gateway)?;
+        let mut checkpoints = cp(&watch);
+        checkpoints.extend(cp(&listen));
+        checkpoints.extend(cp(&read));
+        let points = combine_sum_histories(&[watch.points, listen.points, read.points]);
+        metrics.insert("immersion".into(), pace_from_history(&points, &checkpoints, &today_str));
+        histories.insert("immersion".into(), points);
+    }
 
     Ok(ForecastSnapshot {
+        histories,
+        preset: preset.into(),
         today: today_str,
         metrics,
     })
@@ -1339,7 +1329,7 @@ pub async fn forecasts(
     let key = CacheKey::new(
         NS_SHINCHOKU,
         shinchoku_scope(&settings.shinchoku),
-        "forecasts:v1",
+        "forecasts:v2",
     );
     let mode = cache_mode(query.refresh.as_deref(), query.wait_refresh.as_deref());
     let http = state.shinchoku_http.clone();
@@ -2334,6 +2324,28 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
         (addr, mock)
+    }
+
+    #[tokio::test]
+    async fn forecasts_use_recorded_histories_for_the_selected_preset() {
+        let (addr, mock) = spawn_mock_shinchoku(Duration::ZERO).await;
+        let http = client().unwrap();
+        let mut settings = config();
+        settings.url = format!("http://{addr}");
+        for (preset, expected) in [("tenset", 2), ("viiset", 3)] {
+            settings.preset = preset.into();
+            let forecast = fetch_forecasts_upstream(http.clone(), settings.clone()).await.unwrap();
+            assert_eq!(forecast.preset, preset);
+            assert_eq!(forecast.histories.len(), expected);
+            assert_eq!(forecast.metrics.len(), expected);
+            for key in ["vocabulary", "kanji"] {
+                assert_eq!(forecast.histories[key][0].value, Some(forecast.metrics[key].current));
+            }
+            if preset == "viiset" {
+                assert_eq!(forecast.metrics["immersion"].current, 3.0 * forecast.metrics["vocabulary"].current);
+            }
+        }
+        assert_eq!(mock.history_hits.load(std::sync::atomic::Ordering::SeqCst), 7);
     }
 
     #[test]

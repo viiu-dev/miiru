@@ -7,8 +7,8 @@ use aikyatchi::{
 };
 use leptos::{html, prelude::*};
 use miiru_shared::{
-    ActiveStreamInfo, AppSettings, AtsumaruRoomSummary, BookmarkedCueRecord, FavouriteRecord,
-    JoinAtsumaruRoomRequest, MinedWordRecord, StartStreamRequest, TorrentSearchResult,
+    ActiveStreamInfo, AppSettings, WatchTogetherRoomSummary, BookmarkedCueRecord, FavouriteRecord,
+    JoinWatchTogetherRoomRequest, MinedWordRecord, StartStreamRequest, TorrentSearchResult,
     UpsertFavouriteRequest, WatchSessionRecord, clean_anime_title,
     episode::{EpisodeRelease, EpisodeSubtitles, OfflineEpisode},
     format_bytes, normalize_anime_group_key, parse_episode_number,
@@ -59,6 +59,13 @@ pub fn format_duration_sec(sec: f64) -> String {
     }
 }
 
+fn recent_session(updated_at: &str, now_minute: i64) -> bool {
+    let timestamp = chrono::NaiveDateTime::parse_from_str(updated_at, "%Y-%m-%d %H:%M:%S%.f")
+        .map(|date| date.and_utc().timestamp())
+        .or_else(|_| chrono::DateTime::parse_from_rfc3339(updated_at).map(|date| date.timestamp()));
+    timestamp.is_ok_and(|seconds| seconds >= (now_minute - 14 * 24 * 60) * 60)
+}
+
 #[component]
 pub fn HomePage(
     #[prop(into)] view_mode: Signal<HomeViewMode>,
@@ -72,6 +79,7 @@ pub fn HomePage(
 ) -> impl IntoView {
     let query = RwSignal::new(String::new());
     let selected_tracker = RwSignal::new("all".to_string());
+    let open_source = RwSignal::new(false);
     let direct_magnet = RwSignal::new(String::new());
     let results = RwSignal::new(Vec::<TorrentSearchResult>::new());
     let warnings = RwSignal::new(Vec::<String>::new());
@@ -84,19 +92,25 @@ pub fn HomePage(
 
     let releases = RwSignal::new(BTreeMap::<String, EpisodeRelease>::new());
     let downloads = RwSignal::new(Vec::<OfflineEpisode>::new());
-    let watch_together_rooms = RwSignal::new(Vec::<AtsumaruRoomSummary>::new());
+    let watch_together_rooms = RwSignal::new(Vec::<WatchTogetherRoomSummary>::new());
     let local_video_input_ref = NodeRef::<html::Input>::new();
-    let pin_modal_room = RwSignal::new(Option::<AtsumaruRoomSummary>::None);
+    let pin_modal_room = RwSignal::new(Option::<WatchTogetherRoomSummary>::None);
     let pin_input = RwSignal::new(String::new());
     let pin_error = RwSignal::new(Option::<String>::None);
     let pin_busy = RwSignal::new(false);
+
+    let current_minute = || (js_sys::Date::now() / 60_000.0) as i64;
+    let shelf_minute = RwSignal::new(current_minute());
+    let favourite_query = RwSignal::new(String::new());
 
     Effect::new(move |_| {
         if !is_active.get() {
             return;
         }
-        let configured_atsumaru = settings.with(|s| s.watch_together_configured());
+        let configured_watch_together = settings.with(|s| s.watch_together_configured());
         let refresh = move || {
+            let minute = current_minute();
+            if minute != shelf_minute.get_untracked() { shelf_minute.set(minute); }
             leptos::task::spawn_local(async move {
                 if let Ok(list) = api::get_json("/api/downloads").await {
                     downloads.try_set(list);
@@ -104,8 +118,8 @@ pub fn HomePage(
                 if let Ok(list) = api::get_json("/api/releases").await {
                     releases.try_set(list);
                 }
-                if configured_atsumaru {
-                    if let Ok(rooms) = api::fetch_atsumaru_rooms().await {
+                if configured_watch_together {
+                    if let Ok(rooms) = api::fetch_watch_together_rooms().await {
                         watch_together_rooms.try_set(rooms);
                     }
                 } else {
@@ -162,7 +176,8 @@ pub fn HomePage(
     });
 
     let has_active_filters = Signal::derive(move || {
-        !filter_resolution.get().is_empty()
+        selected_tracker.get() != "all"
+            || !filter_resolution.get().is_empty()
             || !filter_tags.get().trim().is_empty()
             || filter_size.get() < 100
             || filter_seeds.get() > 0
@@ -174,7 +189,8 @@ pub fn HomePage(
         let mut seen_hashes = HashSet::new();
         let mut seen_names = HashSet::new();
         let mut grouped = Vec::new();
-        for rec in raw {
+        let now = shelf_minute.get();
+        for rec in raw.into_iter().filter(|rec| recent_session(&rec.updated_at, now)) {
             let hash_ok = seen_hashes.insert(rec.info_hash.clone());
             let name_key = normalize_anime_group_key(&rec.torrent_title);
             let name_ok = seen_names.insert(name_key);
@@ -317,7 +333,7 @@ pub fn HomePage(
     };
 
     let join_watch_together = move |room_id: String, pin_code: Option<String>, from_modal: bool| {
-        let cfg = settings.get_untracked().atsumaru;
+        let cfg = settings.get_untracked().watch_together;
         let active_err = if view_mode.get_untracked() == HomeViewMode::Library {
             library_error
         } else {
@@ -330,14 +346,14 @@ pub fn HomePage(
             launching_id.try_set(Some(format!("wt-{room_id}")));
             active_err.try_set(None);
         }
-        let effective_cid = api::effective_atsumaru_client_id(&cfg.client_id);
-        let req = JoinAtsumaruRoomRequest {
+        let effective_cid = api::effective_watch_together_client_id(&cfg.client_id);
+        let req = JoinWatchTogetherRoomRequest {
             client_id: effective_cid,
             display_name: cfg.display_name,
             pin_code,
         };
         leptos::task::spawn_local(async move {
-            match api::join_atsumaru_room(&room_id, &req).await {
+            match api::join_watch_together_room(&room_id, &req).await {
                 Ok(joined) => {
                     let stream_req = StartStreamRequest {
                         magnet_or_url: joined.magnet_or_url.clone(),
@@ -390,7 +406,7 @@ pub fn HomePage(
     };
 
     let refresh_library_action = Callback::new(move |_| {
-        let configured_atsumaru = settings.with_untracked(|s| s.watch_together_configured());
+        let configured_watch_together = settings.with_untracked(|s| s.watch_together_configured());
         leptos::task::spawn_local(async move {
             if let Ok(list) = api::fetch_watch_sessions().await {
                 sessions.try_set(list);
@@ -410,8 +426,8 @@ pub fn HomePage(
             if let Ok(list) = api::get_json("/api/releases").await {
                 releases.try_set(list);
             }
-            if configured_atsumaru {
-                if let Ok(rooms) = api::fetch_atsumaru_rooms().await {
+            if configured_watch_together {
+                if let Ok(rooms) = api::fetch_watch_together_rooms().await {
                     watch_together_rooms.try_set(rooms);
                 }
             }
@@ -477,21 +493,9 @@ pub fn HomePage(
         let progress_opts = progress_opts;
         move |compact_only: bool| {
             view! {
-                <Section
-                    title="Currently Watching"
-                    description="Resume local playback sessions or join active Watch Together rooms."
-                >
+                <Section class="miiru-shelf">
                     <div class="miiru-section-toolbar">
-                        <div class="ak-cluster">
-                            <Show when=move || !watch_together_rooms.get().is_empty()>
-                                <Badge tone=Tone::Info>
-                                    {move || format!("{} Watch Together", watch_together_rooms.get().len())}
-                                </Badge>
-                            </Show>
-                            <Badge tone=Tone::Neutral>
-                                {move || format!("{} sessions", grouped_sessions.get().len())}
-                            </Badge>
-                        </div>
+                        <h2>"Continue watching"</h2>
                         <Button
                             variant=ButtonVariant::Secondary
                             size=ButtonSize::Small
@@ -502,7 +506,7 @@ pub fn HomePage(
                         </Button>
                     </div>
 
-                    <div class="miiru-media-grid">
+                    <aikyatchi::MediaShelf card_rem=22 max_rem=38>
                         <For
                             each=move || watch_together_rooms.get()
                             key=|room| format!("wt-{}-{}", room.room_id, room.updated_ms)
@@ -533,7 +537,7 @@ pub fn HomePage(
                                     <article class="miiru-media-card">
                                         {match room.cover_url.clone() {
                                             Some(url) if !url.is_empty() => view! {
-                                                <img class="miiru-media-thumb" src=url alt=display_title.clone() />
+                                                <img class="miiru-media-thumb" src=url alt="" />
                                             }.into_any(),
                                             _ => view! {
                                                 <div class="miiru-media-thumb miiru-media-thumb-empty">
@@ -657,7 +661,7 @@ pub fn HomePage(
                                     <article class="miiru-media-card">
                                         {match cover_url {
                                             Some(url) if !url.is_empty() => view! {
-                                                <img class="miiru-media-thumb" src=url alt=display_title.clone() />
+                                                <img class="miiru-media-thumb" src=url alt="" />
                                             }.into_any(),
                                             _ => view! {
                                                 <div class="miiru-media-thumb miiru-media-thumb-empty">
@@ -679,7 +683,7 @@ pub fn HomePage(
                                             </div>
                                             <strong class="miiru-media-title">{display_title}</strong>
                                             <span class="miiru-media-sub" title=s.file_name.clone()>
-                                                {format!("{} · {} / {}", s.file_name, pos_text, dur_text)}
+                                                {format!("{pos_text} / {dur_text}")}
                                             </span>
                                             <ProgressBar
                                                 label="Playback progress"
@@ -780,7 +784,7 @@ pub fn HomePage(
                                 }
                             }
                         />
-                    </div>
+                    </aikyatchi::MediaShelf>
                 </Section>
             }
         }
@@ -797,42 +801,52 @@ pub fn HomePage(
         <div class="miiru-page ak-stack">
             <Show when=move || view_mode.get() == HomeViewMode::Search>
                 <div class="ak-stack">
-                    <Section
-                        title="Quick Play & Search"
-                        description="Search configured trackers, open a magnet/YouTube URL, or load a local media file."
-                    >
+                    <Section class="miiru-search-surface">
                         <div class="ak-stack">
-                            <form class="miiru-search-row" on:submit=on_search_submit>
+                            <div class="miiru-source-toolbar">
+                                <SegmentedPicker name="source-mode" label="Media source" size=ButtonSize::Small
+                                    items=vec![PickerItem::new("titles", "Find titles"), PickerItem::new("link", "Open link or path")]
+                                    selected=Signal::derive(move || if open_source.get() { "link".to_owned() } else { "titles".to_owned() })
+                                    on_change=Callback::new(move |value: String| { open_source.set(value == "link"); search_error.set(None); })
+                                />
+                                <input
+                                    node_ref=local_video_input_ref
+                                    type="file"
+                                    accept="video/*,.mkv,.mp4,.webm,.avi,.m4v,.mov,.ts"
+                                    style="display: none;"
+                                    on:change=on_pick_local_video
+                                />
+                                <Button
+                                    variant=ButtonVariant::Ghost
+                                    size=ButtonSize::Small
+                                    disabled=Signal::derive(move || launching_id.get().as_deref() == Some("local-upload"))
+                                    on_press=Callback::new(move |_| {
+                                        if let Some(inp) = local_video_input_ref.get_untracked() {
+                                            inp.click();
+                                        }
+                                    })
+                                >
+                                    <IconFolder size=15 />
+                                    <span>{move || {
+                                        if launching_id.get().as_deref() == Some("local-upload") {
+                                            "Loading..."
+                                        } else {
+                                            "Local file"
+                                        }
+                                    }}</span>
+                                </Button>
+                            </div>
+                            <form class="miiru-search-row" hidden=move || open_source.get() on:submit=on_search_submit>
                                 <input
                                     class="ak-input miiru-flex-1"
                                     type="search"
-                                    placeholder="Search configured sources or paste magnet:?..."
+                                    aria-label="Search trackers or paste a media URL"
+                                    placeholder="Title or magnet link"
                                     prop:value=move || query.get()
                                     on:input=move |ev| query.set(event_target_value(&ev))
                                 />
 
-                                <select
-                                    class="ak-input miiru-tracker-select"
-                                    aria-label="Tracker source"
-                                    prop:value=move || selected_tracker.get()
-                                    on:change=move |ev| selected_tracker.set(event_target_value(&ev))
-                                >
-                                    <option value="all">"All Enabled Trackers"</option>
-                                    <For
-                                        each=move || {
-                                            settings
-                                                .get()
-                                                .trackers
-                                                .into_iter()
-                                                .filter(|t| t.enabled)
-                                                .collect::<Vec<_>>()
-                                        }
-                                        key=|t| t.id.clone()
-                                        children=move |tracker| view! {
-                                            <option value=tracker.id>{tracker.name}</option>
-                                        }
-                                    />
-                                </select>
+
 
                                 <details
                                     class="miiru-filter-details"
@@ -875,6 +889,30 @@ pub fn HomePage(
                                         </Show>
                                     </summary>
                                     <div class="miiru-popover ak-stack">
+                                        <Field label="Tracker">
+                                            <select
+                                                class="ak-input miiru-tracker-select"
+                                                aria-label="Tracker source"
+                                                prop:value=move || selected_tracker.get()
+                                                on:change=move |ev| selected_tracker.set(event_target_value(&ev))
+                                            >
+                                                <option value="all">"All trackers"</option>
+                                                <For
+                                                    each=move || {
+                                                        settings
+                                                            .get()
+                                                            .trackers
+                                                            .into_iter()
+                                                            .filter(|t| t.enabled)
+                                                            .collect::<Vec<_>>()
+                                                    }
+                                                    key=|t| t.id.clone()
+                                                    children=move |tracker| view! {
+                                                        <option value=tracker.id>{tracker.name}</option>
+                                                    }
+                                                />
+                                            </select>
+                                        </Field>
                                         <Field label="Resolution">
                                             <select
                                                 class="ak-input"
@@ -936,6 +974,7 @@ pub fn HomePage(
                                             variant=ButtonVariant::Ghost
                                             size=ButtonSize::Small
                                             on_press=Callback::new(move |_| {
+                                                selected_tracker.set("all".into());
                                                 filter_resolution.set(String::new());
                                                 filter_tags.set(String::new());
                                                 filter_size.set(100);
@@ -957,11 +996,12 @@ pub fn HomePage(
                                 </Button>
                             </form>
 
-                            <form class="miiru-search-row" on:submit=on_direct_play>
+                            <form class="miiru-search-row" hidden=move || !open_source.get() on:submit=on_direct_play>
                                 <input
                                     class="ak-input miiru-flex-1"
                                     type="text"
-                                    placeholder="Paste magnet:? URI, .torrent URL, YouTube link, or local path..."
+                                    aria-label="Media link or file path"
+                                    placeholder="Magnet, torrent URL, YouTube link or file path"
                                     prop:value=move || direct_magnet.get()
                                     on:input=move |ev| direct_magnet.set(event_target_value(&ev))
                                 />
@@ -975,35 +1015,11 @@ pub fn HomePage(
                                         if launching_id.get().as_deref() == Some("direct-magnet") {
                                             "Connecting..."
                                         } else {
-                                            "Open URL / Path"
+                                            "Open"
                                         }
                                     }}</span>
                                 </Button>
-                                <input
-                                    node_ref=local_video_input_ref
-                                    type="file"
-                                    accept="video/*,.mkv,.mp4,.webm,.avi,.m4v,.mov,.ts"
-                                    style="display: none;"
-                                    on:change=on_pick_local_video
-                                />
-                                <Button
-                                    variant=ButtonVariant::Outline
-                                    disabled=Signal::derive(move || launching_id.get().as_deref() == Some("local-upload"))
-                                    on_press=Callback::new(move |_| {
-                                        if let Some(inp) = local_video_input_ref.get_untracked() {
-                                            inp.click();
-                                        }
-                                    })
-                                >
-                                    <IconFolder size=15 />
-                                    <span>{move || {
-                                        if launching_id.get().as_deref() == Some("local-upload") {
-                                            "Loading..."
-                                        } else {
-                                            "Local File"
-                                        }
-                                    }}</span>
-                                </Button>
+
                             </form>
 
                             <Show when=move || search_error.get().is_some()>
@@ -1024,8 +1040,7 @@ pub fn HomePage(
 
                     <Show when=move || has_searched.get()>
                         <Section
-                            title="Search Results"
-                            description="Select any release to stream immediately, or favourite it for quick library access."
+                            title="Results"
                         >
                             {move || {
                                 if searching.get() && results.get().is_empty() {
@@ -1044,25 +1059,8 @@ pub fn HomePage(
                                 }
                                 view! {
                                     <div class="ak-stack">
-                                        <div class="ak-cluster">
-                                            <Badge tone=Tone::Info>
-                                                {format!("{} result(s)", items.len())}
-                                            </Badge>
-                                        </div>
-                                        <Table
-                                            label="Torrent search results"
-                                            options=home_table_opts()
-                                            head=|| view! {
-                                                <tr>
-                                                    <th scope="col">"Release"</th>
-                                                    <th scope="col" data-nowrap="">"Source"</th>
-                                                    <th scope="col" data-align="end" data-nowrap="">"Size"</th>
-                                                    <th scope="col" data-align="end" data-nowrap="">"Seeders"</th>
-                                                    <th scope="col" data-align="end" data-nowrap="">"Leechers"</th>
-                                                    <th scope="col" data-align="end" data-nowrap="">"Actions"</th>
-                                                </tr>
-                                            }
-                                        >
+                                        <small class="miiru-muted-note">{format!("{} {}", items.len(), if items.len() == 1 { "release" } else { "releases" })}</small>
+                                        <aikyatchi::ActionList class="miiru-release-list" label="Search results">
                                             {items.into_iter().map(|item| {
                                                 let rid = item.id.clone();
                                                 let rid_cmp = item.id.clone();
@@ -1093,23 +1091,18 @@ pub fn HomePage(
                                                     size_formatted: Some(item.size_formatted.clone()),
                                                 };
                                                 view! {
-                                                    <tr>
-                                                        <th scope="row" class="miiru-table-title-cell">
-                                                            <span>{item.title}</span>
-                                                            {item.published_at.map(|p| view! {
-                                                                <div class="miiru-muted-note">{p}</div>
-                                                            })}
-                                                        </th>
-                                                        <td data-nowrap="">
-                                                            <Badge tone=Tone::Neutral>{item.tracker_name}</Badge>
-                                                        </td>
-                                                        <td data-align="end" data-nowrap="">{item.size_formatted}</td>
-                                                        <td data-align="end" data-nowrap="">{seeds}</td>
-                                                        <td data-align="end" data-nowrap="">{leech}</td>
-                                                        <td data-align="end" data-nowrap="">
-                                                            <div class="ak-cluster" style="justify-content: flex-end;">
+                                                    <li>
+                                                        <div class="miiru-release-info">
+                                                            <strong>{item.title}</strong>
+                                                            <div class="miiru-release-meta">
+                                                                <span>{item.tracker_name}</span><span>{item.size_formatted}</span>
+                                                                <span>{format!("{seeds} seeders")}</span><span>{format!("{leech} leechers")}</span>
+                                                                {item.published_at.map(|date| view! { <time>{date}</time> })}
+                                                            </div>
+                                                        </div>
+                                                        <div class="miiru-release-actions">
                                                                 <Button
-                                                                    variant=ButtonVariant::Ghost
+                                                                    variant=ButtonVariant::Secondary
                                                                     size=ButtonSize::Small
                                                                     pressed=is_item_fav
                                                                     accessible_label="Toggle favourite"
@@ -1136,12 +1129,11 @@ pub fn HomePage(
                                                                     <IconPlay size=13 />
                                                                     <span>"Stream"</span>
                                                                 </Button>
-                                                            </div>
-                                                        </td>
-                                                    </tr>
+                                                        </div>
+                                                    </li>
                                                 }
                                             }).collect_view()}
-                                        </Table>
+                                        </aikyatchi::ActionList>
                                     </div>
                                 }.into_any()
                             }}
@@ -1166,7 +1158,7 @@ pub fn HomePage(
                     </Show>
 
                     <Show when=move || library_empty.get()>
-                        <Section title="Library">
+                        <Section>
                             <div class="ak-stack">
                                 <div class="miiru-section-toolbar">
                                     <Button
@@ -1180,7 +1172,7 @@ pub fn HomePage(
                                 </div>
                                 <EmptyState
                                     title="Your library is empty"
-                                    description="Watch an episode, favourite a release, or save episodes for offline playback to manage them here."
+                                    description="Watched episodes, favourites and downloads appear here."
                                 />
                             </div>
                         </Section>
@@ -1189,7 +1181,7 @@ pub fn HomePage(
                     <Show when=move || !downloads.get().is_empty()>
                         <Section
                             title="Offline Downloads"
-                            description="Episodes saved locally for instant playback without an active swarm."
+                            class="miiru-shelf"
                         >
                             <Table
                                 label="Downloaded offline episodes"
@@ -1247,12 +1239,22 @@ pub fn HomePage(
 
                     <Show when=move || !favourites.get().is_empty()>
                         <Section
-                            title="Favourites"
-                            description="Saved titles with vocabulary overlap tracking and quick episode resume."
+                            class="miiru-shelf"
                         >
-                            <div class="miiru-media-grid">
+                            <div class="miiru-section-toolbar">
+                                <h2>"Favourites"</h2>
+                                <Show when=move || favourites.with(|items| items.len() > 8) || !favourite_query.get().is_empty()>
+                                    <input class="ak-input miiru-shelf-search" type="search" aria-label="Filter favourites"
+                                        placeholder="Filter favourites" prop:value=move || favourite_query.get()
+                                        on:input=move |ev| favourite_query.set(event_target_value(&ev)) />
+                                </Show>
+                            </div>
+                            <aikyatchi::MediaShelf card_rem=22 max_rem=38>
                                 <For
-                                    each=move || favourites.get()
+                                    each=move || {
+                                        let query = favourite_query.get().trim().to_lowercase();
+                                        favourites.with(|items| items.iter().filter(|item| item.anime_title.to_lowercase().contains(&query)).cloned().collect::<Vec<_>>())
+                                    }
                                     key=|f| format!("{}-{}", f.id, f.cover_url.as_deref().unwrap_or(""))
                                     children=move |fav| {
                                         let fid = fav.id;
@@ -1282,7 +1284,7 @@ pub fn HomePage(
                                             <article class="miiru-media-card">
                                                 {match fav.cover_url.clone() {
                                                     Some(url) if !url.is_empty() => view! {
-                                                        <img class="miiru-media-thumb" src=url alt=fav_title.clone() />
+                                                        <img class="miiru-media-thumb" src=url alt="" />
                                                     }.into_any(),
                                                     _ => view! {
                                                         <div class="miiru-media-thumb miiru-media-thumb-empty">
@@ -1416,7 +1418,7 @@ pub fn HomePage(
                                         }
                                     }
                                 />
-                            </div>
+                            </aikyatchi::MediaShelf>
                         </Section>
                     </Show>
                 </div>
@@ -1536,29 +1538,18 @@ pub fn HomePage(
                     });
 
                     let tab_items = vec![
-                        PickerItem::new(
-                            "mined",
-                            format!("Mined Words ({})", all_words_for_title.get_untracked().len()),
-                        ),
-                        PickerItem::new(
-                            "bookmarks",
-                            format!("Bookmarks ({})", all_bookmarks_for_title.get_untracked().len()),
-                        ),
+                        PickerItem::new("mined", "Mined words"),
+                        PickerItem::new("bookmarks", "Bookmarks"),
                     ];
-
                     view! {
-                        <div class="miiru-modal-backdrop" on:click=move |_| active_vocab_modal.set(None)>
-                            <div
-                                class="miiru-modal-card miiru-modal-wide"
-                                role="dialog"
-                                aria-modal="true"
-                                on:click=move |ev| ev.stop_propagation()
-                            >
-                                <Section
-                                    title=modal_title.clone()
-                                    description="Jump directly to saved cues or review mined vocabulary from this title."
-                                >
-                                    <div class="ak-stack">
+                        <aikyatchi::CollectionDialog label=modal_title.clone() on_close=Callback::new(move |_| active_vocab_modal.set(None))>
+                            <div class="miiru-study-content">
+                                <header class="miiru-section-toolbar">
+                                    <h2 id="saved-title">{modal_title}</h2>
+                                    <Button variant=ButtonVariant::Ghost size=ButtonSize::Small accessible_label="Close"
+                                        on_press=Callback::new(move |_| active_vocab_modal.set(None))>"×"</Button>
+                                </header>
+                                <div class="ak-stack">
                                         <div class="miiru-section-toolbar">
                                             <SegmentedPicker
                                                 name="vocab-modal-tab"
@@ -1577,21 +1568,15 @@ pub fn HomePage(
                                                     mined_ep_filter.set(String::new());
                                                 })
                                             />
-                                            <Button
-                                                variant=ButtonVariant::Ghost
-                                                size=ButtonSize::Small
-                                                on_press=Callback::new(move |_| active_vocab_modal.set(None))
-                                            >
-                                                "Close"
-                                            </Button>
                                         </div>
+                                        <Show when=move || if show_bookmarks_tab.get() { !all_bookmarks_for_title.with(Vec::is_empty) } else { !all_words_for_title.with(Vec::is_empty) }>
+                                        <div class="miiru-study-filters">
+                                            <Field label="Search">
 
-                                        <div class="miiru-filter-grid">
-                                            <Field label="Search text">
                                                 <input
                                                     class="ak-input"
                                                     type="search"
-                                                    placeholder="Word, reading, or subtitle sentence..."
+                                                    placeholder=move || if show_bookmarks_tab.get() { "Subtitle text" } else { "Word, reading or sentence" }
                                                     prop:value=move || mined_search.get()
                                                     on:input=move |ev| mined_search.set(event_target_value(&ev))
                                                 />
@@ -1631,16 +1616,14 @@ pub fn HomePage(
                                             </Field>
                                         </div>
 
+                                        </Show>
                                         <Show
                                             when=move || show_bookmarks_tab.get()
                                             fallback=move || {
                                                 let list = filtered_words.get();
                                                 if list.is_empty() {
                                                     return view! {
-                                                        <EmptyState
-                                                            title="No mined words recorded"
-                                                            description="Mine a word from the player or Yomitan to build this list."
-                                                        />
+                                                        <p class="miiru-study-empty">{if all_words_for_title.with(Vec::is_empty) { "No mined words yet." } else { "No matching words." }}</p>
                                                     }.into_any();
                                                 }
                                                 let title_for_play = modal_title_sv.get_value();
@@ -1666,8 +1649,7 @@ pub fn HomePage(
                                                                             {item.reading.filter(|r| !r.is_empty()).map(|r| view! {
                                                                                 <Badge tone=Tone::Neutral>{r}</Badge>
                                                                             })}
-                                                                            <Badge tone=Tone::Info>{ep_tag}</Badge>
-                                                                            <Badge tone=Tone::Neutral>{ts}</Badge>
+                                                                            <small class="miiru-cue-position">{format!("{ep_tag} · {ts}")}</small>
                                                                         </div>
                                                                         <div lang="ja">{item.sentence}</div>
                                                                     </div>
@@ -1741,10 +1723,7 @@ pub fn HomePage(
                                                 let list = filtered_bookmarks.get();
                                                 if list.is_empty() {
                                                     return view! {
-                                                        <EmptyState
-                                                            title="No bookmarks yet"
-                                                            description="Use Bookmark Cue while watching to save memorable lines."
-                                                        />
+                                                        <p class="miiru-study-empty">{if all_bookmarks_for_title.with(Vec::is_empty) { "No bookmarks yet." } else { "No matching bookmarks." }}</p>
                                                     }.into_any();
                                                 }
                                                 let title_for_play = modal_title_sv.get_value();
@@ -1766,8 +1745,7 @@ pub fn HomePage(
                                                                 <div class="miiru-saved-row">
                                                                     <div class="ak-stack" style="gap: 4px; flex: 1; min-width: 0;">
                                                                         <div class="ak-cluster">
-                                                                            <Badge tone=Tone::Info>{ep_tag}</Badge>
-                                                                            <Badge tone=Tone::Neutral>{ts}</Badge>
+                                                                            <small class="miiru-cue-position">{format!("{ep_tag} · {ts}")}</small>
                                                                         </div>
                                                                         <div lang="ja">{item.sentence}</div>
                                                                         {item.secondary_text.filter(|s| !s.is_empty()).map(|sec| view! {
@@ -1841,9 +1819,8 @@ pub fn HomePage(
                                             }}
                                         </Show>
                                     </div>
-                                </Section>
                             </div>
-                        </div>
+                        </aikyatchi::CollectionDialog>
                     }
                 })
             }}

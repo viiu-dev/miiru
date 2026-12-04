@@ -129,6 +129,7 @@ pub fn EpisodeDownload(
                         <Button
                             variant=ButtonVariant::Secondary
                             size=ButtonSize::Small
+                            class="player-download-action" accessible_label="Download" attr:title="Download"
                             on_press=Callback::new(move |_| {
                                 refresh_plan();
                                 open.set(true);

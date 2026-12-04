@@ -134,7 +134,7 @@ pub struct MiningCaptureResponse {
     pub shared_card: Option<SharedMinedCard>,
 }
 
-/// Portable representation of a mined Anki card shared across Atsumaru Watch Together peers.
+/// Portable representation of a mined Anki card shared across Watch Together peers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SharedMinedCard {
     pub word: String,

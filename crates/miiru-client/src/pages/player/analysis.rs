@@ -509,7 +509,7 @@ pub fn EpisodeStatistics(
                 }
             >
                 <summary class="miiru-stats-summary">
-                    <span>"Episode statistics"</span>
+                    <span class="episode-stats-label"><span aria-hidden="true"><crate::icons::IconChevronRight size=16 /></span>"Episode statistics"</span>
                     <Show when=move || track.with(Option::is_some)>
                         <Badge tone=Tone::Info>
                             {move || format!("i+1: {}", candidates.with(Vec::len))}

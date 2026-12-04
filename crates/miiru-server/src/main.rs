@@ -1,4 +1,4 @@
-mod atsumaru;
+mod watch_together;
 mod db;
 mod discord;
 mod episode;
@@ -285,20 +285,20 @@ async fn main() -> anyhow::Result<()> {
                 .route("/api/mining/known-words", get(get_known_anki_words))
                 .route("/api/bookmarks", get(get_bookmarks).post(post_bookmark))
                 .route("/api/bookmarks/{id}", delete(delete_bookmark))
-                .route("/api/atsumaru/test", post(atsumaru::test))
+                .route("/api/watch-together/test", post(watch_together::test))
                 .route(
-                    "/api/atsumaru/rooms",
-                    get(atsumaru::list_rooms).post(atsumaru::create_room),
+                    "/api/watch-together/rooms",
+                    get(watch_together::list_rooms).post(watch_together::create_room),
                 )
-                .route("/api/atsumaru/rooms/{room_id}/join", post(atsumaru::join_room))
-                .route("/api/atsumaru/rooms/{room_id}/sync", post(atsumaru::sync_room))
+                .route("/api/watch-together/rooms/{room_id}/join", post(watch_together::join_room))
+                .route("/api/watch-together/rooms/{room_id}/sync", post(watch_together::sync_room))
                 .route("/api/discord/status", get(get_discord_status))
                 .route("/api/discord/test", post(test_discord_connection))
                 .route(
-                    "/api/atsumaru/rooms/{room_id}/mined",
-                    post(atsumaru::share_mined).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
+                    "/api/watch-together/rooms/{room_id}/mined",
+                    post(watch_together::share_mined).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
                 )
-                .route("/api/atsumaru/rooms/{room_id}", delete(atsumaru::leave_room))
+                .route("/api/watch-together/rooms/{room_id}", delete(watch_together::leave_room))
                 .route_layer(middleware::from_fn(local_origin)),
         )
         .layer(TraceLayer::new_for_http())
@@ -367,7 +367,7 @@ async fn serve_aikyatchi_css() -> impl IntoResponse {
     (
         [
             (header::CONTENT_TYPE, "text/css; charset=utf-8"),
-            (header::CACHE_CONTROL, "public, max-age=3600"),
+            (header::CACHE_CONTROL, "no-cache"),
         ],
         aikyatchi::STYLESHEET,
     )
@@ -377,7 +377,7 @@ async fn serve_aikyatchi_js() -> impl IntoResponse {
     (
         [
             (header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
-            (header::CACHE_CONTROL, "public, max-age=3600"),
+            (header::CACHE_CONTROL, "no-cache"),
         ],
         aikyatchi::BROWSER_MODULE,
     )

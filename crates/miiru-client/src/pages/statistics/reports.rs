@@ -190,7 +190,6 @@ pub(super) fn LeaderboardPanel(
     view! {
         <Section
             title="Leaderboard"
-            description="Optional community rankings managed on your Shinchoku account."
         >
             <div class="miiru-section-toolbar">
                 <SegmentedPicker
@@ -218,7 +217,7 @@ pub(super) fn LeaderboardPanel(
                             return view! {
                                 <EmptyState
                                     title="No rankings available"
-                                    description="No learners have opted in yet. Opt in on Shinchoku to join."
+                                    description="Opt in on Shinchoku to join."
                                 />
                             }.into_any();
                         }
@@ -230,7 +229,7 @@ pub(super) fn LeaderboardPanel(
                         let metric_items: Vec<PickerItem> = board.metrics.into_iter()
                             .map(|item| PickerItem::new(
                                 item.key,
-                                format!("{} ({})", item.label, item.unit),
+                                item.label.strip_suffix(" time").unwrap_or(&item.label).to_owned(),
                             ))
                             .collect();
                         let empty = board.rows.is_empty();

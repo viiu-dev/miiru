@@ -1,6 +1,6 @@
 use aikyatchi::{
-    Badge, Button, ButtonSize, ButtonType, ButtonVariant, Checkbox, Divider, Field, NavItem,
-    NavList, Notice, PickerItem, PlayerBarCustomizer, Section, SegmentedPicker, Slider,
+    Badge, Button, ButtonSize, ButtonType, ButtonVariant, Checkbox, Divider, Field,
+    NavItem, NavList, Notice, PickerItem, PlayerBarCustomizer, Section, SegmentedPicker, Slider,
     SliderOptions, ThemePreview, ThemeSelector, Tone, UnderlineNav,
 };
 use leptos::{html, prelude::*};
@@ -71,7 +71,7 @@ impl SettingsTab {
             "player" => Some(SettingsTab::Player),
             "general" => Some(SettingsTab::General),
             "mining" => Some(SettingsTab::Mining),
-            "watch-together" | "atsumaru" => Some(SettingsTab::WatchTogether),
+            "watch-together" => Some(SettingsTab::WatchTogether),
             "discord" => Some(SettingsTab::Discord),
             "shinchoku" => Some(SettingsTab::Shinchoku),
             "binds" => Some(SettingsTab::Binds),
@@ -134,7 +134,7 @@ pub fn SettingsPage(
     let new_tracker_categories = RwSignal::new(String::new());
     let new_tracker_flare = RwSignal::new(false);
 
-    // FlareSolverr, Jimaku, Atsumaru & Discord status/test states
+    // FlareSolverr, Jimaku, Watch Together & Discord status/test states
     let flare_test_status = RwSignal::new(Option::<(bool, String)>::None);
     let flare_testing = RwSignal::new(false);
     let flare_manage_status = RwSignal::new(Option::<FlareSolverrManageStatus>::None);
@@ -145,9 +145,9 @@ pub fn SettingsPage(
     let jimaku_testing = RwSignal::new(false);
     let show_jimaku_key = RwSignal::new(false);
 
-    let atsumaru_test_status = RwSignal::new(Option::<(bool, String)>::None);
-    let atsumaru_testing = RwSignal::new(false);
-    let show_atsumaru_key = RwSignal::new(false);
+    let watch_together_test_status = RwSignal::new(Option::<(bool, String)>::None);
+    let watch_together_testing = RwSignal::new(false);
+    let show_watch_together_key = RwSignal::new(false);
 
     let discord_status = RwSignal::new(Option::<DiscordStatusResponse>::None);
     let discord_testing = RwSignal::new(false);
@@ -423,12 +423,11 @@ pub fn SettingsPage(
                     />
                 </aside>
 
-                <div class="miiru-settings-body ak-stack">
+                <div class="miiru-settings-body ak-stack" data-ak-motion=move || active_tab.get().slug()>
                     // 1. Themes
                     <Show when=move || active_tab.get() == SettingsTab::Themes>
                         <Section
                             title="Appearance & Themes"
-                            description="All 13 aikyatchi color schemes with instant live preview across the entire app. Click Save Settings above to persist."
                         >
                             <ThemeSelector
                                 selected=Signal::derive(move || crate::to_ak_theme(settings.get().theme))
@@ -448,7 +447,6 @@ pub fn SettingsPage(
                         <div class="ak-stack">
                             <Section
                                 title="Configured Trackers"
-                                description="Enable or customize RSS, Torznab, and HTML torrent sources."
                             >
                                 <div class="ak-stack">
                                     <For
@@ -984,7 +982,6 @@ pub fn SettingsPage(
 
                             <Section
                                 title="Subtitle Rendering & Live Preview"
-                                description="Customize subtitle styling, transparency, outlines, and Anki word highlighting."
                             >
                                 <div class="ak-stack">
                                     <div class="miiru-sub-preview-stage">
@@ -1246,26 +1243,25 @@ pub fn SettingsPage(
                     // 3b. Player
                     <Show when=move || active_tab.get() == SettingsTab::Player>
                         <div class="ak-stack">
-                            <Section
-                                title="Player Control Bar & Appearance"
-                                description="Customize the dock appearance, auto-hide behavior, and chapter timeline display."
-                            >
-                                <div class="ak-stack">
-                                    <div class="ak-stack" style="gap: 8px;">
+                            <Section title="Player appearance">
+                                <aikyatchi::PanelGrid min_rem=13>
+                                    <aikyatchi::PreferenceGroup label="Video and control bar">
                                         <Checkbox
-                                            label="Transparent control bar (frameless dock without solid card backdrop)"
+                                            label="Transparent controls"
                                             checked=Signal::derive(move || settings.get().general.transparent_control_bar)
                                             on_change=Callback::new(move |checked| {
                                                 settings.update(|s| s.general.transparent_control_bar = checked);
                                             })
                                         />
                                         <Checkbox
-                                            label="Pitch-black video borders (pure #000000 letterbox and pillarbox backdrop)"
+                                            label="Black video borders"
                                             checked=Signal::derive(move || settings.get().general.pitch_black_video_borders)
                                             on_change=Callback::new(move |checked| {
                                                 settings.update(|s| s.general.pitch_black_video_borders = checked);
                                             })
                                         />
+                                    </aikyatchi::PreferenceGroup>
+                                    <aikyatchi::PreferenceGroup label="Visibility">
                                         <Checkbox
                                             label="Auto-hide controls and cursor during playback"
                                             checked=Signal::derive(move || settings.get().general.auto_hide_controls)
@@ -1273,41 +1269,41 @@ pub fn SettingsPage(
                                                 settings.update(|s| s.general.auto_hide_controls = checked);
                                             })
                                         />
-                                        <Checkbox
-                                            label="Show chapter segments on the timeline"
-                                            checked=Signal::derive(move || settings.get().general.show_chapters)
-                                            on_change=Callback::new(move |checked| {
-                                                settings.update(|s| s.general.show_chapters = checked);
-                                            })
-                                        />
-                                        <Checkbox
-                                            label="Highlight detected OP / ED segments on the timeline"
-                                            checked=Signal::derive(move || settings.get().general.highlight_op_ed)
-                                            on_change=Callback::new(move |checked| {
-                                                settings.update(|s| s.general.highlight_op_ed = checked);
-                                            })
-                                        />
-                                    </div>
-                                    <div class="miiru-form-grid">
-                                        <Field label="Controls Auto-Hide Timeout (seconds)">
+                                        <Field label="Hide after (seconds)">
                                             <input
                                                 class="ak-input"
                                                 type="number"
+                                                disabled=move || !settings.get().general.auto_hide_controls
                                                 min="1"
                                                 max="30"
                                                 step="1"
                                                 prop:value=move || settings.get().general.controls_hide_timeout_sec.to_string()
                                                 on:input=move |ev| {
                                                     if let Ok(v) = event_target_value(&ev).parse::<u32>() {
-                                                        settings.update(|s| s.general.controls_hide_timeout_sec = v.max(1));
+                                                        settings.update(|s| s.general.controls_hide_timeout_sec = v.clamp(1, 30));
                                                     }
                                                 }
                                             />
                                         </Field>
-                                    </div>
-                                </div>
+                                    </aikyatchi::PreferenceGroup>
+                                    <aikyatchi::PreferenceGroup label="Timeline">
+                                        <Checkbox
+                                            label="Chapter markers"
+                                            checked=Signal::derive(move || settings.get().general.show_chapters)
+                                            on_change=Callback::new(move |checked| {
+                                                settings.update(|s| s.general.show_chapters = checked);
+                                            })
+                                        />
+                                        <Checkbox
+                                            label="Highlight openings and endings"
+                                            checked=Signal::derive(move || settings.get().general.highlight_op_ed)
+                                            on_change=Callback::new(move |checked| {
+                                                settings.update(|s| s.general.highlight_op_ed = checked);
+                                            })
+                                        />
+                                    </aikyatchi::PreferenceGroup>
+                                </aikyatchi::PanelGrid>
                             </Section>
-
                             <Section
                                 title="Control Bar Layout"
                                 description="Drag controls between Left Bar, Right Bar, Settings Popover, and Hidden zones. Changes sync live with the player."
@@ -1348,7 +1344,6 @@ pub fn SettingsPage(
                     <Show when=move || active_tab.get() == SettingsTab::General>
                         <Section
                             title="General & Player Behavior"
-                            description="Playback speed, silence fast-forwarding, skipping rules, controls visibility, and buffering."
                         >
                             <div class="ak-stack">
                                 <div class="miiru-form-grid">
@@ -1378,21 +1373,6 @@ pub fn SettingsPage(
                                             on:input=move |ev| {
                                                 if let Ok(v) = event_target_value(&ev).parse::<f64>() {
                                                     settings.update(|s| s.general.step_seconds = v);
-                                                }
-                                            }
-                                        />
-                                    </Field>
-                                    <Field label="Controls Auto-Hide Timeout (seconds)">
-                                        <input
-                                            class="ak-input"
-                                            type="number"
-                                            min="1"
-                                            max="30"
-                                            step="1"
-                                            prop:value=move || settings.get().general.controls_hide_timeout_sec.to_string()
-                                            on:input=move |ev| {
-                                                if let Ok(v) = event_target_value(&ev).parse::<u32>() {
-                                                    settings.update(|s| s.general.controls_hide_timeout_sec = v.max(1));
                                                 }
                                             }
                                         />
@@ -1496,68 +1476,59 @@ pub fn SettingsPage(
 
                                 <Divider />
 
-                                <div class="ak-stack" style="gap: 8px;">
-                                    <Checkbox
-                                        label="Normalize quiet dialogue and loud effects (audio normalization)"
-                                        checked=Signal::derive(move || settings.get().general.audio_normalization)
-                                        on_change=Callback::new(move |c| settings.update(|s| s.general.audio_normalization = c))
-                                    />
-                                    <Checkbox
-                                        label="Show chapter markers on the timeline"
-                                        checked=Signal::derive(move || settings.get().general.show_chapters)
-                                        on_change=Callback::new(move |c| settings.update(|s| s.general.show_chapters = c))
-                                    />
-                                    <Checkbox
-                                        label="Highlight openings and endings on the timeline"
-                                        checked=Signal::derive(move || settings.get().general.highlight_op_ed)
-                                        on_change=Callback::new(move |c| settings.update(|s| s.general.highlight_op_ed = c))
-                                    />
-                                    <Checkbox
-                                        label="Autoplay next episode when finished"
-                                        checked=Signal::derive(move || settings.get().general.autoplay_next)
-                                        on_change=Callback::new(move |c| settings.update(|s| s.general.autoplay_next = c))
-                                    />
-                                    <Checkbox
-                                        label="Auto-skip Opening chapters"
-                                        checked=Signal::derive(move || settings.get().general.auto_skip_opening)
-                                        on_change=Callback::new(move |c| settings.update(|s| s.general.auto_skip_opening = c))
-                                    />
-                                    <Checkbox
-                                        label="Auto-skip Ending chapters"
-                                        checked=Signal::derive(move || settings.get().general.auto_skip_ending)
-                                        on_change=Callback::new(move |c| settings.update(|s| s.general.auto_skip_ending = c))
-                                    />
-                                    <Checkbox
-                                        label="Automatically hide player controls after inactivity"
-                                        checked=Signal::derive(move || settings.get().general.auto_hide_controls)
-                                        on_change=Callback::new(move |c| settings.update(|s| s.general.auto_hide_controls = c))
-                                    />
-                                    <Checkbox
-                                        label="Show ±10s and ±step seek buttons in control bar"
-                                        checked=Signal::derive(move || settings.get().general.show_seek_buttons)
-                                        on_change=Callback::new(move |c| settings.update(|s| s.general.show_seek_buttons = c))
-                                    />
-                                    <Checkbox
-                                        label="Automatically fetch subtitles for the current episode (Jimaku.cc / embedded MKV)"
-                                        checked=Signal::derive(move || settings.get().general.auto_fetch_subtitles)
-                                        on_change=Callback::new(move |c| settings.update(|s| s.general.auto_fetch_subtitles = c))
-                                    />
-                                    <Checkbox
-                                        label="Auto-pause video when hovering over subtitle text (for Yomitan scanning)"
-                                        checked=Signal::derive(move || settings.get().general.pause_on_subtitle_hover)
-                                        on_change=Callback::new(move |c| settings.update(|s| s.general.pause_on_subtitle_hover = c))
-                                    />
-                                    <Checkbox
-                                        label="Auto-pause at the end of every subtitle cue"
-                                        checked=Signal::derive(move || settings.get().general.auto_pause_at_cue_end)
-                                        on_change=Callback::new(move |c| settings.update(|s| s.general.auto_pause_at_cue_end = c))
-                                    />
-                                    <Checkbox
-                                        label="Automatically fast-forward non-dialogue (silence) segments"
-                                        checked=Signal::derive(move || settings.get().general.auto_fast_forward_silence)
-                                        on_change=Callback::new(move |c| settings.update(|s| s.general.auto_fast_forward_silence = c))
-                                    />
-                                </div>
+                                <aikyatchi::PanelGrid min_rem=13>
+                                    <aikyatchi::PreferenceGroup label="Playback">
+                                        <Checkbox
+                                            label="Normalize audio levels"
+                                            checked=Signal::derive(move || settings.get().general.audio_normalization)
+                                            on_change=Callback::new(move |c| settings.update(|s| s.general.audio_normalization = c))
+                                        />
+                                        <Checkbox
+                                            label="Autoplay next episode when finished"
+                                            checked=Signal::derive(move || settings.get().general.autoplay_next)
+                                            on_change=Callback::new(move |c| settings.update(|s| s.general.autoplay_next = c))
+                                        />
+                                        <Checkbox
+                                            label="Show seek buttons"
+                                            checked=Signal::derive(move || settings.get().general.show_seek_buttons)
+                                            on_change=Callback::new(move |c| settings.update(|s| s.general.show_seek_buttons = c))
+                                        />
+                                    </aikyatchi::PreferenceGroup>
+                                    <aikyatchi::PreferenceGroup label="Automatic skipping">
+                                        <Checkbox
+                                            label="Auto-skip Opening chapters"
+                                            checked=Signal::derive(move || settings.get().general.auto_skip_opening)
+                                            on_change=Callback::new(move |c| settings.update(|s| s.general.auto_skip_opening = c))
+                                        />
+                                        <Checkbox
+                                            label="Auto-skip Ending chapters"
+                                            checked=Signal::derive(move || settings.get().general.auto_skip_ending)
+                                            on_change=Callback::new(move |c| settings.update(|s| s.general.auto_skip_ending = c))
+                                        />
+                                        <Checkbox
+                                            label="Fast-forward silence"
+                                            checked=Signal::derive(move || settings.get().general.auto_fast_forward_silence)
+                                            on_change=Callback::new(move |c| settings.update(|s| s.general.auto_fast_forward_silence = c))
+                                        />
+                                    </aikyatchi::PreferenceGroup>
+                                    <aikyatchi::PreferenceGroup label="Subtitles">
+                                        <Checkbox
+                                            label="Fetch subtitles automatically"
+                                            checked=Signal::derive(move || settings.get().general.auto_fetch_subtitles)
+                                            on_change=Callback::new(move |c| settings.update(|s| s.general.auto_fetch_subtitles = c))
+                                        />
+                                        <Checkbox
+                                            label="Pause on subtitle hover"
+                                            checked=Signal::derive(move || settings.get().general.pause_on_subtitle_hover)
+                                            on_change=Callback::new(move |c| settings.update(|s| s.general.pause_on_subtitle_hover = c))
+                                        />
+                                        <Checkbox
+                                            label="Pause after each cue"
+                                            checked=Signal::derive(move || settings.get().general.auto_pause_at_cue_end)
+                                            on_change=Callback::new(move |c| settings.update(|s| s.general.auto_pause_at_cue_end = c))
+                                        />
+                                    </aikyatchi::PreferenceGroup>
+                                </aikyatchi::PanelGrid>
                             </div>
                         </Section>
                     </Show>
@@ -1571,36 +1542,22 @@ pub fn SettingsPage(
                     <Show when=move || active_tab.get() == SettingsTab::WatchTogether>
                         <Section
                             title="Watch together"
-                            description="Watch episodes in sync and share mined Anki cards."
                         >
                             <div class="ak-stack">
-                                <div class="miiru-form-grid">
-                                    <label
-                                        class="ak-cluster"
-                                        for="watch-together-use-standalone"
-                                        style="min-block-size: 48px"
-                                    >
-                                        <input
-                                            id="watch-together-use-standalone"
-                                            type="checkbox"
-                                            prop:checked=move || !settings.with(|s| s.atsumaru.uses_shinchoku())
-                                            on:change=move |ev| {
-                                                let checked = event_target_checked(&ev);
-                                                settings.update(|s| s.atsumaru.use_shinchoku = Some(!checked));
-                                                show_atsumaru_key.set(false);
-                                                atsumaru_test_status.set(None);
-                                            }
-                                        />
-                                        "Use a standalone server"
-                                    </label>
+                                <div class="miiru-watch-connection">
+                                    <Checkbox
+                                        label="Use a standalone server"
+                                        checked=Signal::derive(move || !settings.with(|s| s.watch_together.uses_shinchoku()))
+                                        on_change=Callback::new(move |checked: bool| {
+                                            settings.update(|s| s.watch_together.use_shinchoku = Some(!checked));
+                                            show_watch_together_key.set(false);
+                                            watch_together_test_status.set(None);
+                                        })
+                                    />
                                     <Show
-                                        when=move || !settings.with(|s| s.atsumaru.uses_shinchoku())
+                                        when=move || !settings.with(|s| s.watch_together.uses_shinchoku())
                                         fallback=|| view! {
-                                            <p>
-                                                "Watch together uses your Shinchoku account. Connect it in "
-                                                <a href="#settings/shinchoku">"Shinchoku settings"</a>
-                                                "."
-                                            </p>
+                                            <p class="miiru-watch-account">"Uses your Shinchoku account. " <a href="#settings/shinchoku">"Account settings"</a></p>
                                         }
                                     >
                                         <Field label="Server URL">
@@ -1608,11 +1565,11 @@ pub fn SettingsPage(
                                                 class="ak-input"
                                                 type="url"
                                                 placeholder="http://127.0.0.1:4242"
-                                                prop:value=move || settings.get().atsumaru.url
+                                                prop:value=move || settings.get().watch_together.url
                                                 on:input=move |ev| {
                                                     let v = event_target_value(&ev);
-                                                    settings.update(|s| s.atsumaru.url = v);
-                                                    atsumaru_test_status.set(None);
+                                                    settings.update(|s| s.watch_together.url = v);
+                                                    watch_together_test_status.set(None);
                                                 }
                                             />
                                         </Field>
@@ -1620,22 +1577,22 @@ pub fn SettingsPage(
                                             <div class="miiru-input-action-row">
                                                 <input
                                                     class="ak-input miiru-flex-1"
-                                                    type=move || if show_atsumaru_key.get() { "text" } else { "password" }
-                                                    prop:value=move || settings.get().atsumaru.api_key
+                                                    type=move || if show_watch_together_key.get() { "text" } else { "password" }
+                                                    prop:value=move || settings.get().watch_together.api_key
                                                     on:input=move |ev| {
                                                         let v = event_target_value(&ev);
-                                                        settings.update(|s| s.atsumaru.api_key = v);
-                                                        atsumaru_test_status.set(None);
+                                                        settings.update(|s| s.watch_together.api_key = v);
+                                                        watch_together_test_status.set(None);
                                                     }
                                                 />
                                                 <Button
                                                     variant=ButtonVariant::Ghost
                                                     size=ButtonSize::Small
                                                     accessible_label="Toggle API key visibility"
-                                                    on_press=Callback::new(move |_| show_atsumaru_key.update(|v| *v = !*v))
+                                                    on_press=Callback::new(move |_| show_watch_together_key.update(|v| *v = !*v))
                                                 >
                                                     <Show
-                                                        when=move || show_atsumaru_key.get()
+                                                        when=move || show_watch_together_key.get()
                                                         fallback=|| view! { <IconEye size=15 /> }
                                                     >
                                                         <IconEyeOff size=15 />
@@ -1649,10 +1606,10 @@ pub fn SettingsPage(
                                             class="ak-input"
                                             type="text"
                                             placeholder="Learner"
-                                            prop:value=move || settings.get().atsumaru.display_name
+                                            prop:value=move || settings.get().watch_together.display_name
                                             on:input=move |ev| {
                                                 let v = event_target_value(&ev);
-                                                settings.update(|s| s.atsumaru.display_name = v);
+                                                settings.update(|s| s.watch_together.display_name = v);
                                             }
                                         />
                                     </Field>
@@ -1661,26 +1618,26 @@ pub fn SettingsPage(
                                 <div class="ak-cluster">
                                     <Button
                                         variant=ButtonVariant::Secondary
-                                        disabled=Signal::derive(move || atsumaru_testing.get())
+                                        disabled=Signal::derive(move || watch_together_testing.get())
                                         on_press=Callback::new(move |_| {
-                                            let cfg = settings.get_untracked().atsumaru;
-                                            atsumaru_testing.set(true);
-                                            atsumaru_test_status.set(None);
+                                            let cfg = settings.get_untracked().watch_together;
+                                            watch_together_testing.set(true);
+                                            watch_together_test_status.set(None);
                                             leptos::task::spawn_local(async move {
-                                                match api::test_atsumaru(&cfg).await {
-                                                    Ok(res) => { atsumaru_test_status.try_set(Some((res.ok, res.message))); }
-                                                    Err(e) => { atsumaru_test_status.try_set(Some((false, e))); }
+                                                match api::test_watch_together(&cfg).await {
+                                                    Ok(res) => { watch_together_test_status.try_set(Some((res.ok, res.message))); }
+                                                    Err(e) => { watch_together_test_status.try_set(Some((false, e))); }
                                                 }
-                                                atsumaru_testing.try_set(false);
+                                                watch_together_testing.try_set(false);
                                             });
                                         })
                                     >
-                                        {move || if atsumaru_testing.get() { "Testing…" } else { "Test Connection" }}
+                                        {move || if watch_together_testing.get() { "Testing…" } else { "Test Connection" }}
                                     </Button>
                                 </div>
 
-                                <Show when=move || atsumaru_test_status.get().is_some()>
-                                    {move || atsumaru_test_status.get().map(|(ok, msg)| {
+                                <Show when=move || watch_together_test_status.get().is_some()>
+                                    {move || watch_together_test_status.get().map(|(ok, msg)| {
                                         let tone = if ok { Tone::Success } else { Tone::Danger };
                                         view! { <Notice tone=tone announce=true>{msg}</Notice> }
                                     })}
@@ -1781,43 +1738,49 @@ pub fn SettingsPage(
                                     />
                                 </Field>
 
-                                <div class="ak-stack" style="gap: 8px;">
-                                    <Checkbox
-                                        label="Show title"
-                                        checked=Signal::derive(move || settings.get().discord.show_title)
-                                        on_change=Callback::new(move |c| settings.update(|s| s.discord.show_title = c))
-                                    />
-                                    <Checkbox
-                                        label="Show episode number"
-                                        checked=Signal::derive(move || settings.get().discord.show_episode)
-                                        on_change=Callback::new(move |c| settings.update(|s| s.discord.show_episode = c))
-                                    />
-                                    <Checkbox
-                                        label="Show total mined words count"
-                                        checked=Signal::derive(move || settings.get().discord.show_words_mined)
-                                        on_change=Callback::new(move |c| settings.update(|s| s.discord.show_words_mined = c))
-                                    />
-                                    <Checkbox
-                                        label="Show latest mined word"
-                                        checked=Signal::derive(move || settings.get().discord.show_latest_word)
-                                        on_change=Callback::new(move |c| settings.update(|s| s.discord.show_latest_word = c))
-                                    />
-                                    <Checkbox
-                                        label="Show elapsed playback timer"
-                                        checked=Signal::derive(move || settings.get().discord.show_elapsed_time)
-                                        on_change=Callback::new(move |c| settings.update(|s| s.discord.show_elapsed_time = c))
-                                    />
-                                    <Checkbox
-                                        label="Show paused indicator when video is paused"
-                                        checked=Signal::derive(move || settings.get().discord.show_pause_indicator)
-                                        on_change=Callback::new(move |c| settings.update(|s| s.discord.show_pause_indicator = c))
-                                    />
-                                    <Checkbox
-                                        label="Show presence while browsing library / idle"
-                                        checked=Signal::derive(move || settings.get().discord.show_when_idle)
-                                        on_change=Callback::new(move |c| settings.update(|s| s.discord.show_when_idle = c))
-                                    />
-                                </div>
+                                <aikyatchi::PanelGrid min_rem=13>
+                                    <aikyatchi::PreferenceGroup label="Episode details">
+                                        <Checkbox
+                                            label="Show title"
+                                            checked=Signal::derive(move || settings.get().discord.show_title)
+                                            on_change=Callback::new(move |c| settings.update(|s| s.discord.show_title = c))
+                                        />
+                                        <Checkbox
+                                            label="Show episode number"
+                                            checked=Signal::derive(move || settings.get().discord.show_episode)
+                                            on_change=Callback::new(move |c| settings.update(|s| s.discord.show_episode = c))
+                                        />
+                                        <Checkbox
+                                            label="Show elapsed playback timer"
+                                            checked=Signal::derive(move || settings.get().discord.show_elapsed_time)
+                                            on_change=Callback::new(move |c| settings.update(|s| s.discord.show_elapsed_time = c))
+                                        />
+                                    </aikyatchi::PreferenceGroup>
+                                    <aikyatchi::PreferenceGroup label="Mining activity">
+                                        <Checkbox
+                                            label="Show total mined words count"
+                                            checked=Signal::derive(move || settings.get().discord.show_words_mined)
+                                            on_change=Callback::new(move |c| settings.update(|s| s.discord.show_words_mined = c))
+                                        />
+                                        <Checkbox
+                                            label="Show latest mined word"
+                                            checked=Signal::derive(move || settings.get().discord.show_latest_word)
+                                            on_change=Callback::new(move |c| settings.update(|s| s.discord.show_latest_word = c))
+                                        />
+                                    </aikyatchi::PreferenceGroup>
+                                    <aikyatchi::PreferenceGroup label="Status">
+                                        <Checkbox
+                                            label="Show paused indicator when video is paused"
+                                            checked=Signal::derive(move || settings.get().discord.show_pause_indicator)
+                                            on_change=Callback::new(move |c| settings.update(|s| s.discord.show_pause_indicator = c))
+                                        />
+                                        <Checkbox
+                                            label="Show presence while browsing library / idle"
+                                            checked=Signal::derive(move || settings.get().discord.show_when_idle)
+                                            on_change=Callback::new(move |c| settings.update(|s| s.discord.show_when_idle = c))
+                                        />
+                                    </aikyatchi::PreferenceGroup>
+                                </aikyatchi::PanelGrid>
 
                                 <div class="miiru-form-grid">
                                     <Field label="Playing Details Template" hint="Placeholders: {title}, {episode}, {count}, {latest}">
@@ -1950,7 +1913,6 @@ pub fn SettingsPage(
                     <Show when=move || active_tab.get() == SettingsTab::Backup>
                         <Section
                             title="Backup & Restore Settings"
-                            description="Export all Miiru settings to a .json file, or restore a previously exported configuration."
                         >
                             <div class="miiru-card-grid">
                                 <Section

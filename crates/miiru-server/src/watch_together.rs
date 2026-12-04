@@ -8,9 +8,9 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use miiru_shared::{
-    AppSettings, AtsumaruConfig, AtsumaruRoomSummary, AtsumaruTestResponse,
-    CreateAtsumaruRoomRequest, JoinAtsumaruRoomRequest, ShareMinedWordRequest,
-    SyncAtsumaruRoomRequest, clean_anime_title, shinchoku::ShinchokuConfig,
+    AppSettings, WatchTogetherConfig, WatchTogetherRoomSummary, WatchTogetherTestResponse,
+    CreateWatchTogetherRoomRequest, JoinWatchTogetherRoomRequest, ShareMinedWordRequest,
+    SyncWatchTogetherRoomRequest, clean_anime_title, shinchoku::ShinchokuConfig,
 };
 use reqwest::{Method, RequestBuilder};
 use serde::{Deserialize, Serialize};
@@ -56,7 +56,7 @@ fn load_settings(state: &AppState) -> Result<AppSettings, Response> {
 
 async fn request(
     state: &AppState,
-    config: &AtsumaruConfig,
+    config: &WatchTogetherConfig,
     shinchoku: &ShinchokuConfig,
     method: Method,
     endpoint: &str,
@@ -98,7 +98,7 @@ async fn forward(
     };
     let request = match request(
         state,
-        &settings.atsumaru,
+        &settings.watch_together,
         &settings.shinchoku,
         method,
         endpoint,
@@ -109,10 +109,10 @@ async fn forward(
         Ok(request) => request,
         Err(error) => return json_error(StatusCode::BAD_REQUEST, error),
     };
-    forward_atsumaru_json(request, body).await
+    forward_watch_together_json(request, body).await
 }
 
-async fn forward_atsumaru_json(
+async fn forward_watch_together_json(
     mut request: reqwest::RequestBuilder,
     body: Option<impl Serialize>,
 ) -> Response {
@@ -158,7 +158,7 @@ async fn forward_atsumaru_json(
 
 pub(super) async fn test(
     State(state): State<AppState>,
-    Json(cfg): Json<AtsumaruConfig>,
+    Json(cfg): Json<WatchTogetherConfig>,
 ) -> Response {
     let settings = match load_settings(&state) {
         Ok(settings) => settings,
@@ -176,7 +176,7 @@ pub(super) async fn test(
     {
         Ok(request) => request,
         Err(error) => {
-            return Json(AtsumaruTestResponse {
+            return Json(WatchTogetherTestResponse {
                 ok: false,
                 message: error.to_string(),
                 active_rooms: 0,
@@ -191,7 +191,7 @@ pub(super) async fn test(
     }
     match request.timeout(Duration::from_secs(6)).send().await {
         Ok(r) if r.status().is_success() => match r.json::<UpstreamHealth>().await {
-            Ok(h) if h.ok => Json(AtsumaruTestResponse {
+            Ok(h) if h.ok => Json(WatchTogetherTestResponse {
                 ok: true,
                 message: format!(
                     "Connected to {} ({} active rooms).",
@@ -205,14 +205,14 @@ pub(super) async fn test(
                 active_rooms: h.active_rooms.unwrap_or(0),
             })
             .into_response(),
-            Ok(_) | Err(_) => Json(AtsumaruTestResponse {
+            Ok(_) | Err(_) => Json(WatchTogetherTestResponse {
                 ok: false,
                 message: "Unexpected response from the Watch Together server.".to_string(),
                 active_rooms: 0,
             })
             .into_response(),
         },
-        Ok(r) if r.status() == reqwest::StatusCode::UNAUTHORIZED => Json(AtsumaruTestResponse {
+        Ok(r) if r.status() == reqwest::StatusCode::UNAUTHORIZED => Json(WatchTogetherTestResponse {
             ok: false,
             message: if cfg.uses_shinchoku() {
                 "Authentication failed. Check your account in Settings → Shinchoku."
@@ -223,7 +223,7 @@ pub(super) async fn test(
             active_rooms: 0,
         })
         .into_response(),
-        Ok(r) => Json(AtsumaruTestResponse {
+        Ok(r) => Json(WatchTogetherTestResponse {
             ok: false,
             message: format!(
                 "The Watch Together server returned HTTP {}.",
@@ -232,7 +232,7 @@ pub(super) async fn test(
             active_rooms: 0,
         })
         .into_response(),
-        Err(e) => Json(AtsumaruTestResponse {
+        Err(e) => Json(WatchTogetherTestResponse {
             ok: false,
             message: format!("Could not connect to the Watch Together server: {e}"),
             active_rooms: 0,
@@ -247,20 +247,20 @@ pub(super) async fn list_rooms(State(state): State<AppState>) -> Response {
         Err(response) => return response,
     };
     if !settings.watch_together_configured() {
-        return Json(Vec::<AtsumaruRoomSummary>::new()).into_response();
+        return Json(Vec::<WatchTogetherRoomSummary>::new()).into_response();
     }
     forward(&state, &settings, Method::GET, "rooms", None::<()>, None).await
 }
 
 pub(super) async fn create_room(
     State(state): State<AppState>,
-    Json(mut req): Json<CreateAtsumaruRoomRequest>,
+    Json(mut req): Json<CreateWatchTogetherRoomRequest>,
 ) -> Response {
     let settings = match load_settings(&state) {
         Ok(settings) => settings,
         Err(response) => return response,
     };
-    let cfg = &settings.atsumaru;
+    let cfg = &settings.watch_together;
     if req.host_client_id.trim().is_empty() {
         req.host_client_id = cfg.client_id.clone();
     }
@@ -279,13 +279,13 @@ pub(super) async fn create_room(
 pub(super) async fn join_room(
     State(state): State<AppState>,
     Path(room_id): Path<String>,
-    Json(mut req): Json<JoinAtsumaruRoomRequest>,
+    Json(mut req): Json<JoinWatchTogetherRoomRequest>,
 ) -> Response {
     let settings = match load_settings(&state) {
         Ok(settings) => settings,
         Err(response) => return response,
     };
-    let cfg = &settings.atsumaru;
+    let cfg = &settings.watch_together;
     if req.client_id.trim().is_empty() {
         req.client_id = cfg.client_id.clone();
     }
@@ -306,13 +306,13 @@ pub(super) async fn join_room(
 pub(super) async fn sync_room(
     State(state): State<AppState>,
     Path(room_id): Path<String>,
-    Json(mut req): Json<SyncAtsumaruRoomRequest>,
+    Json(mut req): Json<SyncWatchTogetherRoomRequest>,
 ) -> Response {
     let settings = match load_settings(&state) {
         Ok(settings) => settings,
         Err(response) => return response,
     };
-    let cfg = &settings.atsumaru;
+    let cfg = &settings.watch_together;
     if req.client_id.trim().is_empty() {
         req.client_id = cfg.client_id.clone();
     }
@@ -339,7 +339,7 @@ pub(super) async fn share_mined(
         Ok(settings) => settings,
         Err(response) => return response,
     };
-    let cfg = &settings.atsumaru;
+    let cfg = &settings.watch_together;
     if req.client_id.trim().is_empty() {
         req.client_id = cfg.client_id.clone();
     }
@@ -371,7 +371,7 @@ pub(super) async fn leave_room(
         Ok(settings) => settings,
         Err(response) => return response,
     };
-    let cfg = &settings.atsumaru;
+    let cfg = &settings.watch_together;
     let cid = query
         .client_id
         .filter(|s| !s.trim().is_empty())
