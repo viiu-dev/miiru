@@ -1,5 +1,5 @@
 use aikyatchi::{
-    Button, ButtonVariant, EmptyState, Notice, PickerItem, Section, SegmentedPicker,
+    Button, ButtonVariant, EmptyState, NavItem, NavList, Notice, Section,
     ThemeId as AkThemeId, ThemeScope, Tone,
 };
 use leptos::prelude::*;
@@ -7,7 +7,6 @@ use miiru_shared::theme::ThemeId;
 use miiru_shared::{
     AppSettings, BookmarkedCueRecord, FavouriteRecord, MinedWordRecord, WatchSessionRecord,
 };
-use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 
 pub mod api;
@@ -40,16 +39,6 @@ impl ActiveRoute {
             ActiveRoute::Player => "player",
             ActiveRoute::Statistics => "statistics",
             ActiveRoute::Settings => "settings",
-        }
-    }
-
-    fn from_nav_key(key: &str) -> Self {
-        match key {
-            "library" => ActiveRoute::Library,
-            "player" => ActiveRoute::Player,
-            "statistics" => ActiveRoute::Statistics,
-            "settings" => ActiveRoute::Settings,
-            _ => ActiveRoute::Search,
         }
     }
 }
@@ -147,30 +136,8 @@ fn apply_document_theme(theme: ThemeId) {
     }
 }
 
-fn sync_primary_nav_radio(active_key: &str) {
-    let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
-        return;
-    };
-    for key in ["search", "library", "player", "statistics", "settings"] {
-        let selector = format!(r#"input[name="miiru-primary-nav"][value="{key}"]"#);
-        if let Ok(Some(el)) = doc.query_selector(&selector)
-            && let Ok(input) = el.dyn_into::<web_sys::HtmlInputElement>()
-        {
-            let is_active = key == active_key;
-            input.set_checked(is_active);
-            if is_active {
-                let _ = input.set_attribute("checked", "");
-            } else {
-                let _ = input.remove_attribute("checked");
-            }
-        }
-    }
-}
-
-fn make_nav_item(value: &str, label: &str, icon: fn() -> AnyView) -> PickerItem {
-    let mut item = PickerItem::new(value, label);
-    item.icon = Some(icon);
-    item
+fn make_nav_item(key: &str, label: &str, icon: fn() -> AnyView) -> NavItem {
+    NavItem::new(key, label, format!("#{key}")).with_icon(icon)
 }
 
 fn nav_icon_search() -> AnyView {
@@ -311,7 +278,6 @@ fn App() -> impl IntoView {
         {
             modal_error.set(None);
             pending_route.set(Some(target));
-            sync_primary_nav_radio("settings");
             replace_url_hash(&route_hash(
                 ActiveRoute::Settings,
                 settings_tab.get_untracked(),
@@ -333,7 +299,6 @@ fn App() -> impl IntoView {
         {
             modal_error.set(None);
             pending_route.set(Some(target));
-            sync_primary_nav_radio("settings");
             replace_url_hash(&route_hash(
                 ActiveRoute::Settings,
                 settings_tab.get_untracked(),
@@ -367,6 +332,12 @@ fn App() -> impl IntoView {
     let is_player_stage =
         Signal::derive(move || route.get() == ActiveRoute::Player && launch_state.get().is_some());
 
+    Effect::new(move |_| {
+        if is_player_stage.get() {
+            window().scroll_to_with_x_and_y(0.0, 0.0);
+        }
+    });
+
     let nav_items = vec![
         make_nav_item("search", "Search", nav_icon_search),
         make_nav_item("library", "Library", nav_icon_library),
@@ -386,31 +357,30 @@ fn App() -> impl IntoView {
                         <a
                             href="#search"
                             class="miiru-brand"
+                            aria-label="Miiru search"
                             on:click=move |ev| {
                                 ev.prevent_default();
                                 navigate_to(ActiveRoute::Search);
                             }
                         >
                             <span class="miiru-brand-mark" aria-hidden="true">"観"</span>
-                            <span class="miiru-brand-name">"Miiru"</span>
                         </a>
 
-                        <nav class="miiru-topbar-nav" aria-label="Primary navigation">
-                            <SegmentedPicker
-                                name="miiru-primary-nav"
-                                label="Primary navigation"
-                                items=nav_items
-                                selected=nav_current
-                                on_change=Callback::new(move |val: String| {
-                                    navigate_to(ActiveRoute::from_nav_key(&val));
-                                })
-                            />
-                        </nav>
+                        <NavList icons_only=true class="miiru-topbar-nav" label="Primary navigation" items=nav_items current=nav_current />
                     </div>
                 </header>
 
-                <main class="miiru-main" class:is-player-stage=move || is_player_stage.get()>
+                <main data-ak-motion=move || route.get().nav_key() class="miiru-main" class:is-player-stage=move || is_player_stage.get()>
 
+                    <Show when=move || !is_player_stage.get()>
+                        <h1 class="miiru-page-title">{move || match route.get() {
+                            ActiveRoute::Search => "Search",
+                            ActiveRoute::Library => "Library",
+                            ActiveRoute::Player => "Player",
+                            ActiveRoute::Statistics => "Statistics",
+                            ActiveRoute::Settings => "Settings",
+                        }}</h1>
+                    </Show>
                     <Show when=move || source_error.get().is_some()>
                         <Notice tone=Tone::Danger announce=true>
                             {move || source_error.get().unwrap_or_default()}

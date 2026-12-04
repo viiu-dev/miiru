@@ -262,8 +262,8 @@ impl Database {
             parsed.subtitles.bottom_offset_px = 16;
             dirty = true;
         }
-        if parsed.atsumaru.client_id.trim().is_empty() {
-            parsed.atsumaru.client_id = generate_client_id();
+        if parsed.watch_together.client_id.trim().is_empty() {
+            parsed.watch_together.client_id = generate_client_id();
             dirty = true;
         }
         // Only write back automatic migrations when the stored JSON parsed cleanly,
@@ -287,28 +287,28 @@ impl Database {
         let uid = user_id.unwrap_or(DEFAULT_USER_ID);
         // Guard against an uninitialized client accidentally pushing `AppSettings::default()`
         // before its initial `GET /api/settings` finished.
-        if settings.atsumaru.client_id.trim().is_empty()
+        if settings.watch_together.client_id.trim().is_empty()
             && settings.subtitles.jimaku_api_key.trim().is_empty()
             && let Ok(existing) = self.get_settings(Some(uid))
         {
             if !existing.subtitles.jimaku_api_key.trim().is_empty() {
                 settings.subtitles.jimaku_api_key = existing.subtitles.jimaku_api_key;
             }
-            if !existing.atsumaru.client_id.trim().is_empty() {
-                settings.atsumaru.client_id = existing.atsumaru.client_id;
+            if !existing.watch_together.client_id.trim().is_empty() {
+                settings.watch_together.client_id = existing.watch_together.client_id;
             }
-            if !existing.atsumaru.api_key.trim().is_empty() && settings.atsumaru.api_key.is_empty()
+            if !existing.watch_together.api_key.trim().is_empty() && settings.watch_together.api_key.is_empty()
             {
-                settings.atsumaru.api_key = existing.atsumaru.api_key;
-                settings.atsumaru.url = existing.atsumaru.url;
+                settings.watch_together.api_key = existing.watch_together.api_key;
+                settings.watch_together.url = existing.watch_together.url;
             }
             if !existing.shinchoku.password.is_empty() && settings.shinchoku.password.is_empty() {
                 settings.shinchoku = existing.shinchoku;
             }
         }
         ensure_builtin_trackers(&mut settings.trackers);
-        if settings.atsumaru.client_id.trim().is_empty() {
-            settings.atsumaru.client_id = generate_client_id();
+        if settings.watch_together.client_id.trim().is_empty() {
+            settings.watch_together.client_id = generate_client_id();
         }
         let json = serde_json::to_string(&settings)?;
         let conn = self.conn.lock();
@@ -1398,8 +1398,12 @@ fn recover_settings_from_raw(raw: &str) -> AppSettings {
     if let Some(v) = val.get("binds").and_then(|v| serde_json::from_value(v.clone()).ok()) {
         out.binds = v;
     }
-    if let Some(v) = val.get("atsumaru").and_then(|v| serde_json::from_value(v.clone()).ok()) {
-        out.atsumaru = v;
+    if let Some(v) = val
+        .get("watch_together")
+        .or_else(|| val.get("atsumaru"))
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+    {
+        out.watch_together = v;
     }
     if let Some(v) = val.get("discord").and_then(|v| serde_json::from_value(v.clone()).ok()) {
         out.discord = v;

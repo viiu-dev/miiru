@@ -323,6 +323,8 @@ pub struct MetricPace {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ForecastSnapshot {
+    pub histories: std::collections::BTreeMap<String, Vec<MetricPoint>>,
+    pub preset: String,
     pub today: String,
     pub metrics: std::collections::BTreeMap<String, MetricPace>,
 }

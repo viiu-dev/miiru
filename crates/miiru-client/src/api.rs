@@ -4,14 +4,14 @@ use miiru_shared::mining::{
     MiningCatalogRequest, MiningStealRequest, MiningStealResponse,
 };
 use miiru_shared::{
-    subtitles::SubtitleTrack, ActiveStreamInfo, AppSettings, AtsumaruConfig, AtsumaruRoomSummary,
-    AtsumaruTestResponse, BookmarkedCueRecord, CreateAtsumaruRoomRequest,
-    CreateAtsumaruRoomResponse, CreateBookmarkRequest, DiscordStatusResponse,
+    subtitles::SubtitleTrack, ActiveStreamInfo, AppSettings, WatchTogetherConfig, WatchTogetherRoomSummary,
+    WatchTogetherTestResponse, BookmarkedCueRecord, CreateWatchTogetherRoomRequest,
+    CreateWatchTogetherRoomResponse, CreateBookmarkRequest, DiscordStatusResponse,
     EmbeddedSubtitlesResponse, FavouriteRecord, FlareSolverrConfig, FlareSolverrManageStatus,
     FlareSolverrTestResponse, JimakuEntry, JimakuFile, JimakuTestResponse,
-    JoinAtsumaruRoomRequest, JoinAtsumaruRoomResponse, MinedWordRecord, PlaybackHeartbeat,
+    JoinWatchTogetherRoomRequest, JoinWatchTogetherRoomResponse, MinedWordRecord, PlaybackHeartbeat,
     ShareMinedWordRequest, SharedMinedWordEvent, StartStreamRequest, SubtitleArchiveEntry,
-    SyncAtsumaruRoomRequest, SyncAtsumaruRoomResponse, TorrentSearchResponse,
+    SyncWatchTogetherRoomRequest, SyncWatchTogetherRoomResponse, TorrentSearchResponse,
     UpsertFavouriteRequest, WatchSessionRecord,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -639,8 +639,8 @@ pub async fn steal_mined_card(req: &MiningStealRequest) -> Result<MiningStealRes
     parse_json_response(resp).await
 }
 
-pub async fn test_atsumaru(cfg: &AtsumaruConfig) -> Result<AtsumaruTestResponse, String> {
-    let resp = Request::post("/api/atsumaru/test")
+pub async fn test_watch_together(cfg: &WatchTogetherConfig) -> Result<WatchTogetherTestResponse, String> {
+    let resp = Request::post("/api/watch-together/test")
         .json(cfg)
         .map_err(|e| format!("Serialize error: {e}"))?
         .send()
@@ -649,18 +649,18 @@ pub async fn test_atsumaru(cfg: &AtsumaruConfig) -> Result<AtsumaruTestResponse,
     parse_json_response(resp).await
 }
 
-pub async fn fetch_atsumaru_rooms() -> Result<Vec<AtsumaruRoomSummary>, String> {
-    let resp = Request::get("/api/atsumaru/rooms")
+pub async fn fetch_watch_together_rooms() -> Result<Vec<WatchTogetherRoomSummary>, String> {
+    let resp = Request::get("/api/watch-together/rooms")
         .send()
         .await
         .map_err(|e| format!("Network error: {e}"))?;
     parse_json_response(resp).await
 }
 
-pub async fn create_atsumaru_room(
-    req: &CreateAtsumaruRoomRequest,
-) -> Result<CreateAtsumaruRoomResponse, String> {
-    let resp = Request::post("/api/atsumaru/rooms")
+pub async fn create_watch_together_room(
+    req: &CreateWatchTogetherRoomRequest,
+) -> Result<CreateWatchTogetherRoomResponse, String> {
+    let resp = Request::post("/api/watch-together/rooms")
         .json(req)
         .map_err(|e| format!("Serialize error: {e}"))?
         .send()
@@ -669,11 +669,11 @@ pub async fn create_atsumaru_room(
     parse_json_response(resp).await
 }
 
-pub async fn join_atsumaru_room(
+pub async fn join_watch_together_room(
     room_id: &str,
-    req: &JoinAtsumaruRoomRequest,
-) -> Result<JoinAtsumaruRoomResponse, String> {
-    let url = format!("/api/atsumaru/rooms/{}/join", urlencoding::encode(room_id));
+    req: &JoinWatchTogetherRoomRequest,
+) -> Result<JoinWatchTogetherRoomResponse, String> {
+    let url = format!("/api/watch-together/rooms/{}/join", urlencoding::encode(room_id));
     let resp = Request::post(&url)
         .json(req)
         .map_err(|e| format!("Serialize error: {e}"))?
@@ -683,11 +683,11 @@ pub async fn join_atsumaru_room(
     parse_json_response(resp).await
 }
 
-pub async fn sync_atsumaru_room(
+pub async fn sync_watch_together_room(
     room_id: &str,
-    req: &SyncAtsumaruRoomRequest,
-) -> Result<SyncAtsumaruRoomResponse, String> {
-    let url = format!("/api/atsumaru/rooms/{}/sync", urlencoding::encode(room_id));
+    req: &SyncWatchTogetherRoomRequest,
+) -> Result<SyncWatchTogetherRoomResponse, String> {
+    let url = format!("/api/watch-together/rooms/{}/sync", urlencoding::encode(room_id));
     let resp = Request::post(&url)
         .json(req)
         .map_err(|e| format!("Serialize error: {e}"))?
@@ -697,11 +697,11 @@ pub async fn sync_atsumaru_room(
     parse_json_response(resp).await
 }
 
-pub async fn share_atsumaru_mined_word(
+pub async fn share_watch_together_mined_word(
     room_id: &str,
     req: &ShareMinedWordRequest,
 ) -> Result<SharedMinedWordEvent, String> {
-    let url = format!("/api/atsumaru/rooms/{}/mined", urlencoding::encode(room_id));
+    let url = format!("/api/watch-together/rooms/{}/mined", urlencoding::encode(room_id));
     let resp = Request::post(&url)
         .json(req)
         .map_err(|e| format!("Serialize error: {e}"))?
@@ -711,8 +711,8 @@ pub async fn share_atsumaru_mined_word(
     parse_json_response(resp).await
 }
 
-pub async fn leave_atsumaru_room(room_id: &str, client_id: Option<&str>) -> Result<(), String> {
-    let mut url = format!("/api/atsumaru/rooms/{}", urlencoding::encode(room_id));
+pub async fn leave_watch_together_room(room_id: &str, client_id: Option<&str>) -> Result<(), String> {
+    let mut url = format!("/api/watch-together/rooms/{}", urlencoding::encode(room_id));
     if let Some(cid) = client_id.filter(|s| !s.trim().is_empty()) {
         url.push_str(&format!("?client_id={}", urlencoding::encode(cid)));
     }
@@ -726,7 +726,7 @@ pub async fn leave_atsumaru_room(room_id: &str, client_id: Option<&str>) -> Resu
     Ok(())
 }
 
-pub fn effective_atsumaru_client_id(configured: &str) -> String {
+pub fn effective_watch_together_client_id(configured: &str) -> String {
     let base = configured.trim();
     if !base.is_empty() {
         return base.to_string();

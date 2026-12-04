@@ -19,10 +19,10 @@ use std::{
 use gloo_timers::future::TimeoutFuture;
 use leptos::{html, prelude::*};
 use miiru_shared::{
-    AppSettings, AutoPauseCueState, BookmarkedCueRecord, CreateAtsumaruRoomRequest,
+    AppSettings, AutoPauseCueState, BookmarkedCueRecord, CreateWatchTogetherRoomRequest,
     CreateBookmarkRequest, EmbeddedSubtitleInfo, FavouriteRecord, JimakuEntry, JimakuFile,
-    JoinAtsumaruRoomRequest, MinedWordRecord, PlaybackHeartbeat, ShareMinedWordRequest,
-    SubtitleArchiveEntry, SyncAtsumaruRoomRequest, UpsertFavouriteRequest, WatchSessionRecord,
+    JoinWatchTogetherRoomRequest, MinedWordRecord, PlaybackHeartbeat, ShareMinedWordRequest,
+    SubtitleArchiveEntry, SyncWatchTogetherRoomRequest, UpsertFavouriteRequest, WatchSessionRecord,
     WatchTogetherParticipant, active_secondary_cues_for_time, binds::Action, clean_anime_title,
     compute_auto_playback_rate,
     episode::{Chapter, EpisodeSubtitles},
@@ -59,7 +59,7 @@ use aikyatchi::{
 use crate::{
     api,
     icons::{
-        IconArrowLeft, IconBookOpen, IconBookmark, IconCaptions, IconChevronLeft,
+        IconBookOpen, IconBookmark, IconCaptions, IconChevronLeft,
         IconChevronRight, IconEye, IconEyeOff, IconHeart, IconLanguages, IconList, IconLock,
         IconMaximize, IconMinimize, IconPause, IconPictureInPicture, IconPlay, IconRefreshCw,
         IconRepeat, IconRotateCcw, IconSkipBack, IconSkipForward, IconSparkles, IconSquare,
@@ -382,7 +382,7 @@ pub fn PlayerPage(
     let show_mined_modal = RwSignal::new(false);
     let show_bookmarks_modal = RwSignal::new(false);
 
-    // Watch Together (Atsumaru) state
+    // Watch Together state
     let wt_room_id = RwSignal::new(
         initial
             .as_ref()
@@ -1577,13 +1577,13 @@ pub fn PlayerPage(
                             if let (Some(rid), Some(card)) =
                                 (wt_room_id.try_get_untracked().flatten(), result.shared_card.clone())
                             {
-                                let cfg_wt = settings.get_untracked().atsumaru;
+                                let cfg_wt = settings.get_untracked().watch_together;
                                 if settings.with_untracked(AppSettings::watch_together_configured) {
                                     leptos::task::spawn_local(async move {
-                                        let _ = api::share_atsumaru_mined_word(
+                                        let _ = api::share_watch_together_mined_word(
                                             &rid,
                                             &ShareMinedWordRequest {
-                                                client_id: api::effective_atsumaru_client_id(&cfg_wt.client_id),
+                                                client_id: api::effective_watch_together_client_id(&cfg_wt.client_id),
                                                 miner_name: cfg_wt.display_name,
                                                 card,
                                             },
@@ -1886,7 +1886,7 @@ pub fn PlayerPage(
         } else {
             "Blur off".to_string()
         };
-        if !saved_settings.with_untracked(|s| s.atsumaru.client_id.trim().is_empty()) {
+        if !saved_settings.with_untracked(|s| s.watch_together.client_id.trim().is_empty()) {
             let mut to_persist = saved_settings.get_untracked();
             to_persist.subtitles.blur_subtitles = next_blur;
             let _ = persist_player_settings_cb.try_run((to_persist, msg));
@@ -1905,7 +1905,7 @@ pub fn PlayerPage(
         } else {
             "Auto-pause cue end: Off".to_string()
         };
-        if !saved_settings.with_untracked(|s| s.atsumaru.client_id.trim().is_empty()) {
+        if !saved_settings.with_untracked(|s| s.watch_together.client_id.trim().is_empty()) {
             let mut to_persist = saved_settings.get_untracked();
             to_persist.general.auto_pause_at_cue_end = next_ap;
             let _ = persist_player_settings_cb.try_run((to_persist, msg));
@@ -1983,9 +1983,9 @@ pub fn PlayerPage(
         };
         let sub_data = subtitle_track.try_get_untracked().flatten();
         let sec_sub_data = secondary_subtitle_track.try_get_untracked().flatten();
-        let cfg_wt = settings.get_untracked().atsumaru;
-        let effective_cid = api::effective_atsumaru_client_id(&cfg_wt.client_id);
-        let req = CreateAtsumaruRoomRequest {
+        let cfg_wt = settings.get_untracked().watch_together;
+        let effective_cid = api::effective_watch_together_client_id(&cfg_wt.client_id);
+        let req = CreateWatchTogetherRoomRequest {
             room_id: wt_room_id.try_get_untracked().flatten(),
             host_client_id: effective_cid,
             host_name: cfg_wt.display_name,
@@ -2014,7 +2014,7 @@ pub fn PlayerPage(
         wt_busy.try_set(true);
         wt_error.try_set(None);
         leptos::task::spawn_local(async move {
-            match api::create_atsumaru_room(&req).await {
+            match api::create_watch_together_room(&req).await {
                 Ok(resp) => {
                     wt_is_host.try_set(true);
                     wt_room_id.try_set(Some(resp.room_id));
@@ -2231,12 +2231,12 @@ pub fn PlayerPage(
                             wt_room_id.try_get_untracked().flatten(),
                             stream_info.try_get_untracked(),
                         ) {
-                            let cfg_wt = settings.get_untracked().atsumaru;
+                            let cfg_wt = settings.get_untracked().watch_together;
                             if settings.with_untracked(AppSettings::watch_together_configured) {
                                 last_wt_sync_ms.try_set(now_wt_ms);
                                 wt_sync_started_ms.try_set(now_wt_ms);
                                 let raw_cfg_cid = cfg_wt.client_id.trim().to_string();
-                                let effective_cid = api::effective_atsumaru_client_id(&cfg_wt.client_id);
+                                let effective_cid = api::effective_watch_together_client_id(&cfg_wt.client_id);
                                 let display_name_wt = cfg_wt.display_name.clone();
                                 let (pos_sec, dur_sec, playing_now, rate_now) =
                                     if let Some(Some(v)) = video_ref.try_get_untracked() {
@@ -2255,7 +2255,7 @@ pub fn PlayerPage(
                                         )
                                     };
                                 let last_ev = wt_latest_event_id.try_get_untracked().unwrap_or(0);
-                                let sync_req = SyncAtsumaruRoomRequest {
+                                let sync_req = SyncWatchTogetherRoomRequest {
                                     client_id: effective_cid.clone(),
                                     display_name: display_name_wt.clone(),
                                     position_sec: pos_sec,
@@ -2267,7 +2267,7 @@ pub fn PlayerPage(
                                 let info_hash_snap = info.info_hash.clone();
                                 let info_name_snap = info.name.clone();
                                 leptos::task::spawn_local(async move {
-                                    let res = api::sync_atsumaru_room(&rid, &sync_req).await;
+                                    let res = api::sync_watch_together_room(&rid, &sync_req).await;
                                     if wt_sync_started_ms.is_disposed() {
                                         return;
                                     }
@@ -2410,7 +2410,7 @@ pub fn PlayerPage(
                                                     });
                                                 }
 
-                                                // Broadcast silent position beacon for older Atsumaru servers
+                                                // Broadcast silent position beacon for older Watch Together servers
                                                 let last_b_ms = last_wt_beacon_ms.try_get_untracked().unwrap_or(0);
                                                 let jumped_or_toggled = last_wt_beacon_pos
                                                     .try_with_value(|prev| {
@@ -2451,7 +2451,7 @@ pub fn PlayerPage(
                                                         extra_fields: BTreeMap::new(),
                                                     };
                                                     leptos::task::spawn_local(async move {
-                                                        let _ = api::share_atsumaru_mined_word(
+                                                        let _ = api::share_watch_together_mined_word(
                                                             &beacon_rid,
                                                             &ShareMinedWordRequest {
                                                                 client_id: beacon_cid,
@@ -2614,15 +2614,15 @@ pub fn PlayerPage(
                                                     let cid_rejoin = effective_cid.clone();
                                                     let name_rejoin = display_name_wt.clone();
                                                     leptos::task::spawn_local(async move {
-                                                        if let Ok(rooms) = api::fetch_atsumaru_rooms().await {
+                                                        if let Ok(rooms) = api::fetch_watch_together_rooms().await {
                                                             if let Some(matching) = rooms.into_iter().find(|r| {
                                                                 !r.has_pin
                                                                     && ((!info_hash_snap.is_empty() && r.info_hash == info_hash_snap)
                                                                         || r.torrent_title == info_name_snap)
                                                             }) {
-                                                                if let Ok(joined) = api::join_atsumaru_room(
+                                                                if let Ok(joined) = api::join_watch_together_room(
                                                                     &matching.room_id,
-                                                                    &JoinAtsumaruRoomRequest {
+                                                                    &JoinWatchTogetherRoomRequest {
                                                                         client_id: cid_rejoin,
                                                                         display_name: name_rejoin,
                                                                         pin_code: None,
@@ -2696,10 +2696,10 @@ pub fn PlayerPage(
         on_cleanup(move || {
             alive_drop.store(false, Ordering::Relaxed);
             send_heartbeat_now();
-            let cid = api::effective_atsumaru_client_id(&settings.get_untracked().atsumaru.client_id);
+            let cid = api::effective_watch_together_client_id(&settings.get_untracked().watch_together.client_id);
             if let Some(rid) = wt_room_id.try_get_untracked().flatten() {
                 leptos::task::spawn_local(async move {
-                    let _ = api::leave_atsumaru_room(&rid, Some(&cid)).await;
+                    let _ = api::leave_watch_together_room(&rid, Some(&cid)).await;
                 });
             }
         });
@@ -4119,18 +4119,8 @@ pub fn PlayerPage(
                     </Section>
                 }
             >
-                <Section class="player-topbar">
-                    <div class="player-topbar-inner">
-                        <div class="player-topbar-left">
-                            <Button
-                                variant=ButtonVariant::Ghost
-                                size=ButtonSize::Small
-                                accessible_label="Back to Search"
-                                on_press=Callback::new(move |_| on_back_home.run(()))
-                            >
-                                <IconArrowLeft size=15 />
-                                <span>"Search"</span>
-                            </Button>
+                <div class="player-stage">
+                        <header class="player-heading">
                             <div class="player-title-wrap">
                                 <div class="player-torrent-title">
                                     {move || stream_info.get().map(|s| s.name).unwrap_or_default()}
@@ -4139,9 +4129,6 @@ pub fn PlayerPage(
                                     {move || active_file_name.get()}
                                 </div>
                             </div>
-                        </div>
-
-                        <div class="player-topbar-right">
                             {move || {
                                 stream_info.get().map(|s| {
                                     let speed = format_bytes(s.download_speed_bps);
@@ -4162,198 +4149,7 @@ pub fn PlayerPage(
                                 })
                             }}
 
-                            <Show when=move || { video_groups.get().len() > 1 }>
-                                <select
-                                    class="ak-input season-select"
-                                    title="Select Season / Section"
-                                    prop:value=move || active_group_key.get()
-                                    on:change=move |ev| {
-                                        let el: HtmlElement = event_target(&ev);
-                                        let _ = el.blur();
-                                        let next_key = event_target_value(&ev);
-                                        if let Some(group) = video_groups.get_untracked().into_iter().find(|g| g.key == next_key)
-                                            && let Some(first) = group.files.first()
-                                        {
-                                            switch_episode(first.file_id);
-                                        }
-                                    }
-                                >
-                                    <For
-                                        each=move || video_groups.get()
-                                        key=|g| g.key.clone()
-                                        children=move |group| {
-                                            let label = format!("{} ({})", group.label, group.files.len());
-                                            view! {
-                                                <option value=group.key>{label}</option>
-                                            }
-                                        }
-                                    />
-                                </select>
-                            </Show>
-
-                            <Show when=move || {
-                                active_group_files.get().len() > 1
-                                    || stream_info.get().map(|s| s.files.len() > 1).unwrap_or(false)
-                            }>
-                                <select
-                                    class="ak-input file-select"
-                                    title="Select Episode"
-                                    prop:value=move || selected_file_id.get().to_string()
-                                    on:change=move |ev| {
-                                        let el: HtmlElement = event_target(&ev);
-                                        let _ = el.blur();
-                                        if let Ok(fid) = event_target_value(&ev).parse::<usize>() {
-                                            switch_episode(fid);
-                                        }
-                                    }
-                                >
-                                    <For
-                                        each=move || active_group_files.get()
-                                        key=|f| f.file_id
-                                        children=move |file| {
-                                            let label = short_episode_label(&file.name, file.length);
-                                            view! {
-                                                <option value=file.file_id.to_string()>{label}</option>
-                                            }
-                                        }
-                                    />
-                                </select>
-                            </Show>
-
-                            <Button
-                                variant=ButtonVariant::Ghost
-                                size=ButtonSize::Small
-                                accessible_label="View mined vocabulary"
-                                on_press=Callback::new(move |_| show_mined_modal.set(true))
-                            >
-                                <IconBookOpen size=14 />
-                                <span>{move || format!("Mined ({})", episode_mined_words.get().len())}</span>
-                            </Button>
-
-                            <Button
-                                variant=ButtonVariant::Ghost
-                                size=ButtonSize::Small
-                                accessible_label="View bookmarked subtitle cues"
-                                on_press=Callback::new(move |_| show_bookmarks_modal.set(true))
-                            >
-                                <IconBookmark size=14 filled=Signal::derive(move || !episode_bookmarks.get().is_empty()) />
-                                <span>{move || format!("Bookmarks ({})", episode_bookmarks.get().len())}</span>
-                            </Button>
-
-                            <Button
-                                variant=ButtonVariant::Secondary
-                                size=ButtonSize::Small
-                                pressed=is_current_favourited
-                                accessible_label="Toggle favourite"
-                                on_press=Callback::new(move |_| {
-                                    let Some(info) = stream_info.get_untracked() else {
-                                        return;
-                                    };
-                                    let key = normalize_anime_group_key(&info.name);
-                                    let existing_id = favourites
-                                        .get_untracked()
-                                        .into_iter()
-                                        .find(|f| f.anime_key == key)
-                                        .map(|f| f.id);
-                                    if let Some(fid_del) = existing_id {
-                                        leptos::task::spawn_local(async move {
-                                            if api::delete_favourite(fid_del).await.is_ok() {
-                                                favourites.try_update(|list| list.retain(|f| f.id != fid_del));
-                                            }
-                                        });
-                                    } else {
-                                        let mag = magnet_or_url.get_untracked();
-                                        let fallback_magnet = if mag.is_empty() {
-                                            format!("magnet:?xt=urn:btih:{}", info.info_hash)
-                                        } else {
-                                            mag
-                                        };
-                                        let req = UpsertFavouriteRequest {
-                                            torrent_title: info.name,
-                                            magnet_or_url: fallback_magnet,
-                                            tracker_id: None,
-                                            page_url: None,
-                                            size_formatted: None,
-                                        };
-                                        leptos::task::spawn_local(async move {
-                                            if let Ok(saved) = api::save_favourite(&req).await {
-                                                favourites.try_update(|list| {
-                                                    list.retain(|f| f.anime_key != saved.anime_key);
-                                                    list.insert(0, saved);
-                                                });
-                                            }
-                                        });
-                                    }
-                                })
-                            >
-                                <IconHeart size=14 filled=is_current_favourited />
-                                <span>{move || if is_current_favourited.get() { "Saved" } else { "Favourite" }}</span>
-                            </Button>
-
-                            <Show when=move || settings.with(|s| s.watch_together_configured()) || wt_room_id.get().is_some()>
-                                <Button
-                                    variant=ButtonVariant::Secondary
-                                    size=ButtonSize::Small
-                                    pressed=Signal::derive(move || wt_room_id.get().is_some())
-                                    accessible_label="Watch together"
-                                    on_press=Callback::new(move |_| {
-                                        wt_modal_open.set(true);
-                                        if wt_room_id.get_untracked().is_none() {
-                                            let _ = push_wt_room_cb.try_run((wt_use_pin.get_untracked(), false));
-                                        }
-                                    })
-                                >
-                                    <IconUsers size=14 />
-                                    <span>
-                                        {move || {
-                                            if wt_room_id.get().is_some() {
-                                                format!("Watch together ({})", wt_participant_count.get())
-                                            } else {
-                                                "Watch together".to_string()
-                                            }
-                                        }}
-                                    </span>
-                                </Button>
-                            </Show>
-
-                            <Button
-                                variant=ButtonVariant::Danger
-                                size=ButtonSize::Small
-                                accessible_label="Stop stream"
-                                on_press=Callback::new(move |_| {
-                                    send_heartbeat_now();
-                                    if let Some(rid) = wt_room_id.try_get_untracked().flatten() {
-                                        wt_room_id.try_set(None);
-                                        wt_participants.try_set(Vec::new());
-                                        let cid = api::effective_atsumaru_client_id(&settings.get_untracked().atsumaru.client_id);
-                                        leptos::task::spawn_local(async move {
-                                            let _ = api::leave_atsumaru_room(&rid, Some(&cid)).await;
-                                        });
-                                    }
-                                    if let Some(info) = stream_info.get_untracked() {
-                                        let tid = info.torrent_id;
-                                        leptos::task::spawn_local(async move {
-                                            let _ = api::stop_stream(tid).await;
-                                            launch.try_set(None);
-                                            on_back_home.run(());
-                                        });
-                                    }
-                                })
-                            >
-                                <IconSquare size=14 />
-                                <span>"Stop"</span>
-                            </Button>
-                            <EpisodeDownload
-                                episode=episode open=download_open
-                                subtitles=Signal::derive(move || EpisodeSubtitles {
-                                    primary: subtitle_track.get(), primary_offset_ms: subtitle_offset_ms.get(),
-                                    secondary: secondary_subtitle_track.get(), secondary_offset_ms: secondary_subtitle_offset_ms.get(),
-                                })
-                            />
-                        </div>
-                    </div>
-                </Section>
-
+                        </header>
                 <PlayerLayout
                     sidebar_open=show_transcript
                     sidebar=move || view! {
@@ -4984,6 +4780,202 @@ pub fn PlayerPage(
                     />
                 </MediaPlayer>
                 </PlayerLayout>
+                        <div class="player-actions" role="group" aria-label="Episode actions">
+                            <div class="player-action-group player-episode-selectors" role="group" aria-label="Episode selection">
+                            <Show when=move || { video_groups.get().len() > 1 }>
+                                <select
+                                    class="ak-input season-select"
+                                    aria-label="Season" title="Season"
+                                    prop:value=move || active_group_key.get()
+                                    on:change=move |ev| {
+                                        let el: HtmlElement = event_target(&ev);
+                                        let _ = el.blur();
+                                        let next_key = event_target_value(&ev);
+                                        if let Some(group) = video_groups.get_untracked().into_iter().find(|g| g.key == next_key)
+                                            && let Some(first) = group.files.first()
+                                        {
+                                            switch_episode(first.file_id);
+                                        }
+                                    }
+                                >
+                                    <For
+                                        each=move || video_groups.get()
+                                        key=|g| g.key.clone()
+                                        children=move |group| {
+                                            let label = format!("{} ({})", group.label, group.files.len());
+                                            view! {
+                                                <option value=group.key>{label}</option>
+                                            }
+                                        }
+                                    />
+                                </select>
+                            </Show>
+
+                            <Show when=move || {
+                                active_group_files.get().len() > 1
+                                    || stream_info.get().map(|s| s.files.len() > 1).unwrap_or(false)
+                            }>
+                                <select
+                                    class="ak-input file-select"
+                                    aria-label="Episode" title="Episode"
+                                    prop:value=move || selected_file_id.get().to_string()
+                                    on:change=move |ev| {
+                                        let el: HtmlElement = event_target(&ev);
+                                        let _ = el.blur();
+                                        if let Ok(fid) = event_target_value(&ev).parse::<usize>() {
+                                            switch_episode(fid);
+                                        }
+                                    }
+                                >
+                                    <For
+                                        each=move || active_group_files.get()
+                                        key=|f| f.file_id
+                                        children=move |file| {
+                                            let label = short_episode_label(&file.name, file.length);
+                                            view! {
+                                                <option value=file.file_id.to_string()>{label}</option>
+                                            }
+                                        }
+                                    />
+                                </select>
+                            </Show>
+
+                            </div>
+                            <div class="player-action-group player-study-actions" role="group" aria-label="Study and library">
+                            <Button
+                                variant=ButtonVariant::Ghost
+                                size=ButtonSize::Small
+                                accessible_label="View mined vocabulary"
+                                on_press=Callback::new(move |_| show_mined_modal.set(true))
+                            >
+                                <IconBookOpen size=14 />
+                                <span>{move || format!("Words · {}", episode_mined_words.get().len())}</span>
+                            </Button>
+
+                            <Button
+                                variant=ButtonVariant::Ghost
+                                size=ButtonSize::Small
+                                attr:title="Bookmarks" accessible_label="View bookmarked subtitle cues"
+                                on_press=Callback::new(move |_| show_bookmarks_modal.set(true))
+                            >
+                                <IconBookmark size=14 filled=Signal::derive(move || !episode_bookmarks.get().is_empty()) />
+                                <span>{move || episode_bookmarks.get().len().to_string()}</span>
+                            </Button>
+
+                            <Button
+                                variant=ButtonVariant::Secondary
+                                size=ButtonSize::Small
+                                pressed=is_current_favourited
+                                attr:title="Favourite" accessible_label="Toggle favourite"
+                                on_press=Callback::new(move |_| {
+                                    let Some(info) = stream_info.get_untracked() else {
+                                        return;
+                                    };
+                                    let key = normalize_anime_group_key(&info.name);
+                                    let existing_id = favourites
+                                        .get_untracked()
+                                        .into_iter()
+                                        .find(|f| f.anime_key == key)
+                                        .map(|f| f.id);
+                                    if let Some(fid_del) = existing_id {
+                                        leptos::task::spawn_local(async move {
+                                            if api::delete_favourite(fid_del).await.is_ok() {
+                                                favourites.try_update(|list| list.retain(|f| f.id != fid_del));
+                                            }
+                                        });
+                                    } else {
+                                        let mag = magnet_or_url.get_untracked();
+                                        let fallback_magnet = if mag.is_empty() {
+                                            format!("magnet:?xt=urn:btih:{}", info.info_hash)
+                                        } else {
+                                            mag
+                                        };
+                                        let req = UpsertFavouriteRequest {
+                                            torrent_title: info.name,
+                                            magnet_or_url: fallback_magnet,
+                                            tracker_id: None,
+                                            page_url: None,
+                                            size_formatted: None,
+                                        };
+                                        leptos::task::spawn_local(async move {
+                                            if let Ok(saved) = api::save_favourite(&req).await {
+                                                favourites.try_update(|list| {
+                                                    list.retain(|f| f.anime_key != saved.anime_key);
+                                                    list.insert(0, saved);
+                                                });
+                                            }
+                                        });
+                                    }
+                                })
+                            >
+                                <IconHeart size=14 filled=is_current_favourited />
+                            </Button>
+
+                            </div>
+                            <div class="player-action-group player-session-actions" role="group" aria-label="Playback session">
+                            <Show when=move || settings.with(|s| s.watch_together_configured()) || wt_room_id.get().is_some()>
+                                <Button
+                                    variant=ButtonVariant::Secondary
+                                    size=ButtonSize::Small
+                                    pressed=Signal::derive(move || wt_room_id.get().is_some())
+                                    accessible_label="Watch together"
+                                    on_press=Callback::new(move |_| {
+                                        wt_modal_open.set(true);
+                                        if wt_room_id.get_untracked().is_none() {
+                                            let _ = push_wt_room_cb.try_run((wt_use_pin.get_untracked(), false));
+                                        }
+                                    })
+                                >
+                                    <IconUsers size=14 />
+                                    <span>
+                                        {move || {
+                                            if wt_room_id.get().is_some() {
+                                                format!("Watch together ({})", wt_participant_count.get())
+                                            } else {
+                                                "Watch together".to_string()
+                                            }
+                                        }}
+                                    </span>
+                                </Button>
+                            </Show>
+
+                            <EpisodeDownload
+                                episode=episode open=download_open
+                                subtitles=Signal::derive(move || EpisodeSubtitles {
+                                    primary: subtitle_track.get(), primary_offset_ms: subtitle_offset_ms.get(),
+                                    secondary: secondary_subtitle_track.get(), secondary_offset_ms: secondary_subtitle_offset_ms.get(),
+                                })
+                            />
+                            <Button
+                                variant=ButtonVariant::Danger
+                                size=ButtonSize::Small
+                                accessible_label="Stop stream"
+                                on_press=Callback::new(move |_| {
+                                    send_heartbeat_now();
+                                    if let Some(rid) = wt_room_id.try_get_untracked().flatten() {
+                                        wt_room_id.try_set(None);
+                                        wt_participants.try_set(Vec::new());
+                                        let cid = api::effective_watch_together_client_id(&settings.get_untracked().watch_together.client_id);
+                                        leptos::task::spawn_local(async move {
+                                            let _ = api::leave_watch_together_room(&rid, Some(&cid)).await;
+                                        });
+                                    }
+                                    if let Some(info) = stream_info.get_untracked() {
+                                        let tid = info.torrent_id;
+                                        leptos::task::spawn_local(async move {
+                                            let _ = api::stop_stream(tid).await;
+                                            launch.try_set(None);
+                                            on_back_home.run(());
+                                        });
+                                    }
+                                })
+                            >
+                                <IconSquare size=14 />
+                                <span>"Stop"</span>
+                            </Button>
+                            </div>
+                        </div>
+                </div>
 
                 <Show when=move || video_error.get().is_some()>
                     <AkNotice tone=Tone::Danger announce=true>
@@ -5007,7 +4999,7 @@ pub fn PlayerPage(
                                     subtitle_track
                                         .get()
                                         .map(|t| format!("Primary: {} ({} cues)", t.label, t.cues.len()))
-                                        .unwrap_or_else(|| "No primary subtitle track currently loaded.".to_string())
+                                        .unwrap_or_else(|| "No subtitle track selected.".to_string())
                                 }}
                             </p>
                             {move || {
@@ -5021,7 +5013,7 @@ pub fn PlayerPage(
 
                         <div class="sub-drawer-controls">
                             <div class="sub-offset-box">
-                                <span class="ak-field-label">"Timing Offset:"</span>
+                                <span class="ak-field-label">"Timing"</span>
                                 <Button
                                     variant=ButtonVariant::Secondary
                                     size=ButtonSize::Small
@@ -5054,7 +5046,7 @@ pub fn PlayerPage(
                                         accessible_label="Align subtitle cue to current playback time"
                                         on_press=Callback::new(move |_| sync_current_or_nearest_cue())
                                     >
-                                        "Sync to Now"
+                                        "Sync to playback"
                                     </Button>
                                 </Show>
                                 <Show when=move || subtitle_offset_ms.get() != 0>
@@ -5073,7 +5065,7 @@ pub fn PlayerPage(
 
                             <Show when=move || secondary_subtitle_track.get().is_some()>
                                 <div class="sub-offset-box">
-                                    <span class="ak-field-label">"2nd Offset:"</span>
+                                    <span class="ak-field-label">"Secondary timing"</span>
                                     <Button
                                         variant=ButtonVariant::Secondary
                                         size=ButtonSize::Small
@@ -5121,37 +5113,36 @@ pub fn PlayerPage(
                                             send_heartbeat_now();
                                         })
                                     >
-                                        "Clear 2nd"
+                                        "Clear secondary"
                                     </Button>
                                 </div>
                             </Show>
-
-                            <Show when=move || !is_youtube.get()>
-                                <SegmentedPicker
-                                    name="player-sub-source"
-                                    label="Subtitle source"
-                                    size=ButtonSize::Small
-                                    items=vec![
-                                        PickerItem::new("jimaku", "Jimaku.cc"),
-                                        PickerItem::new("embedded", "Embedded MKV"),
-                                        PickerItem::new("local", "Local File (.srt/.ass/.vtt)"),
-                                    ]
-                                    selected=Signal::derive(move || match sub_drawer_tab.get() {
-                                        SubtitleDrawerTab::Jimaku => "jimaku".to_string(),
-                                        SubtitleDrawerTab::Embedded => "embedded".to_string(),
-                                        SubtitleDrawerTab::LocalFile => "local".to_string(),
-                                    })
-                                    on_change=Callback::new(move |val: String| {
-                                        sub_drawer_tab.set(match val.as_str() {
-                                            "embedded" => SubtitleDrawerTab::Embedded,
-                                            "local" => SubtitleDrawerTab::LocalFile,
-                                            _ => SubtitleDrawerTab::Jimaku,
-                                        });
-                                    })
-                                />
-                            </Show>
                         </div>
                     </div>
+                    <Show when=move || !is_youtube.get()>
+                        <SegmentedPicker
+                            name="player-sub-source"
+                            label="Subtitle source"
+                            size=ButtonSize::Small
+                            items=vec![
+                                PickerItem::new("jimaku", "Jimaku.cc"),
+                                PickerItem::new("embedded", "Embedded"),
+                                PickerItem::new("local", "Local file"),
+                            ]
+                            selected=Signal::derive(move || match sub_drawer_tab.get() {
+                                SubtitleDrawerTab::Jimaku => "jimaku".to_string(),
+                                SubtitleDrawerTab::Embedded => "embedded".to_string(),
+                                SubtitleDrawerTab::LocalFile => "local".to_string(),
+                            })
+                            on_change=Callback::new(move |val: String| {
+                                sub_drawer_tab.set(match val.as_str() {
+                                    "embedded" => SubtitleDrawerTab::Embedded,
+                                    "local" => SubtitleDrawerTab::LocalFile,
+                                    _ => SubtitleDrawerTab::Jimaku,
+                                });
+                            })
+                        />
+                    </Show>
 
                     <Show when=move || !is_youtube.get() && sub_drawer_tab.get() == SubtitleDrawerTab::Jimaku>
                         <div class="jimaku-panel">
@@ -5187,8 +5178,8 @@ pub fn PlayerPage(
                             </Show>
 
                             <div class="jimaku-columns">
-                                <div class="jimaku-list">
-                                    <h4>"Matching Anime Entries"</h4>
+                                <div class="jimaku-list" hidden=move || jimaku_entries.with(Vec::is_empty)>
+                                    <h4>"Matches"</h4>
                                     <For
                                         each=move || jimaku_entries.get()
                                         key=|e| e.id
@@ -5212,8 +5203,8 @@ pub fn PlayerPage(
                                     />
                                 </div>
 
-                                <div class="jimaku-list">
-                                    <h4>"Subtitle Files"</h4>
+                                <div class="jimaku-list" hidden=move || jimaku_files.with(Vec::is_empty)>
+                                    <h4>"Subtitle files"</h4>
                                     <For
                                         each=move || jimaku_files.get()
                                         key=|f| f.url.clone()
@@ -6065,7 +6056,7 @@ pub fn PlayerPage(
                         >
                             <Section
                                 title="Watch together"
-                                description="People on the same server can join from Currently Watching. Pausing lets you mine words without stopping others, and resuming speeds up playback until you catch up."
+                                description="People on the same server can join from Continue watching. Pausing lets you mine words without stopping others, and resuming speeds up playback until you catch up."
                             >
                                 <div id="wt-host-modal-title" class="ak-visually-hidden">
                                     "Watch together"
@@ -6125,14 +6116,14 @@ pub fn PlayerPage(
                                                 size=ButtonSize::Small
                                                 on_press=Callback::new(move |_| {
                                                     if let Some(rid) = wt_room_id.get_untracked() {
-                                                        let cid = api::effective_atsumaru_client_id(&settings.get_untracked().atsumaru.client_id);
+                                                        let cid = api::effective_watch_together_client_id(&settings.get_untracked().watch_together.client_id);
                                                         wt_room_id.set(None);
                                                         wt_pin_code.set(None);
                                                         wt_participants.set(Vec::new());
                                                         wt_catchup_rate.set(None);
                                                         wt_modal_open.set(false);
                                                         leptos::task::spawn_local(async move {
-                                                            let _ = api::leave_atsumaru_room(&rid, Some(&cid)).await;
+                                                            let _ = api::leave_watch_together_room(&rid, Some(&cid)).await;
                                                         });
                                                     }
                                                 })

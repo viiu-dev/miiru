@@ -320,35 +320,35 @@ impl Default for GeneralPreferences {
     }
 }
 
-fn default_atsumaru_display_name() -> String {
+fn default_watch_together_display_name() -> String {
     "Learner".to_string()
 }
 
-/// Configuration for connecting to a centralized Atsumaru Watch Together server.
+/// Configuration for connecting to a centralized Watch Together server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct AtsumaruConfig {
+pub struct WatchTogetherConfig {
     pub use_shinchoku: Option<bool>,
     pub url: String,
     pub api_key: String,
     pub client_id: String,
-    #[serde(default = "default_atsumaru_display_name")]
+    #[serde(default = "default_watch_together_display_name")]
     pub display_name: String,
 }
 
-impl Default for AtsumaruConfig {
+impl Default for WatchTogetherConfig {
     fn default() -> Self {
         Self {
             use_shinchoku: None,
             url: String::new(),
             api_key: String::new(),
             client_id: String::new(),
-            display_name: default_atsumaru_display_name(),
+            display_name: default_watch_together_display_name(),
         }
     }
 }
 
-impl AtsumaruConfig {
+impl WatchTogetherConfig {
     pub fn uses_shinchoku(&self) -> bool {
         // Older settings stored only a standalone URL and API key.
         self.use_shinchoku
@@ -484,8 +484,8 @@ pub struct AppSettings {
     pub mining: mining::MiningSettings,
     #[serde(default)]
     pub binds: binds::Bindings,
-    #[serde(default)]
-    pub atsumaru: AtsumaruConfig,
+    #[serde(default, alias = "atsumaru")]
+    pub watch_together: WatchTogetherConfig,
     #[serde(default)]
     pub discord: DiscordRpcConfig,
     #[serde(default)]
@@ -502,7 +502,7 @@ impl Default for AppSettings {
             general: GeneralPreferences::default(),
             mining: mining::MiningSettings::default(),
             binds: binds::Bindings::new(),
-            atsumaru: AtsumaruConfig::default(),
+            watch_together: WatchTogetherConfig::default(),
             discord: DiscordRpcConfig::default(),
             shinchoku: shinchoku::ShinchokuConfig::default(),
         }
@@ -511,7 +511,7 @@ impl Default for AppSettings {
 
 impl AppSettings {
     pub fn watch_together_configured(&self) -> bool {
-        self.atsumaru.is_configured(&self.shinchoku)
+        self.watch_together.is_configured(&self.shinchoku)
     }
 
     pub fn anki_highlights(&self) -> mining::AnkiHighlights {
@@ -811,7 +811,7 @@ fn default_playback_rate_one() -> f64 {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AtsumaruTestResponse {
+pub struct WatchTogetherTestResponse {
     pub ok: bool,
     pub message: String,
     #[serde(default)]
@@ -819,7 +819,7 @@ pub struct AtsumaruTestResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct AtsumaruRoomSummary {
+pub struct WatchTogetherRoomSummary {
     pub room_id: String,
     pub host_client_id: String,
     pub host_name: String,
@@ -840,7 +840,7 @@ pub struct AtsumaruRoomSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CreateAtsumaruRoomRequest {
+pub struct CreateWatchTogetherRoomRequest {
     #[serde(default)]
     pub room_id: Option<String>,
     pub host_client_id: String,
@@ -882,15 +882,15 @@ pub struct CreateAtsumaruRoomRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CreateAtsumaruRoomResponse {
+pub struct CreateWatchTogetherRoomResponse {
     pub room_id: String,
     pub has_pin: bool,
     pub pin_code: Option<String>,
-    pub room: AtsumaruRoomSummary,
+    pub room: WatchTogetherRoomSummary,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct JoinAtsumaruRoomRequest {
+pub struct JoinWatchTogetherRoomRequest {
     pub client_id: String,
     #[serde(default)]
     pub display_name: String,
@@ -899,7 +899,7 @@ pub struct JoinAtsumaruRoomRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct JoinAtsumaruRoomResponse {
+pub struct JoinWatchTogetherRoomResponse {
     pub room_id: String,
     pub host_name: String,
     pub torrent_title: String,
@@ -930,7 +930,7 @@ pub struct JoinAtsumaruRoomResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SyncAtsumaruRoomRequest {
+pub struct SyncWatchTogetherRoomRequest {
     pub client_id: String,
     #[serde(default)]
     pub display_name: String,
@@ -977,7 +977,7 @@ pub struct WatchTogetherParticipant {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SyncAtsumaruRoomResponse {
+pub struct SyncWatchTogetherRoomResponse {
     pub room_id: String,
     pub participant_count: usize,
     pub leader_position_sec: f64,
@@ -2410,16 +2410,22 @@ mod tests {
 
     #[test]
     fn watch_together_defaults_to_shinchoku_and_preserves_an_existing_server() {
-        assert!(AtsumaruConfig::default().uses_shinchoku());
-        let old_empty: AtsumaruConfig =
+        let migrated: AppSettings = serde_json::from_str(
+            r#"{"atsumaru":{"client_id":"saved-client"}}"#,
+        ).unwrap();
+        assert_eq!(migrated.watch_together.client_id, "saved-client");
+        let saved = serde_json::to_value(migrated).unwrap();
+        assert_eq!(saved["watch_together"]["client_id"], "saved-client");
+        assert!(WatchTogetherConfig::default().uses_shinchoku());
+        let old_empty: WatchTogetherConfig =
             serde_json::from_str(r#"{"url":"","api_key":""}"#).unwrap();
         assert!(old_empty.uses_shinchoku());
-        let old_standalone: AtsumaruConfig =
+        let old_standalone: WatchTogetherConfig =
             serde_json::from_str(r#"{"url":"http://localhost:4000","api_key":"local-test"}"#)
                 .unwrap();
         assert!(!old_standalone.uses_shinchoku());
         assert!(old_standalone.is_configured(&shinchoku::ShinchokuConfig::default()));
-        let switched = AtsumaruConfig {
+        let switched = WatchTogetherConfig {
             use_shinchoku: Some(true),
             ..old_standalone
         };
