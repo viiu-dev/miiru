@@ -53,12 +53,6 @@ fn main() {
     let pkg_out = manifest_dir.join("assets/pkg");
     fs::create_dir_all(&pkg_out).expect("create assets/pkg");
 
-    for asset in ["aikyatchi.css", "aikyatchi.js"] {
-        let source = workspace_root.join("vendor/aikyatchi/assets").join(asset);
-        println!("cargo:rerun-if-changed={}", source.display());
-        fs::copy(source, pkg_out.join(asset)).expect("package the client chart assets");
-    }
-
     let wasm_target_dir = workspace_root.join("target/wasm-client-build");
     let cargo_bin = env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
 

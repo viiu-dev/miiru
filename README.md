@@ -154,7 +154,3 @@ Both uploads are optional. Miiru queues completed events locally and retries del
 - [ ] Optional browser-compatible remuxing/transcoding fallback for unsupported codecs (e.g. HEVC / 10-bit MKV)
 
 Enable **Encrypt new logs** in Shinchoku under **Settings → Data**, then enter the same account password in Miiru's Shinchoku settings. Miiru encrypts new metric and telemetry uploads on the Miiru host while the setting is on. Existing logs keep their original format. View encrypted entries in Shinchoku's **Learning data**. Server-generated reports and search use readable entries.
-
-## Shared UI dependency
-
-Cargo uses the checked-in Aikyatchi source at `vendor/aikyatchi` so this checkout builds with the chart changes before the upstream revision is published. The snapshot comes from revision `46a439f` of [tensake/aikyatchi](https://github.com/tensake/aikyatchi). Once that revision is available upstream, remove the Aikyatchi source replacement from `.cargo/config.toml` and the snapshot from `vendor/` to use the pinned Git dependency directly.
