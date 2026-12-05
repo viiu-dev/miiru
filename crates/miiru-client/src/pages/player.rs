@@ -2,11 +2,13 @@ mod analysis;
 pub(crate) mod audio;
 pub mod controls_config;
 mod downloads;
+mod heartbeat;
 mod notice;
 mod observation;
 mod preview;
 mod session;
 mod telemetry;
+mod transcript;
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -21,7 +23,7 @@ use leptos::{html, prelude::*};
 use miiru_shared::{
     AppSettings, AutoPauseCueState, BookmarkedCueRecord, CreateWatchTogetherRoomRequest,
     CreateBookmarkRequest, EmbeddedSubtitleInfo, FavouriteRecord, JimakuEntry, JimakuFile,
-    JoinWatchTogetherRoomRequest, MinedWordRecord, PlaybackHeartbeat, ShareMinedWordRequest,
+    JoinWatchTogetherRoomRequest, MinedWordRecord, PlaybackHeartbeat, PlaybackHeartbeatRequest, PlaybackSubtitleSync, ShareMinedWordRequest,
     SubtitleArchiveEntry, SyncWatchTogetherRoomRequest, UpsertFavouriteRequest, WatchSessionRecord,
     WatchTogetherParticipant, active_secondary_cues_for_time, binds::Action, clean_anime_title,
     compute_auto_playback_rate,
@@ -34,7 +36,7 @@ use miiru_shared::{
     normalize_anime_group_key, parse_episode_number, parse_season_number, rank_jimaku_entries,
     rank_jimaku_files_with_season, step_auto_pause_at_cue_end,
     subtitles::{
-        SkipKind, SkipSegment, SubtitleCue, SubtitleTrack, detect_op_ed_segments_for_duration,
+        CueLookup, SkipKind, SkipSegment, SubtitleCue, SubtitleTrack, detect_op_ed_segments_for_duration,
         parse_subtitle_content,
     },
     suggest_anime_search_queries,
@@ -50,7 +52,7 @@ use aikyatchi::{
     MediaPlayer, Notice as AkNotice, PickerItem, PlayerActionButton, PlayerActionPill,
     PlayerActionState,
     PlayerControlBar, PlayerControlButton, PlayerControlPriority, PlayerControlSeparator,
-    PlayerCueAction, PlayerCueItem, PlayerCueSidebar, PlayerFeedback, PlayerFeedbackEvent,
+    PlayerFeedback, PlayerFeedbackEvent,
     PlayerFeedbackState, PlayerLayout, PlayerNotification, PlayerNotificationState,
     PlayerNotificationStatus, PlayerSettingAction, PlayerSettingToggle, PlayerSettingsPopover,
     PlayerTimeDisplay, PlayerTimeline, PlayerVolumeControl, Section, SegmentedPicker,
@@ -61,7 +63,7 @@ use crate::{
     icons::{
         IconBookOpen, IconBookmark, IconCaptions, IconChevronLeft,
         IconChevronRight, IconEye, IconEyeOff, IconHeart, IconLanguages, IconList, IconLock,
-        IconMaximize, IconMinimize, IconPause, IconPictureInPicture, IconPlay, IconRefreshCw,
+        IconMaximize, IconMinimize, IconPause, IconPictureInPicture, IconPlay,
         IconRepeat, IconRotateCcw, IconSkipBack, IconSkipForward, IconSparkles, IconSquare,
         IconStepForward, IconTrash2, IconUsers,
     },
@@ -335,7 +337,6 @@ pub fn PlayerPage(
 ) -> impl IntoView {
     let _stage_ref = NodeRef::<html::Div>::new();
     let video_ref = NodeRef::<html::Video>::new();
-    let cue_list_ref = NodeRef::<html::Div>::new();
 
     let initial = launch.get_untracked();
     let stream_info = RwSignal::new(initial.as_ref().map(|l| l.stream.clone()));
@@ -722,6 +723,30 @@ pub fn PlayerPage(
         let _ = bump_cb.try_run(());
     };
 
+    let track_version = Memo::new(move |previous: Option<&u64>| {
+        subtitle_track.track();
+        secondary_subtitle_track.track();
+        previous.map_or(0, |version| version.wrapping_add(1))
+    });
+    let last_launch_track_version = RwSignal::new(None);
+    let sync_launch_tracks = move || {
+        let version = track_version.try_get_untracked();
+        if version.is_none() || last_launch_track_version.try_get_untracked() == Some(version) {
+            return;
+        }
+        last_launch_track_version.try_set(version);
+        launch.try_update_untracked(|slot| {
+            if let Some(state) = slot {
+                if let Some(track) = subtitle_track.try_get_untracked() {
+                    state.subtitle_track = track;
+                }
+                if let Some(track) = secondary_subtitle_track.try_get_untracked() {
+                    state.secondary_subtitle_track = track;
+                }
+            }
+        });
+    };
+
     let sync_launch_snapshot = move || {
         let Some(cur_fid) = selected_file_id.try_get_untracked() else {
             return;
@@ -729,13 +754,7 @@ pub fn PlayerPage(
         let Some(cur_time) = current_time.try_get_untracked() else {
             return;
         };
-        let Some(cur_sub) = subtitle_track.try_get_untracked() else {
-            return;
-        };
         let Some(cur_off) = subtitle_offset_ms.try_get_untracked() else {
-            return;
-        };
-        let Some(cur_sec_sub) = secondary_subtitle_track.try_get_untracked() else {
             return;
         };
         let Some(cur_sec_off) = secondary_subtitle_offset_ms.try_get_untracked() else {
@@ -745,9 +764,7 @@ pub fn PlayerPage(
             if let Some(st) = opt.as_mut() {
                 st.stream.selected_file_id = cur_fid;
                 st.initial_seek_sec = Some(cur_time);
-                st.subtitle_track = cur_sub;
                 st.subtitle_offset_ms = cur_off;
-                st.secondary_subtitle_track = cur_sec_sub;
                 st.secondary_subtitle_offset_ms = cur_sec_off;
                 st.watch_together_room_id = wt_room_id.try_get_untracked().flatten();
                 st.watch_together_latest_event_id = wt_latest_event_id.try_get_untracked().unwrap_or(0);
@@ -826,43 +843,71 @@ pub fn PlayerPage(
     use session::Event as ObservationEvent;
     use telemetry::PlaybackEvent;
 
+    let primary_lookup = Memo::new(move |_| {
+        subtitle_track.with(|track| {
+            track
+                .as_ref()
+                .map(|t| CueLookup::new(&t.cues))
+                .unwrap_or_default()
+        })
+    });
+    let secondary_lookup = Memo::new(move |_| {
+        secondary_subtitle_track.with(|track| {
+            track
+                .as_ref()
+                .map(|t| CueLookup::new(&t.cues))
+                .unwrap_or_default()
+        })
+    });
+    let primary_time = move || {
+        let ms = (current_time.get() * 1000.0).round() as i64;
+        ms.saturating_add(subtitle_offset_ms.get())
+    };
     let active_cues = Memo::new(move |_| -> Vec<SubtitleCue> {
         if !subtitles_enabled.get() {
             return Vec::new();
         }
-        let Some(track) = subtitle_track.get() else {
+        let Ok(time) = u64::try_from(primary_time()) else {
             return Vec::new();
         };
-        let t_ms = (current_time.get() * 1000.0).round() as i64 + subtitle_offset_ms.get();
-        if t_ms < 0 {
-            return Vec::new();
-        }
-        let target = t_ms as u64;
-        track
-            .cues
-            .into_iter()
-            .filter(|c| c.start_ms <= target && target <= c.end_ms)
-            .collect()
+        subtitle_track.with(|track| {
+            track
+                .as_ref()
+                .map(|t| {
+                    primary_lookup
+                        .get()
+                        .active(&t.cues, time)
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
     });
 
+    let subtitle_css = Memo::new(move |_| settings.with(|s| s.subtitles.line_css()));
+    let secondary_subtitle_css = Memo::new(move |_| {
+        let size = settings.with(|s| (f64::from(s.subtitles.font_size_px) * 0.82).round().max(12.0));
+        format!("{} font-size: {size}px;", subtitle_css.get())
+    });
     let active_secondary_cues = Memo::new(move |_| -> Vec<SubtitleCue> {
         if !subtitles_enabled.get() || !show_secondary_sub.get() {
             return Vec::new();
         }
-        let Some(sec_track) = secondary_subtitle_track.get() else {
-            return Vec::new();
-        };
-        let cur_media_ms = (current_time.get() * 1000.0).round().max(0.0) as u64;
-        let sec_offset = secondary_subtitle_offset_ms.get();
-        let pri_cues = active_cues.get();
-        let pri_offset = subtitle_offset_ms.get();
-        active_secondary_cues_for_time(
-            &sec_track.cues,
-            cur_media_ms,
-            sec_offset,
-            &pri_cues,
-            pri_offset,
-        )
+        secondary_subtitle_track.with(|track| {
+            let Some(track) = track else {
+                return Vec::new();
+            };
+            active_cues.with(|primary| {
+                miiru_shared::secondary_cues_with_lookup(
+                    &track.cues,
+                    secondary_lookup.get(),
+                    (current_time.get() * 1000.0).round() as u64,
+                    secondary_subtitle_offset_ms.get(),
+                    primary,
+                    subtitle_offset_ms.get(),
+                )
+            })
+        })
     });
 
     let is_current_cue_bookmarked = Memo::new(move |_| -> bool {
@@ -879,68 +924,30 @@ pub fn PlayerPage(
         })
     });
 
-    // Latest cue index matching playback time so the transcript sidebar scrolls with the video
-    let follow_cue_index = Memo::new(move |_| -> Option<usize> {
-        let track = subtitle_track.get()?;
-        if track.cues.is_empty() {
+    let transcript_position = Memo::new(move |_| {
+        if !show_transcript.get() {
             return None;
         }
-        let t_ms = (current_time.get() * 1000.0).round() as i64 + subtitle_offset_ms.get();
-        if t_ms < 0 {
-            return Some(track.cues[0].index);
-        }
-        let target = t_ms as u64;
-        if let Some(active) = track
-            .cues
-            .iter()
-            .find(|c| c.start_ms <= target && target <= c.end_ms)
-        {
-            return Some(active.index);
-        }
-        track
-            .cues
-            .iter()
-            .rev()
-            .find(|c| c.start_ms <= target)
-            .map(|c| c.index)
-    });
-
-    // Auto-scroll the cue container inside itself without jumping the outer page
-    Effect::new(move |_| {
-        if !show_transcript.get() {
-            return;
-        }
-        let Some(cue_idx) = follow_cue_index.get() else {
-            return;
-        };
-        let Some(container_el) = cue_list_ref.get() else {
-            return;
-        };
-        let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
-            return;
-        };
-        let Some(cue_el) = doc.get_element_by_id(&format!("miiru-cue-{cue_idx}")) else {
-            return;
-        };
-        let Ok(container_html) = container_el.clone().dyn_into::<HtmlElement>() else {
-            return;
-        };
-        let Ok(cue_html) = cue_el.dyn_into::<HtmlElement>() else {
-            return;
-        };
-        let rel_top = cue_html.offset_top() - container_html.offset_top();
-        let center_offset = (container_html.client_height() / 2) - (cue_html.client_height() / 2);
-        let desired_scroll = (rel_top - center_offset).max(0);
-        container_el.set_scroll_top(desired_scroll);
+        subtitle_track.with(|track| {
+            let cues = &track.as_ref()?.cues;
+            let Ok(time) = u64::try_from(primary_time()) else {
+                return (!cues.is_empty()).then_some(0);
+            };
+            let index = primary_lookup.get().follow(cues, time)?;
+            if cues.get(index).is_some_and(|cue| cue.index == index) {
+                Some(index)
+            } else {
+                cues.iter().position(|cue| cue.index == index)
+            }
+        })
     });
 
     // Chapter times already use the video clock. Subtitle-derived ranges need the subtitle offset.
     let subtitle_segments = Memo::new(move |_| {
-        let Some(track) = subtitle_track.get() else {
-            return Vec::new();
-        };
+        let track = subtitle_track.read();
+        let Some(track) = track.as_ref() else { return Vec::new() };
         let dur_ms = (duration.get() * 1000.0).round().max(0.0) as u64;
-        detect_op_ed_segments_for_duration(&track, dur_ms)
+        detect_op_ed_segments_for_duration(track, dur_ms)
     });
     let detected_skip_segments = Memo::new(move |_| {
         let mut segments: Vec<_> = chapters.with(|chapters| {
@@ -999,7 +1006,7 @@ pub fn PlayerPage(
                 SkipKind::Opening => dismissed_op_skip.get(),
                 SkipKind::Ending => dismissed_ed_skip.get(),
             };
-            if !dismissed && now_ms >= start_m && now_ms + 1500 < end_m {
+            if !dismissed && now_ms >= start_m && now_ms.saturating_add(1500) < end_m {
                 return Some((seg.kind, end_m, false));
             }
         }
@@ -1016,7 +1023,7 @@ pub fn PlayerPage(
             if !has_ed
                 && !dismissed_ed_skip.get()
                 && now_ms >= dur_ms.saturating_sub(125_000)
-                && now_ms + 12_000 < dur_ms
+                && now_ms.saturating_add(12_000) < dur_ms
             {
                 let target = dur_ms.saturating_sub(4_000);
                 return Some((SkipKind::Ending, target, true));
@@ -1030,14 +1037,17 @@ pub fn PlayerPage(
             return;
         };
         let cur_sec = v.current_time();
-        current_time.try_set(cur_sec);
+        if current_time.try_get_untracked() != Some(cur_sec) {
+            current_time.try_set(cur_sec);
+        }
         let offset = subtitle_offset_ms.try_get_untracked().unwrap_or(0);
 
         // Enforce active single-cue loop
-        if let Some(lc) = loop_cue.try_get_untracked().flatten() {
+        let bounds = loop_cue.with_untracked(|cue| cue.as_ref().map(|c| (c.start_ms, c.end_ms)));
+        if let Some((start_ms, end_ms)) = bounds {
             if !v.paused() {
-                let start_sec = cue_media_time(lc.start_ms, offset) as f64 / 1000.0;
-                let end_sec = cue_media_time(lc.end_ms, offset) as f64 / 1000.0;
+                let start_sec = cue_media_time(start_ms, offset) as f64 / 1000.0;
+                let end_sec = cue_media_time(end_ms, offset) as f64 / 1000.0;
                 if cur_sec >= (end_sec - 0.04).max(start_sec)
                     || cur_sec + 0.15 < start_sec
                 {
@@ -1047,14 +1057,12 @@ pub fn PlayerPage(
             }
         }
 
-        let gen_cfg = settings.get_untracked().general;
+        let prefs = settings.read_untracked();
+        let gen_cfg = &prefs.general;
         let base_rate = playback_rate
             .try_get_untracked()
             .unwrap_or(gen_cfg.default_playback_rate);
-        let is_looping = loop_cue
-            .try_get_untracked()
-            .flatten()
-            .is_some();
+        let is_looping = bounds.is_some();
 
         if !v.paused() && !is_looping && (gen_cfg.auto_skip_opening || gen_cfg.auto_skip_ending) {
             let now_ms = (cur_sec * 1000.0).round() as u64;
@@ -1081,27 +1089,29 @@ pub fn PlayerPage(
 
         // Enforce auto-pause at the end of each subtitle cue
         if !v.paused() && !is_looping && gen_cfg.auto_pause_at_cue_end {
-            if let Some(track) = subtitle_track.try_get_untracked().flatten() {
-                let cur_media_ms = (cur_sec * 1000.0).round().max(0.0) as u64;
-                let mut pause_ms = None;
-                let _ = autopause_state.try_update_untracked(|st| {
-                    pause_ms = step_auto_pause_at_cue_end(&track.cues, cur_media_ms, offset, st);
+            let cur_media_ms = (cur_sec * 1000.0).round() as u64;
+            let hold = subtitle_track.with_untracked(|track| {
+                let cues = &track.as_ref()?.cues;
+                let mut hold = None;
+                autopause_state.try_update_untracked(|state| {
+                    hold = step_auto_pause_at_cue_end(cues, cur_media_ms, offset, state);
                 });
-                if let Some(hold_ms) = pause_ms {
-                    let hold_sec = hold_ms as f64 / 1000.0;
-                    v.set_current_time(hold_sec);
-                    current_time.try_set(hold_sec);
-                    let _ = v.pause();
-                    is_playing.try_set(false);
-                    controls_visible.try_set(true);
-                    if auto_ff_rate.try_get_untracked().flatten().is_some() {
-                        auto_ff_rate.try_set(None);
-                    }
-                    if (v.playback_rate() - base_rate).abs() > 0.02 {
-                        v.set_playback_rate(base_rate);
-                    }
-                    return;
+                hold
+            });
+            if let Some(hold_ms) = hold {
+                let hold_sec = hold_ms as f64 / 1000.0;
+                v.set_current_time(hold_sec);
+                current_time.try_set(hold_sec);
+                let _ = v.pause();
+                is_playing.try_set(false);
+                controls_visible.try_set(true);
+                if auto_ff_rate.try_get_untracked().flatten().is_some() {
+                    auto_ff_rate.try_set(None);
                 }
+                if (v.playback_rate() - base_rate).abs() > 0.02 {
+                    v.set_playback_rate(base_rate);
+                }
+                return;
             }
         }
 
@@ -1109,27 +1119,22 @@ pub fn PlayerPage(
         let (wt_rate, silence_rate) = if !v.paused() && !is_looping {
             let wt_r = wt_catchup_rate.try_get_untracked().flatten();
             let sil_r = if wt_r.is_none() {
-                subtitle_track
-                    .try_get_untracked()
-                    .flatten()
-                    .and_then(|track| {
-                        let cur_media_ms = (cur_sec * 1000.0).round().max(0.0) as u64;
-                        let dur_val = duration.try_get_untracked().unwrap_or(0.0);
-                        let dur_ms = if dur_val.is_finite() && dur_val > 0.0 {
-                            (dur_val * 1000.0).round() as u64
-                        } else {
-                            0
-                        };
-                        let segs = subtitle_segments.get_untracked();
+                subtitle_track.with_untracked(|track| {
+                    let track = track.as_ref()?;
+                    let cur_media_ms = (cur_sec * 1000.0).round() as u64;
+                    let duration_ms =
+                        (duration.try_get_untracked().unwrap_or(0.0) * 1000.0).round() as u64;
+                    subtitle_segments.with_untracked(|segments| {
                         compute_auto_playback_rate(
-                            &track,
-                            &segs,
+                            track,
+                            segments,
                             cur_media_ms,
                             offset,
-                            dur_ms,
-                            &gen_cfg,
+                            duration_ms,
+                            gen_cfg,
                         )
                     })
+                })
             } else {
                 None
             };
@@ -1205,33 +1210,43 @@ pub fn PlayerPage(
         }
     });
 
+    let subtitle_revision = Memo::new(move |_| {
+        track_version.track();
+        let mut bytes = [0; 16];
+        window().crypto().ok()?.get_random_values_with_u8_array(&mut bytes).ok()?;
+        Some(format!("{:032x}", u128::from_be_bytes(bytes)))
+    });
     let send_heartbeat_now = move || {
         sync_launch_snapshot();
-        let Some(Some(info)) = stream_info.try_get_untracked() else {
-            return;
-        };
         let Some(fid) = selected_file_id.try_get_untracked() else {
             return;
         };
-        let fname = info
-            .files
-            .iter()
-            .find(|f| f.file_id == fid)
-            .map(|f| f.name.clone())
-            .unwrap_or_else(|| info.name.clone());
-        let Some(sub_data) = subtitle_track.try_get_untracked() else {
+        let Some((torrent_id, info_hash, title, file_name)) = stream_info.try_with_untracked(|info| {
+            let info = info.as_ref()?;
+            let name = info.files.iter().find(|f| f.file_id == fid).map_or(&info.name, |f| &f.name);
+            Some((info.torrent_id, info.info_hash.clone(), info.name.clone(), name.clone()))
+        }).flatten() else {
             return;
         };
-        let sec_sub_data = secondary_subtitle_track
-            .try_get_untracked()
-            .unwrap_or(None);
+        let subtitle_sync = subtitle_revision.try_get_untracked().flatten().map(|revision| {
+            if heartbeat::can_reuse(&info_hash, fid, &revision) {
+                PlaybackSubtitleSync::Reuse(revision)
+            } else {
+                PlaybackSubtitleSync::Full(revision)
+            }
+        });
+        let (sub_data, sec_sub_data) = if matches!(subtitle_sync, Some(PlaybackSubtitleSync::Reuse(_))) {
+            (None, None)
+        } else {
+            (subtitle_track.try_get_untracked().flatten(), secondary_subtitle_track.try_get_untracked().flatten())
+        };
         let hb = PlaybackHeartbeat {
             user_id: None,
-            torrent_id: info.torrent_id,
-            info_hash: info.info_hash,
-            torrent_title: info.name,
+            torrent_id,
+            info_hash,
+            torrent_title: title,
             file_id: fid,
-            file_name: fname,
+            file_name,
             magnet_or_url: magnet_or_url.try_get_untracked().unwrap_or_default(),
             position_sec: current_time.try_get_untracked().unwrap_or(0.0),
             duration_sec: duration.try_get_untracked().unwrap_or(0.0),
@@ -1246,29 +1261,23 @@ pub fn PlayerPage(
                 .try_get_untracked()
                 .unwrap_or(0),
         };
-        leptos::task::spawn_local(async move {
-            if let Ok(saved) = api::send_playback_heartbeat(&hb).await {
-                sessions.try_update(|list| {
-                    list.retain(|s| s.id != saved.id);
-                    list.insert(0, saved);
-                });
-            }
-        });
+        heartbeat::enqueue(PlaybackHeartbeatRequest { heartbeat: hb, subtitle_sync }, sessions);
     };
 
     // Keep launch snapshot updated and clear hovered/recent cues whenever subtitle track changes
     {
         let recent_cues = recent_cues.clone();
         Effect::new(move |_| {
-            let _ = subtitle_track.get();
+            subtitle_track.track();
             let _ = subtitle_offset_ms.get();
-            let _ = secondary_subtitle_track.get();
+            secondary_subtitle_track.track();
             let _ = secondary_subtitle_offset_ms.get();
             last_hovered_cue.try_set(None);
             if let Ok(mut guard) = recent_cues.lock() {
                 guard.clear();
             }
             autopause_state.try_set(AutoPauseCueState::default());
+            sync_launch_tracks();
             sync_launch_snapshot();
         });
     }
@@ -1324,7 +1333,9 @@ pub fn PlayerPage(
                     if let Ok(resp) = api::fetch_embedded_subtitles(tid, fid, None).await {
                         embedded_list.try_set(resp.available_tracks);
                         if let Some(track) = resp.loaded_track {
-                            if subtitle_track.try_get_untracked().flatten().is_none()
+                            if subtitle_track
+                                .try_with_untracked(Option::is_none)
+                                .unwrap_or(true)
                                 && selected_file_id.try_get_untracked() == Some(fid)
                             {
                                 subtitle_track.try_set(Some(track));
@@ -1338,7 +1349,10 @@ pub fn PlayerPage(
                 return;
             }
 
-            if subtitle_track.try_get_untracked().flatten().is_some() {
+            if subtitle_track
+                .try_with_untracked(Option::is_some)
+                .unwrap_or(false)
+            {
                 return;
             }
 
@@ -1379,7 +1393,9 @@ pub fn PlayerPage(
                     )
                     .await
                     {
-                        if subtitle_track.try_get_untracked().flatten().is_none()
+                        if subtitle_track
+                            .try_with_untracked(Option::is_none)
+                            .unwrap_or(true)
                             && selected_file_id.try_get_untracked() == Some(fid)
                         {
                             subtitle_track.try_set(Some(track));
@@ -1392,12 +1408,16 @@ pub fn PlayerPage(
 
                 if !loaded_from_jimaku
                     && try_embedded
-                    && subtitle_track.try_get_untracked().flatten().is_none()
+                    && subtitle_track
+                        .try_with_untracked(Option::is_none)
+                        .unwrap_or(true)
                 {
                     if let Ok(resp) = api::fetch_embedded_subtitles(tid, fid, None).await {
                         embedded_list.try_set(resp.available_tracks);
                         if let Some(track) = resp.loaded_track {
-                            if subtitle_track.try_get_untracked().flatten().is_none()
+                            if subtitle_track
+                                .try_with_untracked(Option::is_none)
+                                .unwrap_or(true)
                                 && selected_file_id.try_get_untracked() == Some(fid)
                             {
                                 subtitle_track.try_set(Some(track));
@@ -2062,20 +2082,19 @@ pub fn PlayerPage(
                 if ticks % 16 == 0 {
                     let now_poll_ms = js_sys::Date::now() as u64;
                     let backoff_until = anki_backoff_until_ms.load(Ordering::Relaxed);
-                    let mining_cfg = settings.get_untracked().mining;
-                    let has_mappings = mining_cfg.fields.values().any(|m| !m.field.is_empty());
                     if now_poll_ms >= backoff_until
-                        && mining_cfg.auto_update_new_notes
-                        && !mining_cfg.deck.is_empty()
-                        && !mining_cfg.model.is_empty()
-                        && has_mappings
-                        && stream_info.try_get_untracked().flatten().is_some()
-                        && subtitle_track.try_get_untracked().flatten().is_some()
                         && anki_check_in_flight.try_get_untracked() == Some(false)
+                        && stream_info.with_untracked(Option::is_some)
+                        && subtitle_track.with_untracked(Option::is_some)
+                        && let Some((deck_snap, model_snap)) = settings.with_untracked(|s| {
+                            let mining = &s.mining;
+                            (mining.auto_update_new_notes && !mining.deck.is_empty()
+                                && !mining.model.is_empty()
+                                && mining.fields.values().any(|m| !m.field.is_empty()))
+                                .then(|| (mining.deck.clone(), mining.model.clone()))
+                        })
                     {
                         anki_check_in_flight.try_set(true);
-                        let deck_snap = mining_cfg.deck.clone();
-                        let model_snap = mining_cfg.model.clone();
                         let after_id = anki_baseline_bg
                             .lock()
                             .unwrap()
@@ -2695,6 +2714,7 @@ pub fn PlayerPage(
         let alive_drop = alive.clone();
         on_cleanup(move || {
             alive_drop.store(false, Ordering::Relaxed);
+            sync_launch_tracks();
             send_heartbeat_now();
             let cid = api::effective_watch_together_client_id(&settings.get_untracked().watch_together.client_id);
             if let Some(rid) = wt_room_id.try_get_untracked().flatten() {
@@ -3046,11 +3066,12 @@ pub fn PlayerPage(
                 }
                 if let Some((torrent, file)) = episode.try_get_untracked().flatten() {
                     if file == fid
-                        && (subtitle_track.try_get_untracked().flatten().is_none()
+                        && (subtitle_track
+                            .try_with_untracked(Option::is_none)
+                            .unwrap_or(true)
                             || secondary_subtitle_track
-                                .try_get_untracked()
-                                .flatten()
-                                .is_none())
+                                .try_with_untracked(Option::is_none)
+                                .unwrap_or(true))
                         && let Ok(Some(offline)) = api::episode_get::<Option<EpisodeSubtitles>>(
                             torrent,
                             file,
@@ -3059,7 +3080,9 @@ pub fn PlayerPage(
                         .await
                         && selected_file_id.try_get_untracked() == Some(fid)
                     {
-                        if subtitle_track.try_get_untracked().flatten().is_none()
+                        if subtitle_track
+                            .try_with_untracked(Option::is_none)
+                            .unwrap_or(true)
                             && offline.primary.is_some()
                         {
                             subtitle_track.try_set(offline.primary);
@@ -3067,9 +3090,8 @@ pub fn PlayerPage(
                             subtitles_enabled.try_set(true);
                         }
                         if secondary_subtitle_track
-                            .try_get_untracked()
-                            .flatten()
-                            .is_none()
+                            .try_with_untracked(Option::is_none)
+                            .unwrap_or(true)
                             && offline.secondary.is_some()
                         {
                             secondary_subtitle_track.try_set(offline.secondary);
@@ -3125,6 +3147,13 @@ pub fn PlayerPage(
         let toggle_autopause_key = toggle_auto_pause_at_cue_end.clone();
         let bookmark_key = bookmark_current_cue.clone();
         Callback::new(move |ev: web_sys::KeyboardEvent| {
+            if matches!(ev.key().as_str(), "ArrowUp" | "ArrowDown" | "Escape" | "Home" | "End")
+                && ev.target()
+                    .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
+                    .is_some_and(|target| target.closest(".miiru-transcript").ok().flatten().is_some())
+            {
+                return;
+            }
             if shortcuts_enabled.try_get_untracked() != Some(true) {
                 return;
             }
@@ -3683,46 +3712,6 @@ pub fn PlayerPage(
         })
     });
 
-    let cue_sidebar_items = Memo::new(move |_| {
-        let offset = subtitle_offset_ms.get();
-        subtitle_track.with(|track| {
-            track
-                .as_ref()
-                .map(|t| {
-                    t.cues
-                        .iter()
-                        .map(|cue| {
-                            let start_sec = cue_media_time(cue.start_ms, offset) as f64 / 1000.0;
-                            let end_sec = cue_media_time(cue.end_ms, offset) as f64 / 1000.0;
-                            let mut item = PlayerCueItem::new(
-                                cue.index.to_string(),
-                                start_sec,
-                                cue.text.clone(),
-                            )
-                            .with_end(end_sec);
-                            if let Some(speaker) = cue.speaker.as_ref().filter(|s| !s.trim().is_empty()) {
-                                item = item.with_secondary_text(speaker.clone());
-                            }
-                            item
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default()
-        })
-    });
-
-    let active_cue_key = Memo::new(move |_| follow_cue_index.get().map(|idx| idx.to_string()));
-    let cue_row_actions: Signal<Vec<PlayerCueAction>> = Signal::derive(|| {
-        vec![
-            PlayerCueAction::new("bookmark", "Bookmark this cue")
-                .with_icon(|| view! { <IconBookmark size=13 /> }.into_any()),
-            PlayerCueAction::new("sync", "Sync subtitle offset to current time")
-                .with_icon(|| view! { <IconRefreshCw size=13 /> }.into_any()),
-            PlayerCueAction::new("mine", "Update last Anki card from this cue")
-                .with_icon(|| view! { <IconSparkles size=13 /> }.into_any()),
-        ]
-    });
-
     let first_shortcut = move |action: Action| -> Option<String> {
         settings.with_untracked(|s| action.keys(&s.binds).into_iter().next())
     };
@@ -3907,7 +3896,7 @@ pub fn PlayerPage(
                         label="Bookmark cue"
                         shortcut=sc
                         active=is_current_cue_bookmarked
-                        disabled=Signal::derive(move || subtitle_track.get().is_none())
+                        disabled=Signal::derive(move || subtitle_track.with(Option::is_none))
                         priority=PlayerControlPriority::Secondary
                         icon=move || view! { <IconBookmark size=15 filled=is_current_cue_bookmarked /> }.into_any()
                         on_press=Callback::new(move |_| bm())
@@ -3977,7 +3966,7 @@ pub fn PlayerPage(
                     <PlayerControlButton
                         label="Replay cue"
                         shortcut=sc
-                        disabled=Signal::derive(move || subtitle_track.get().is_none())
+                        disabled=Signal::derive(move || subtitle_track.with(Option::is_none))
                         priority=PlayerControlPriority::Secondary
                         icon=|| view! { <IconRotateCcw size=15 /> }.into_any()
                         on_press=Callback::new(move |_| replay_previous_cue())
@@ -3992,7 +3981,7 @@ pub fn PlayerPage(
                         label="Loop cue"
                         shortcut=sc
                         active=Signal::derive(move || loop_cue.get().is_some())
-                        disabled=Signal::derive(move || subtitle_track.get().is_none())
+                        disabled=Signal::derive(move || subtitle_track.with(Option::is_none))
                         priority=PlayerControlPriority::Secondary
                         icon=|| view! { <IconRepeat size=15 /> }.into_any()
                         on_press=Callback::new(move |_| toggle_loop_cue())
@@ -4008,7 +3997,7 @@ pub fn PlayerPage(
                         label="Auto-pause at cue end"
                         shortcut=sc
                         active=Signal::derive(move || settings.with(|s| s.general.auto_pause_at_cue_end))
-                        disabled=Signal::derive(move || subtitle_track.get().is_none())
+                        disabled=Signal::derive(move || subtitle_track.with(Option::is_none))
                         priority=PlayerControlPriority::Secondary
                         icon=|| view! { <IconStepForward size=15 /> }.into_any()
                         on_press=Callback::new(move |_| ap())
@@ -4023,7 +4012,7 @@ pub fn PlayerPage(
                         label="Secondary subtitles"
                         shortcut=sc
                         active=show_secondary_sub
-                        disabled=Signal::derive(move || secondary_subtitle_track.get().is_none())
+                        disabled=Signal::derive(move || secondary_subtitle_track.with(Option::is_none))
                         priority=PlayerControlPriority::Secondary
                         icon=|| view! { <IconLanguages size=15 /> }.into_any()
                         on_press=Callback::new(move |_| secondary_pinned.update(|v| *v = !*v))
@@ -4073,7 +4062,7 @@ pub fn PlayerPage(
                     <PlayerControlButton
                         label="Previous cue"
                         shortcut=sc
-                        disabled=Signal::derive(move || subtitle_track.get().is_none())
+                        disabled=Signal::derive(move || subtitle_track.with(Option::is_none))
                         priority=PlayerControlPriority::Secondary
                         icon=|| view! { <IconChevronLeft size=15 /> }.into_any()
                         on_press=Callback::new(move |_| jump_cue(-1))
@@ -4087,7 +4076,7 @@ pub fn PlayerPage(
                     <PlayerControlButton
                         label="Next cue"
                         shortcut=sc
-                        disabled=Signal::derive(move || subtitle_track.get().is_none())
+                        disabled=Signal::derive(move || subtitle_track.with(Option::is_none))
                         priority=PlayerControlPriority::Secondary
                         icon=|| view! { <IconChevronRight size=15 /> }.into_any()
                         on_press=Callback::new(move |_| jump_cue(1))
@@ -4153,33 +4142,19 @@ pub fn PlayerPage(
                 <PlayerLayout
                     sidebar_open=show_transcript
                     sidebar=move || view! {
-                        <PlayerCueSidebar
-                            title="Subtitle Cues"
+                        <transcript::Transcript
                             open=show_transcript
-                            cues=cue_sidebar_items
-                            active_key=active_cue_key
-                            row_actions=cue_row_actions
-                            empty_message="No subtitle track loaded yet. Pick one from the Subtitle Manager below."
-                            on_select=Callback::new(move |cue: PlayerCueItem| {
-                                seek_to(cue.start);
-                            })
-                            on_row_action=Callback::new(move |(cue_key, act_key): (String, String)| {
-                                let Ok(cue_idx) = cue_key.parse::<usize>() else {
-                                    return;
-                                };
-                                let found = subtitle_track.with_untracked(|track| {
-                                    track.as_ref().and_then(|t| t.cues.iter().find(|c| c.index == cue_idx).cloned())
-                                });
-                                if let Some(cue) = found {
-                                    match act_key.as_str() {
-                                        "bookmark" => bookmark_cue(cue, None),
-                                        "sync" => sync_cue_to_current_time(cue.start_ms),
-                                        "mine" => mine_cue(cue, None, None, false),
-                                        _ => {}
-                                    }
+                            track=subtitle_track
+                            offset=subtitle_offset_ms
+                            active_position=transcript_position
+                            seek=Callback::new(seek_to)
+                            act=Callback::new(move |(cue, action)| {
+                                match action {
+                                    transcript::Action::Bookmark => bookmark_cue(cue, None),
+                                    transcript::Action::Sync => sync_cue_to_current_time(cue.start_ms),
+                                    transcript::Action::Mine => mine_cue(cue, None, None, false),
                                 }
                             })
-                            on_close=Callback::new(move |_| show_transcript.set(false))
                         />
                     }
                 >
@@ -4243,16 +4218,15 @@ pub fn PlayerPage(
                         }
                     })
                     subtitles=move || view! {
-                        <Show when=move || !active_cues.get().is_empty() || !active_secondary_cues.get().is_empty()>
+                        <Show when=move || active_cues.with(|c| !c.is_empty()) || active_secondary_cues.with(|c| !c.is_empty())>
                             <div
                                 class="miiru-subtitle-lines"
                                 style=move || {
-                                    let sub_cfg = settings.get().subtitles;
-                                    format!("padding-bottom: {}px;", sub_cfg.bottom_offset_px)
+                                    settings.with(|s| format!("padding-bottom: {}px;", s.subtitles.bottom_offset_px))
                                 }
                                 on:mouseenter=move |_| {
                                     is_hovering_subtitles.try_set(true);
-                                    if settings.get_untracked().general.pause_on_subtitle_hover {
+                                    if settings.with_untracked(|s| s.general.pause_on_subtitle_hover) {
                                         if let Some(Some(v)) = video_ref.try_get_untracked() {
                                             if !v.paused() {
                                                 let _ = v.pause();
@@ -4272,11 +4246,7 @@ pub fn PlayerPage(
                                         view! {
                                             <div
                                                 class="miiru-subtitle-line miiru-secondary-subtitle-line"
-                                                style=move || {
-                                                    let sub_cfg = settings.get().subtitles;
-                                                    let sec_px = ((sub_cfg.font_size_px as f64) * 0.82).round().max(12.0) as u32;
-                                                    format!("{} font-size: {sec_px}px;", sub_cfg.line_css())
-                                                }
+                                                style=move || secondary_subtitle_css.get()
                                             >
                                                 {cue.text}
                                             </div>
@@ -4292,7 +4262,7 @@ pub fn PlayerPage(
                                         view! {
                                             <div
                                                 class=move || {
-                                                    let blurred = settings.get().subtitles.blur_subtitles
+                                                    let blurred = settings.with(|s| s.subtitles.blur_subtitles)
                                                         && is_playing.get()
                                                         && !is_hovering_subtitles.get();
                                                     if blurred {
@@ -4301,7 +4271,7 @@ pub fn PlayerPage(
                                                         "miiru-subtitle-line"
                                                     }
                                                 }
-                                                style=move || settings.get().subtitles.line_css()
+                                                style=move || subtitle_css.get()
                                                 on:mouseenter=move |_| {
                                                     let t_ms = (current_time.try_get_untracked().unwrap_or(0.0) * 1000.0).round().max(0.0) as u64;
                                                     last_hovered_cue.try_set(Some(cue_hover.clone()));
@@ -4682,7 +4652,7 @@ pub fn PlayerPage(
                                 if best_dur > 0.0 {
                                     duration.try_set(best_dur);
                                 }
-                                buffered_ranges.try_set(preview::read_buffered_ranges(&v));
+                                preview::sync_buffered_ranges(&v, buffered_ranges);
                                 let rate = settings.get_untracked().general.default_playback_rate;
                                 let cur_rate = playback_rate.try_get_untracked().unwrap_or(rate);
                                 v.set_playback_rate(cur_rate);
@@ -4698,12 +4668,12 @@ pub fn PlayerPage(
                         }
                         on:progress=move |_| {
                             if let Some(Some(v)) = video_ref.try_get_untracked() {
-                                buffered_ranges.try_set(preview::read_buffered_ranges(&v));
+                                preview::sync_buffered_ranges(&v, buffered_ranges);
                             }
                         }
                         on:timeupdate=move |_| {
                             if let Some(Some(v)) = video_ref.try_get_untracked() {
-                                buffered_ranges.try_set(preview::read_buffered_ranges(&v));
+                                preview::sync_buffered_ranges(&v, buffered_ranges);
                             }
                             observe.run(ObservationEvent::Time);
                             let _ = enforce_loop_and_silence_ff_cb.try_run(());
@@ -4764,7 +4734,7 @@ pub fn PlayerPage(
                         on:canplay=move |_| {
                             is_buffering.try_set(false);
                             if let Some(Some(v)) = video_ref.try_get_untracked() {
-                                buffered_ranges.try_set(preview::read_buffered_ranges(&v));
+                                preview::sync_buffered_ranges(&v, buffered_ranges);
                                 if should_autoplay.try_get_untracked() == Some(true) && v.paused() {
                                     let _ = v.play();
                                 }
@@ -5039,7 +5009,7 @@ pub fn PlayerPage(
                                 >
                                     "+0.5s"
                                 </Button>
-                                <Show when=move || subtitle_track.get().is_some()>
+                                <Show when=move || subtitle_track.with(Option::is_some)>
                                     <Button
                                         variant=ButtonVariant::Secondary
                                         size=ButtonSize::Small
@@ -5063,7 +5033,7 @@ pub fn PlayerPage(
                                 </Show>
                             </div>
 
-                            <Show when=move || secondary_subtitle_track.get().is_some()>
+                            <Show when=move || secondary_subtitle_track.with(Option::is_some)>
                                 <div class="sub-offset-box">
                                     <span class="ak-field-label">"Secondary timing"</span>
                                     <Button

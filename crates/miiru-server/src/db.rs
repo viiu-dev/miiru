@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use miiru_shared::{
     clean_anime_title, default_trackers, normalize_anime_group_key, subtitles::SubtitleTrack,
     AppSettings, BookmarkedCueRecord, CreateBookmarkRequest, FavouriteRecord, MinedWordRecord,
-    PlaybackHeartbeat, TrackerConfig, UpsertFavouriteRequest, WatchSessionRecord,
+    PlaybackHeartbeat, PlaybackSubtitleSync, TrackerConfig, UpsertFavouriteRequest, WatchSessionRecord,
     shinchoku::ShinchokuConfig,
 };
 use parking_lot::Mutex;
@@ -89,6 +89,9 @@ impl Database {
                 UNIQUE(user_id, info_hash, file_id)
             );
 
+            CREATE INDEX IF NOT EXISTS idx_watch_sessions_recent
+                ON watch_sessions (user_id, updated_at DESC, id DESC);
+
             CREATE TABLE IF NOT EXISTS favourites (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -129,6 +132,11 @@ impl Database {
                 UNIQUE(user_id, note_id)
             );
             CREATE INDEX IF NOT EXISTS idx_mined_words_anime ON mined_words (user_id, anime_key);
+
+            CREATE INDEX IF NOT EXISTS idx_mined_words_episode
+                ON mined_words (user_id, info_hash, file_id);
+            CREATE INDEX IF NOT EXISTS idx_mined_words_recent
+                ON mined_words (user_id, id DESC);
 
             CREATE TABLE IF NOT EXISTS episode_cast_cache (
                 anime_key TEXT PRIMARY KEY,
@@ -199,6 +207,7 @@ impl Database {
 
         // Idempotent schema migrations for existing miiru.db files
         for stmt in [
+            "ALTER TABLE watch_sessions ADD COLUMN subtitle_revision TEXT",
             "ALTER TABLE watch_sessions ADD COLUMN subtitle_track_json TEXT",
             "ALTER TABLE watch_sessions ADD COLUMN subtitle_offset_ms INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE watch_sessions ADD COLUMN secondary_subtitle_track TEXT",
@@ -329,85 +338,124 @@ impl Database {
         Ok(settings)
     }
 
+    #[cfg(test)]
     pub fn upsert_playback_heartbeat(&self, hb: &PlaybackHeartbeat) -> Result<WatchSessionRecord> {
+        self.save_playback_heartbeat(hb, None)?
+            .context("legacy playback heartbeat always writes a session")
+    }
+
+    pub fn save_playback_heartbeat(
+        &self,
+        hb: &PlaybackHeartbeat,
+        sync: Option<&PlaybackSubtitleSync>,
+    ) -> Result<Option<WatchSessionRecord>> {
         let uid = hb.user_id.as_deref().unwrap_or(DEFAULT_USER_ID);
-        let subtitle_track_json = hb
-            .subtitle_track_data
-            .as_ref()
-            .and_then(|t| serde_json::to_string(t).ok());
-        let secondary_subtitle_track_json = hb
-            .secondary_subtitle_track_data
-            .as_ref()
-            .and_then(|t| serde_json::to_string(t).ok());
         let conn = self.conn.lock();
-        conn.execute(
-            "INSERT OR IGNORE INTO users (id, display_name) VALUES (?1, ?2)",
-            params![uid, uid],
-        )?;
-        conn.execute(
-            r#"
-            INSERT INTO watch_sessions (
-                user_id, info_hash, torrent_title, file_id, file_name,
-                magnet_or_url, position_sec, duration_sec, playback_rate,
-                is_playing, subtitle_track, subtitle_track_json, subtitle_offset_ms,
-                secondary_subtitle_track, secondary_subtitle_track_json, secondary_subtitle_offset_ms,
-                updated_at
-            )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, strftime('%Y-%m-%d %H:%M:%f', 'now'))
-            ON CONFLICT(user_id, info_hash, file_id) DO UPDATE SET
-                torrent_title = excluded.torrent_title,
-                file_name = excluded.file_name,
-                magnet_or_url = excluded.magnet_or_url,
-                position_sec = excluded.position_sec,
-                duration_sec = CASE
-                    WHEN excluded.duration_sec > 0 THEN excluded.duration_sec
-                    ELSE watch_sessions.duration_sec
-                END,
-                playback_rate = excluded.playback_rate,
-                is_playing = excluded.is_playing,
-                subtitle_track = COALESCE(excluded.subtitle_track, watch_sessions.subtitle_track),
-                subtitle_track_json = COALESCE(excluded.subtitle_track_json, watch_sessions.subtitle_track_json),
-                subtitle_offset_ms = excluded.subtitle_offset_ms,
-                secondary_subtitle_track = excluded.secondary_subtitle_track,
-                secondary_subtitle_track_json = excluded.secondary_subtitle_track_json,
-                secondary_subtitle_offset_ms = excluded.secondary_subtitle_offset_ms,
-                updated_at = strftime('%Y-%m-%d %H:%M:%f', 'now')
-            "#,
-            params![
-                uid,
-                hb.info_hash,
-                hb.torrent_title,
-                hb.file_id as i64,
-                hb.file_name,
-                hb.magnet_or_url,
-                hb.position_sec,
-                hb.duration_sec,
-                hb.playback_rate,
-                if hb.is_playing { 1i64 } else { 0i64 },
-                hb.subtitle_track,
-                subtitle_track_json,
-                hb.subtitle_offset_ms,
-                hb.secondary_subtitle_track,
-                secondary_subtitle_track_json,
-                hb.secondary_subtitle_offset_ms,
-            ],
-        )?;
+        let reuse = matches!(sync, Some(PlaybackSubtitleSync::Reuse(_)));
+        if let Some(PlaybackSubtitleSync::Reuse(revision)) = sync {
+            let updated = conn.execute(
+                "UPDATE watch_sessions SET torrent_title = ?5, file_name = ?6,
+                    magnet_or_url = ?7, position_sec = ?8,
+                    duration_sec = CASE WHEN ?9 > 0 THEN ?9 ELSE duration_sec END,
+                    playback_rate = ?10, is_playing = ?11, subtitle_offset_ms = ?12,
+                    secondary_subtitle_offset_ms = ?13,
+                    updated_at = strftime('%Y-%m-%d %H:%M:%f', 'now')
+                 WHERE user_id = ?1 AND info_hash = ?2 AND file_id = ?3 AND subtitle_revision = ?4",
+                params![
+                    uid, hb.info_hash, hb.file_id as i64, revision, hb.torrent_title,
+                    hb.file_name, hb.magnet_or_url, hb.position_sec, hb.duration_sec,
+                    hb.playback_rate, i64::from(hb.is_playing), hb.subtitle_offset_ms,
+                    hb.secondary_subtitle_offset_ms,
+                ],
+            )?;
+            if updated == 0 {
+                return Ok(None);
+            }
+        } else {
+            let revision = match sync {
+                Some(PlaybackSubtitleSync::Full(revision)) => Some(revision.as_str()),
+                _ => None,
+            };
+            let subtitle_track_json = hb
+                .subtitle_track_data
+                .as_ref()
+                .and_then(|t| serde_json::to_string(t).ok());
+            let secondary_subtitle_track_json = hb
+                .secondary_subtitle_track_data
+                .as_ref()
+                .and_then(|t| serde_json::to_string(t).ok());
+            conn.execute(
+                "INSERT OR IGNORE INTO users (id, display_name) VALUES (?1, ?2)",
+                params![uid, uid],
+            )?;
+            conn.execute(
+                r#"
+                INSERT INTO watch_sessions (
+                    user_id, info_hash, torrent_title, file_id, file_name,
+                    magnet_or_url, position_sec, duration_sec, playback_rate,
+                    is_playing, subtitle_track, subtitle_track_json, subtitle_offset_ms,
+                    secondary_subtitle_track, secondary_subtitle_track_json, secondary_subtitle_offset_ms,
+                    subtitle_revision, updated_at
+                )
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, strftime('%Y-%m-%d %H:%M:%f', 'now'))
+                ON CONFLICT(user_id, info_hash, file_id) DO UPDATE SET
+                    torrent_title = excluded.torrent_title,
+                    file_name = excluded.file_name,
+                    magnet_or_url = excluded.magnet_or_url,
+                    position_sec = excluded.position_sec,
+                    duration_sec = CASE
+                        WHEN excluded.duration_sec > 0 THEN excluded.duration_sec
+                        ELSE watch_sessions.duration_sec
+                    END,
+                    playback_rate = excluded.playback_rate,
+                    is_playing = excluded.is_playing,
+                    subtitle_track = COALESCE(excluded.subtitle_track, watch_sessions.subtitle_track),
+                    subtitle_track_json = COALESCE(excluded.subtitle_track_json, watch_sessions.subtitle_track_json),
+                    subtitle_offset_ms = excluded.subtitle_offset_ms,
+                    secondary_subtitle_track = excluded.secondary_subtitle_track,
+                    secondary_subtitle_track_json = excluded.secondary_subtitle_track_json,
+                    secondary_subtitle_offset_ms = excluded.secondary_subtitle_offset_ms,
+                    subtitle_revision = excluded.subtitle_revision,
+                    updated_at = strftime('%Y-%m-%d %H:%M:%f', 'now')
+                "#,
+                params![
+                    uid,
+                    hb.info_hash,
+                    hb.torrent_title,
+                    hb.file_id as i64,
+                    hb.file_name,
+                    hb.magnet_or_url,
+                    hb.position_sec,
+                    hb.duration_sec,
+                    hb.playback_rate,
+                    if hb.is_playing { 1i64 } else { 0i64 },
+                    hb.subtitle_track,
+                    subtitle_track_json,
+                    hb.subtitle_offset_ms,
+                    hb.secondary_subtitle_track,
+                    secondary_subtitle_track_json,
+                    hb.secondary_subtitle_offset_ms,
+                    revision,
+                ],
+            )?;
+
+        }
 
         let mut rec = conn.query_row(
             r#"
             SELECT id, user_id, info_hash, torrent_title, file_id, file_name,
                    magnet_or_url, position_sec, duration_sec, playback_rate,
-                   is_playing, subtitle_track, subtitle_track_json, subtitle_offset_ms,
-                   secondary_subtitle_track, secondary_subtitle_track_json, secondary_subtitle_offset_ms,
+                   is_playing, subtitle_track, CASE WHEN ?4 THEN NULL ELSE subtitle_track_json END, subtitle_offset_ms,
+                   secondary_subtitle_track, CASE WHEN ?4 THEN NULL ELSE secondary_subtitle_track_json END, secondary_subtitle_offset_ms,
                    updated_at
             FROM watch_sessions
             WHERE user_id = ?1 AND info_hash = ?2 AND file_id = ?3
             "#,
-            params![uid, hb.info_hash, hb.file_id as i64],
+            params![uid, hb.info_hash, hb.file_id as i64, reuse],
             row_to_watch_session,
         )?;
         attach_session_metadata(&conn, &mut rec)?;
-        Ok(rec)
+        Ok(Some(rec))
     }
 
     pub fn get_watch_session(
@@ -456,18 +504,16 @@ impl Database {
             ORDER BY updated_at DESC, id DESC
             "#,
         )?;
-        let rows = stmt
-            .query_map(params![uid], row_to_watch_session)?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-
+        let mut rows = stmt.query(params![uid])?;
         let mut seen_hashes = HashSet::new();
         let mut seen_names = HashSet::new();
         let mut grouped = Vec::new();
-        for mut rec in rows {
-            let hash_ok = seen_hashes.insert(rec.info_hash.clone());
-            let name_key = normalize_anime_group_key(&rec.torrent_title);
-            let name_ok = seen_names.insert(name_key);
+        while let Some(row) = rows.next()? {
+            let hash_ok = seen_hashes.insert(row.get::<_, String>(2)?);
+            let title = row.get_ref(3)?.as_str()?;
+            let name_ok = seen_names.insert(normalize_anime_group_key(title));
             if hash_ok && name_ok {
+                let mut rec = row_to_watch_session(row)?;
                 attach_session_metadata(&conn, &mut rec)?;
                 grouped.push(rec);
                 if grouped.len() >= 24 {
@@ -939,6 +985,16 @@ impl Database {
         Ok(())
     }
 
+    pub fn mined_summary(&self) -> Result<(usize, Option<String>)> {
+        let (count, latest) = self.conn.lock().query_row(
+            "SELECT count(*), (SELECT word FROM mined_words WHERE user_id = ?1 ORDER BY id DESC LIMIT 1)
+             FROM mined_words WHERE user_id = ?1",
+            [DEFAULT_USER_ID],
+            |row| Ok((row.get::<_, i64>(0)?, row.get(1)?)),
+        )?;
+        Ok((usize::try_from(count)?, latest))
+    }
+
     pub fn list_mined_words(
         &self,
         user_id: Option<&str>,
@@ -948,27 +1004,13 @@ impl Database {
     ) -> Result<Vec<MinedWordRecord>> {
         let uid = user_id.unwrap_or(DEFAULT_USER_ID);
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
-            r#"
-            SELECT id, anime_key, anime_title, info_hash, file_id, file_name,
+        list_study_records(
+            &conn,
+            "SELECT id, anime_key, anime_title, info_hash, file_id, file_name,
                    episode_number, note_id, word, reading, sentence, timestamp_ms, created_at
-            FROM mined_words
-            WHERE user_id = ?1
-              AND (?2 IS NULL OR anime_key = ?2)
-              AND (?3 IS NULL OR info_hash = ?3)
-              AND (?4 IS NULL OR file_id = ?4)
-            ORDER BY id DESC
-            "#,
-        )?;
-        let rows = stmt.query_map(
-            params![uid, anime_key, info_hash, file_id.map(|f| f as i64)],
-            row_to_mined_word,
-        )?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+            FROM mined_words",
+            uid, anime_key, info_hash, file_id, row_to_mined_word,
+        )
     }
 
     pub fn delete_mined_word(&self, user_id: Option<&str>, id: i64) -> Result<bool> {
@@ -1059,28 +1101,14 @@ impl Database {
     ) -> Result<Vec<BookmarkedCueRecord>> {
         let uid = user_id.unwrap_or(DEFAULT_USER_ID);
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
-            r#"
-            SELECT id, anime_key, anime_title, info_hash, torrent_title,
+        list_study_records(
+            &conn,
+            "SELECT id, anime_key, anime_title, info_hash, torrent_title,
                    file_id, file_name, episode_number, start_ms, end_ms,
                    timestamp_ms, sentence, secondary_text, created_at
-            FROM bookmarked_cues
-            WHERE user_id = ?1
-              AND (?2 IS NULL OR anime_key = ?2)
-              AND (?3 IS NULL OR info_hash = ?3)
-              AND (?4 IS NULL OR file_id = ?4)
-            ORDER BY id DESC
-            "#,
-        )?;
-        let rows = stmt.query_map(
-            params![uid, anime_key, info_hash, file_id.map(|f| f as i64)],
-            row_to_bookmarked_cue,
-        )?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+            FROM bookmarked_cues",
+            uid, anime_key, info_hash, file_id, row_to_bookmarked_cue,
+        )
     }
 
     pub fn delete_bookmarked_cue(&self, user_id: Option<&str>, id: i64) -> Result<bool> {
@@ -1268,6 +1296,35 @@ fn queue_mined(
         params![destination, id, payload.to_string()],
     )?;
     Ok(true)
+}
+
+fn list_study_records<T>(
+    conn: &Connection,
+    select: &str,
+    user: &str,
+    anime_key: Option<&str>,
+    info_hash: Option<&str>,
+    file_id: Option<usize>,
+    decode: fn(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Vec<T>> {
+    let file_id = file_id.map(|id| id as i64);
+    let mut sql = format!("{select} WHERE user_id = ?");
+    let mut bindings: Vec<&dyn rusqlite::ToSql> = vec![&user];
+    if anime_key.is_some() {
+        sql.push_str(" AND anime_key = ?");
+        bindings.push(&anime_key);
+    }
+    if info_hash.is_some() {
+        sql.push_str(" AND info_hash = ?");
+        bindings.push(&info_hash);
+    }
+    if file_id.is_some() {
+        sql.push_str(" AND file_id = ?");
+        bindings.push(&file_id);
+    }
+    sql.push_str(" ORDER BY id DESC");
+    let mut stmt = conn.prepare_cached(&sql)?;
+    Ok(stmt.query_map(bindings.as_slice(), decode)?.collect::<rusqlite::Result<_>>()?)
 }
 
 fn row_to_favourite(row: &rusqlite::Row<'_>) -> rusqlite::Result<FavouriteRecord> {
@@ -1483,6 +1540,60 @@ mod tests {
     }
 
     #[test]
+    fn heartbeat_revision_preserves_tracks_and_requires_resync_after_legacy_write() {
+        let db = Database::open_in_memory().unwrap();
+        let track = miiru_shared::subtitles::parse_subtitle_content(
+            "fixture", "日本語", Some("ja".into()), "fixture.srt",
+            "1\n00:00:01,000 --> 00:00:02,000\n日本語\n", false,
+        );
+        let mut hb = PlaybackHeartbeat {
+            user_id: None, torrent_id: 1, info_hash: "hash".into(), torrent_title: "Title".into(),
+            file_id: 0, file_name: "Episode".into(), magnet_or_url: "local".into(),
+            position_sec: 1.0, duration_sec: 2.0, playback_rate: 1.0, is_playing: true,
+            subtitle_track: Some(track.label.clone()), subtitle_track_data: Some(track.clone()),
+            subtitle_offset_ms: 0,
+            secondary_subtitle_track: Some(track.label.clone()),
+            secondary_subtitle_track_data: Some(track.clone()), secondary_subtitle_offset_ms: 0,
+        };
+        let full = PlaybackSubtitleSync::Full("first".into());
+        let delta = PlaybackSubtitleSync::Reuse("first".into());
+        assert!(db.save_playback_heartbeat(&hb, Some(&delta)).unwrap().is_none());
+        let first = db.save_playback_heartbeat(&hb, Some(&full)).unwrap().unwrap();
+        assert_eq!(first.subtitle_track_data.as_ref(), Some(&track));
+        hb.subtitle_track_data = None;
+        hb.secondary_subtitle_track_data = None;
+        hb.subtitle_track = None;
+        hb.secondary_subtitle_track = None;
+        hb.position_sec = 1.5;
+        hb.duration_sec = 0.0;
+        hb.playback_rate = 1.25;
+        hb.is_playing = false;
+        hb.subtitle_offset_ms = -500;
+        hb.secondary_subtitle_offset_ms = 250;
+        let result = db.save_playback_heartbeat(&hb, Some(&delta)).unwrap().unwrap();
+        assert_eq!(result.id, first.id);
+        assert!(result.subtitle_track_data.is_none() && result.secondary_subtitle_track_data.is_none());
+        let read = db.get_watch_session(None, "hash", 0).unwrap().unwrap();
+        assert_eq!(read.subtitle_track_data.as_ref(), Some(&track));
+        assert_eq!(read.secondary_subtitle_track_data.as_ref(), Some(&track));
+        assert_eq!((read.position_sec, read.duration_sec, read.playback_rate, read.is_playing), (1.5, 2.0, 1.25, false));
+        assert_eq!((read.subtitle_offset_ms, read.secondary_subtitle_offset_ms), (-500, 250));
+
+        db.upsert_playback_heartbeat(&hb).unwrap();
+        hb.position_sec = 0.25;
+        assert!(db.save_playback_heartbeat(&hb, Some(&delta)).unwrap().is_none());
+        assert_eq!(db.get_watch_session(None, "hash", 0).unwrap().unwrap().position_sec, 1.5);
+
+        hb.subtitle_track = Some(track.label.clone());
+        hb.subtitle_track_data = Some(track.clone());
+        let next = PlaybackSubtitleSync::Full("next".into());
+        let result = db.save_playback_heartbeat(&hb, Some(&next)).unwrap().unwrap();
+        assert_eq!(result.subtitle_track_data, Some(track));
+        assert!(result.secondary_subtitle_track_data.is_none());
+        assert!(db.save_playback_heartbeat(&hb, Some(&delta)).unwrap().is_none());
+    }
+
+    #[test]
     fn tracks_playback_heartbeats_groups_by_anime_and_persists_subtitles() {
         let db = Database::open_in_memory().unwrap();
         let track1 = SubtitleTrack {
@@ -1685,6 +1796,7 @@ mod tests {
     #[test]
     fn records_lists_and_deletes_mined_words() {
         let db = Database::open_in_memory().unwrap();
+        assert_eq!(db.mined_summary().unwrap(), (0, None));
         let rec1 = db
             .record_mined_word(
                 None,
@@ -1719,6 +1831,10 @@ mod tests {
                 None,
             )
             .unwrap();
+        assert_eq!(db.mined_summary().unwrap(), (2, Some("緊張".into())));
+        assert!(db.list_mined_words(None, Some("missing"), Some("hash1"), Some(0)).unwrap().is_empty());
+        assert!(db.list_mined_words(Some("other"), None, None, None).unwrap().is_empty());
+        assert_eq!(db.list_mined_words(None, None, None, Some(1)).unwrap()[0].id, rec2.id);
         assert_eq!(rec1.word, "練習");
         assert_eq!(rec2.episode_number, Some(2));
 

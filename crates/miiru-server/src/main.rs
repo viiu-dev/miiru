@@ -30,7 +30,7 @@ use jimaku::JimakuClient;
 use miiru_shared::{
     clean_anime_title, extract_anime_title_candidates, normalize_anime_group_key,
     mining::{MiningCaptureRequest, MiningCatalogRequest, MiningStealRequest},
-    AppSettings, CreateBookmarkRequest, FlareSolverrConfig, PlaybackHeartbeat, StartStreamRequest,
+    AppSettings, CreateBookmarkRequest, FlareSolverrConfig, PlaybackHeartbeatRequest, StartStreamRequest,
     UpsertFavouriteRequest,
 };
 use serde::{Deserialize, Serialize};
@@ -136,11 +136,11 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
-    let initial_mined = db.list_mined_words(None, None, None, None).unwrap_or_default();
+    let (mined_count, latest_word) = db.mined_summary().unwrap_or_default();
     let discord = DiscordRpc::start(
         initial_settings.discord.clone(),
-        initial_mined.len(),
-        initial_mined.first().map(|w| w.word.clone()),
+        mined_count,
+        latest_word,
     );
 
     let stats_cache = stats_cache::StatsCache::new(db.clone());
@@ -806,7 +806,7 @@ async fn stream_embedded_subs(
 
 async fn post_playback_heartbeat(
     State(state): State<AppState>,
-    Json(hb): Json<PlaybackHeartbeat>,
+    Json(PlaybackHeartbeatRequest { heartbeat: hb, subtitle_sync }): Json<PlaybackHeartbeatRequest>,
 ) -> Response {
     let display = clean_anime_title(&hb.torrent_title);
     let title = if display.is_empty() {
@@ -818,13 +818,14 @@ async fn post_playback_heartbeat(
     state
         .discord
         .set_watching_state(Some(title), episode_num, !hb.is_playing);
-    match state.db.upsert_playback_heartbeat(&hb) {
-        Ok(rec) => {
+    match state.db.save_playback_heartbeat(&hb, subtitle_sync.as_ref()) {
+        Ok(Some(rec)) => {
             state
                 .stats_cache
                 .mark_stale_if_fresh(stats_cache::NS_SHINCHOKU, None);
             Json(rec).into_response()
         }
+        Ok(None) => json_error(StatusCode::CONFLICT, "Subtitle sync required"),
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
@@ -1228,10 +1229,8 @@ async fn mining_capture(
             if result.mined_word.is_some() {
                 state.stats_cache.mark_stale(stats_cache::NS_SHINCHOKU, None);
                 state.shinchoku_wake.notify_one();
-                if let Ok(all) = state.db.list_mined_words(None, None, None, None) {
-                    state
-                        .discord
-                        .record_mined_word(all.len(), all.first().map(|w| w.word.clone()));
+                if let Ok((count, latest)) = state.db.mined_summary() {
+                    state.discord.record_mined_word(count, latest);
                 }
             }
             Json(result).into_response()
@@ -1254,10 +1253,8 @@ async fn mining_steal(
             invalidate_and_refresh_anki_words(&state, &settings);
             state.stats_cache.mark_stale(stats_cache::NS_SHINCHOKU, None);
             state.shinchoku_wake.notify_one();
-            if let Ok(all) = state.db.list_mined_words(None, None, None, None) {
-                state
-                    .discord
-                    .record_mined_word(all.len(), all.first().map(|w| w.word.clone()));
+            if let Ok((count, latest)) = state.db.mined_summary() {
+                state.discord.record_mined_word(count, latest);
             }
             Json(result).into_response()
         }

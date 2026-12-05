@@ -653,6 +653,32 @@ body {
   flex-shrink: 0;
 }
 
+.ak-ui .miiru-transcript-list {
+  overflow-anchor: none;
+  overscroll-behavior: contain;
+}
+
+.ak-ui .miiru-transcript-canvas {
+  position: relative;
+  overflow: clip;
+}
+
+.ak-ui .miiru-transcript-canvas .ak-player-cue-row {
+  position: absolute;
+  inset-inline: 0;
+  box-sizing: border-box;
+}
+
+.ak-ui .miiru-transcript-canvas .ak-player-cue-btn {
+  min-block-size: 0;
+  overflow: auto;
+  justify-content: safe center;
+}
+
+.ak-ui .miiru-transcript-canvas .ak-player-cue-content {
+  flex: none;
+}
+
 .ak-ui .ak-player-cue-action {
   inline-size: 1.4rem;
   block-size: 1.4rem;

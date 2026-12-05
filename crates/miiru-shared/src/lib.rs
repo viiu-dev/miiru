@@ -632,6 +632,21 @@ pub struct PlaybackHeartbeat {
     pub secondary_subtitle_offset_ms: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlaybackHeartbeatRequest {
+    #[serde(flatten)]
+    pub heartbeat: PlaybackHeartbeat,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle_sync: Option<PlaybackSubtitleSync>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "mode", content = "revision", rename_all = "snake_case")]
+pub enum PlaybackSubtitleSync {
+    Full(String),
+    Reuse(String),
+}
+
 /// Persisted record of a client playback session stored in SQLite.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WatchSessionRecord {
@@ -1165,50 +1180,38 @@ fn strip_non_numeric_brackets(s: &str) -> String {
 
 /// Natural alphanumeric ordering for filenames so episode 2 comes before episode 10.
 pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
-    let mut ai = a.chars().peekable();
-    let mut bi = b.chars().peekable();
+    fn take_digits(bytes: &[u8]) -> (&[u8], &[u8]) {
+        let end = bytes.iter().position(|b| !b.is_ascii_digit()).unwrap_or(bytes.len());
+        bytes.split_at(end)
+    }
 
-    loop {
-        match (ai.peek().copied(), bi.peek().copied()) {
-            (None, None) => return std::cmp::Ordering::Equal,
-            (None, Some(_)) => return std::cmp::Ordering::Less,
-            (Some(_), None) => return std::cmp::Ordering::Greater,
-            (Some(ac), Some(bc)) if ac.is_ascii_digit() && bc.is_ascii_digit() => {
-                let mut an = String::new();
-                while let Some(&c) = ai.peek() {
-                    if c.is_ascii_digit() {
-                        an.push(c);
-                        ai.next();
-                    } else {
-                        break;
-                    }
-                }
-                let mut bn = String::new();
-                while let Some(&c) = bi.peek() {
-                    if c.is_ascii_digit() {
-                        bn.push(c);
-                        bi.next();
-                    } else {
-                        break;
-                    }
-                }
-                let av = an.parse::<u64>().unwrap_or(0);
-                let bv = bn.parse::<u64>().unwrap_or(0);
-                let ord = av.cmp(&bv).then_with(|| an.len().cmp(&bn.len()));
-                if ord != std::cmp::Ordering::Equal {
-                    return ord;
-                }
-            }
-            (Some(ac), Some(bc)) => {
-                ai.next();
-                bi.next();
-                let ord = ac.to_ascii_lowercase().cmp(&bc.to_ascii_lowercase());
-                if ord != std::cmp::Ordering::Equal {
-                    return ord;
-                }
-            }
+    fn significant_digits(digits: &[u8]) -> &[u8] {
+        let start = digits.iter().position(|&b| b != b'0').unwrap_or(digits.len());
+        &digits[start..]
+    }
+
+    let (mut left, mut right) = (a.as_bytes(), b.as_bytes());
+    while let (Some(&first), Some(&second)) = (left.first(), right.first()) {
+        let order = if first.is_ascii_digit() && second.is_ascii_digit() {
+            let (left_digits, left_rest) = take_digits(left);
+            let (right_digits, right_rest) = take_digits(right);
+            left = left_rest;
+            right = right_rest;
+            let left_value = significant_digits(left_digits);
+            let right_value = significant_digits(right_digits);
+            left_value.len().cmp(&right_value.len())
+                .then_with(|| left_value.cmp(right_value))
+                .then_with(|| left_digits.len().cmp(&right_digits.len()))
+        } else {
+            left = &left[1..];
+            right = &right[1..];
+            first.to_ascii_lowercase().cmp(&second.to_ascii_lowercase())
+        };
+        if !order.is_eq() {
+            return order;
         }
     }
+    left.len().cmp(&right.len())
 }
 
 /// Extracts a season number from folder names, torrent filenames, or subtitle titles
@@ -1312,7 +1315,8 @@ pub fn classify_video_group(path: &str) -> (String, String, (u8, u32, String)) {
         }
     }
 
-    if parse_season_number(path) == Some(0) {
+    let season = parse_season_number(path);
+    if season == Some(0) {
         return (
             "specials".to_string(),
             "Specials / OVAs".to_string(),
@@ -1320,7 +1324,7 @@ pub fn classify_video_group(path: &str) -> (String, String, (u8, u32, String)) {
         );
     }
 
-    if let Some(season) = parse_season_number(path).filter(|&s| s >= 1) {
+    if let Some(season) = season.filter(|&s| s >= 1) {
         return (
             format!("season-{season}"),
             format!("Season {season}"),
@@ -1390,19 +1394,12 @@ pub fn group_torrent_videos(files: &[StreamFileEntry]) -> Vec<VideoSeasonGroup> 
 
 /// Sorts torrent files in canonical Season -> Episode order for Next/Previous episode navigation.
 pub fn sort_stream_files_for_playback(files: &mut [StreamFileEntry]) {
-    files.sort_by(|a, b| {
-        let video_ord = (!a.is_video).cmp(&(!b.is_video));
-        if video_ord != std::cmp::Ordering::Equal {
-            return video_ord;
-        }
-        let ga = classify_video_group(&a.name).2;
-        let gb = classify_video_group(&b.name).2;
-        let ea = parse_episode_number(&a.name).unwrap_or(u32::MAX);
-        let eb = parse_episode_number(&b.name).unwrap_or(u32::MAX);
-        ga.cmp(&gb)
-            .then_with(|| ea.cmp(&eb))
-            .then_with(|| natural_cmp(&a.name, &b.name))
-    });
+    files.sort_by(|a, b| natural_cmp(&a.name, &b.name));
+    files.sort_by_cached_key(|file| (
+        !file.is_video,
+        classify_video_group(&file.name).2,
+        parse_episode_number(&file.name).unwrap_or(u32::MAX),
+    ));
 }
 
 /// Selects the starting video file when opening an anime torrent for the first time,
@@ -2069,17 +2066,17 @@ pub fn should_fast_forward_silence(
     }
     let sub_t = sub_t_i64 as u64;
 
-    if cues.iter().any(|c| c.start_ms <= sub_t && sub_t <= c.end_ms) {
-        return false;
+    let mut prev_end = 0;
+    let mut next_start: Option<u64> = None;
+    for cue in cues {
+        if cue.end_ms < sub_t {
+            prev_end = prev_end.max(cue.end_ms);
+        } else if cue.start_ms > sub_t {
+            next_start = Some(next_start.map_or(cue.start_ms, |next| next.min(cue.start_ms)));
+        } else {
+            return false;
+        }
     }
-
-    let prev_end = cues
-        .iter()
-        .rev()
-        .find(|c| c.end_ms < sub_t)
-        .map(|c| c.end_ms)
-        .unwrap_or(0);
-    let next_start = cues.iter().find(|c| c.start_ms > sub_t).map(|c| c.start_ms);
 
     match next_start {
         Some(ns) => {
@@ -2253,45 +2250,59 @@ pub fn active_secondary_cues_for_time(
     primary_active: &[subtitles::SubtitleCue],
     primary_offset_ms: i64,
 ) -> Vec<subtitles::SubtitleCue> {
-    if secondary_cues.is_empty() {
-        return Vec::new();
-    }
+    secondary_cues_with_lookup(
+        secondary_cues,
+        Default::default(),
+        cur_media_ms,
+        secondary_offset_ms,
+        primary_active,
+        primary_offset_ms,
+    )
+}
 
-    let sec_t_i64 = (cur_media_ms as i64).saturating_add(secondary_offset_ms);
-    if sec_t_i64 >= 0 {
-        let sec_t = sec_t_i64 as u64;
-        let exact: Vec<subtitles::SubtitleCue> = secondary_cues
-            .iter()
-            .filter(|c| c.start_ms <= sec_t && sec_t <= c.end_ms)
-            .cloned()
-            .collect();
+pub fn secondary_cues_with_lookup(
+    secondary_cues: &[subtitles::SubtitleCue],
+    lookup: subtitles::CueLookup,
+    cur_media_ms: u64,
+    secondary_offset_ms: i64,
+    primary_active: &[subtitles::SubtitleCue],
+    primary_offset_ms: i64,
+) -> Vec<subtitles::SubtitleCue> {
+    let offset = i128::from(secondary_offset_ms);
+    if let Ok(t) = u64::try_from(i128::from(cur_media_ms) + offset) {
+        let exact: Vec<_> = lookup.active(secondary_cues, t).cloned().collect();
         if !exact.is_empty() {
             return exact;
         }
     }
-
-    if primary_active.is_empty() {
+    let primary_time = |t: u64| (i128::from(t) - i128::from(primary_offset_ms)).max(0);
+    let Some(start) = primary_active
+        .iter()
+        .map(|c| primary_time(c.start_ms))
+        .min()
+    else {
+        return Vec::new();
+    };
+    let end = primary_active
+        .iter()
+        .map(|c| primary_time(c.end_ms))
+        .max()
+        .unwrap();
+    let upper = end + offset;
+    let lower = if start == 0 {
+        0
+    } else {
+        (start + offset).max(0)
+    };
+    if upper < 0 || lower > i128::from(u64::MAX) {
         return Vec::new();
     }
-
-    let min_p_start = primary_active
+    let upper = upper.min(i128::from(u64::MAX)) as u64;
+    let lower = lower as u64;
+    lookup
+        .candidates(secondary_cues, lower, upper)
         .iter()
-        .map(|c| (c.start_ms as i64 - primary_offset_ms).max(0) as u64)
-        .min()
-        .unwrap_or(cur_media_ms);
-    let max_p_end = primary_active
-        .iter()
-        .map(|c| (c.end_ms as i64 - primary_offset_ms).max(0) as u64)
-        .max()
-        .unwrap_or(cur_media_ms);
-
-    secondary_cues
-        .iter()
-        .filter(|c| {
-            let s_start = (c.start_ms as i64 - secondary_offset_ms).max(0) as u64;
-            let s_end = (c.end_ms as i64 - secondary_offset_ms).max(0) as u64;
-            s_start <= max_p_end && s_end >= min_p_start
-        })
+        .filter(|c| c.start_ms <= upper && c.end_ms >= lower)
         .cloned()
         .collect()
 }
@@ -2331,6 +2342,16 @@ pub fn normalize_anime_group_key(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn natural_order_handles_padding_long_numbers_and_non_ascii_names() {
+        use std::cmp::Ordering::*;
+        assert_eq!(natural_cmp("動画2", "動画02"), Less);
+        assert_eq!(natural_cmp("S02E12", "s02e12"), Equal);
+        assert_eq!(natural_cmp("99", "18446744073709551616"), Less);
+        assert_eq!(natural_cmp("001", "01"), Greater);
+        assert_eq!(natural_cmp("動画", "動画1"), Less);
+    }
 
     #[test]
     fn parses_common_anime_episode_formats() {
@@ -2809,6 +2830,43 @@ Dialogue: 0,0:01:55.00,0:02:00.00,Default,,0,0,0,,After 10s silence
             step_auto_pause_at_cue_end(&cues, 6_050, 0, &mut state),
             Some(5_985)
         );
+    }
+
+    #[test]
+    fn silence_gap_begins_after_all_overlapping_dialogue_ends() {
+        let cues: Vec<_> = [(0, 9000), (1000, 2000), (11000, 12000)]
+            .into_iter()
+            .enumerate()
+            .map(|(index, (start_ms, end_ms))| subtitles::SubtitleCue {
+                index,
+                start_ms,
+                end_ms,
+                text: String::new(),
+                speaker: None,
+            })
+            .collect();
+        assert!(!should_fast_forward_silence(
+            &cues, 9500, 0, 15000, 3000, 300
+        ));
+    }
+
+    #[test]
+    fn secondary_lookup_handles_extreme_offsets_and_zero_clamping() {
+        let cue = subtitles::SubtitleCue {
+            speaker: None,
+            index: 0,
+            start_ms: 0,
+            end_ms: 5,
+            text: "Example".into(),
+        };
+        let cues = [cue];
+        let lookup = subtitles::CueLookup::new(&cues);
+        assert_eq!(
+            secondary_cues_with_lookup(&cues, lookup, 100, 10, &cues, 10),
+            cues
+        );
+        assert!(secondary_cues_with_lookup(&cues, lookup, u64::MAX, i64::MIN, &[], 0).is_empty());
+        assert!(secondary_cues_with_lookup(&cues, lookup, 0, i64::MIN, &cues, i64::MAX).is_empty());
     }
 
     #[test]

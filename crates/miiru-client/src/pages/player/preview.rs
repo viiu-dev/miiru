@@ -176,19 +176,31 @@ pub fn chapter_at_time(
         })
 }
 
-/// Extracts current [`BufferedRange`]s from an HTML `<video>` element.
-pub fn read_buffered_ranges(video: &HtmlVideoElement) -> Vec<BufferedRange> {
-    let tr = video.buffered();
-    let len = tr.length();
-    let mut out = Vec::with_capacity(len as usize);
-    for i in 0..len {
-        if let (Ok(start), Ok(end)) = (tr.start(i), tr.end(i)) {
-            if start.is_finite() && end.is_finite() && end > start {
-                out.push(BufferedRange::new(start, end));
+pub fn sync_buffered_ranges(video: &HtmlVideoElement, buffered: RwSignal<Vec<BufferedRange>>) {
+    let ranges = video.buffered();
+    buffered.maybe_update(|current| {
+        let mut count = 0;
+        let mut changed = false;
+        for i in 0..ranges.length() {
+            if let (Ok(start), Ok(end)) = (ranges.start(i), ranges.end(i))
+                && start.is_finite() && end.is_finite() && end > start
+            {
+                let range = BufferedRange::new(start, end);
+                if current.get(count) != Some(&range) {
+                    if let Some(old) = current.get_mut(count) {
+                        *old = range;
+                    } else {
+                        current.push(range);
+                    }
+                    changed = true;
+                }
+                count += 1;
             }
         }
-    }
-    out
+        changed |= current.len() != count;
+        current.truncate(count);
+        changed
+    });
 }
 
 /// Returns the timestamp bucket step (in seconds) for hover thumbnails based on video duration.

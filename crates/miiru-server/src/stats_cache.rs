@@ -123,17 +123,19 @@ pub fn sha256_hex(input: &str) -> String {
 
 #[derive(Clone, Debug)]
 struct MemEntry {
-    payload: String,
+    payload: Arc<String>,
     updated_at_ms: i64,
     stale: bool,
     last_failed_at: Option<Instant>,
 }
 
+type FlightReceiver = watch::Receiver<Option<Result<Arc<String>, FetchError>>>;
+
 #[derive(Clone)]
 struct InFlight {
     id: u64,
     started_epoch: u64,
-    rx: watch::Receiver<Option<Result<String, FetchError>>>,
+    rx: FlightReceiver,
 }
 
 #[derive(Default)]
@@ -203,12 +205,12 @@ fn is_expired(entry: &MemEntry, now: i64, ttl: Duration) -> bool {
         return true;
     }
     let ttl_ms = ttl.as_millis().min(u64::MAX as u128) as u64;
-    (now - entry.updated_at_ms) as u64 >= ttl_ms
+    now.abs_diff(entry.updated_at_ms) >= ttl_ms
 }
 
 async fn await_flight(
-    mut rx: watch::Receiver<Option<Result<String, FetchError>>>,
-) -> Result<String, FetchError> {
+    mut rx: FlightReceiver,
+) -> Result<Arc<String>, FetchError> {
     loop {
         if let Some(result) = rx.borrow_and_update().clone() {
             return result;
@@ -270,7 +272,7 @@ impl StatsCache {
         }
         let invalidated_during_read = state.epoch(&key.namespace) > epoch_before;
         state.entries.entry(key.clone()).or_insert_with(|| MemEntry {
-            payload: persisted.payload,
+            payload: Arc::new(persisted.payload),
             updated_at_ms: persisted.updated_at_ms,
             stale: persisted.stale || invalidated_during_read,
             last_failed_at: None,
@@ -294,7 +296,7 @@ impl StatsCache {
         state: &mut CacheState,
         key: CacheKey,
         fetcher: F,
-    ) -> watch::Receiver<Option<Result<String, FetchError>>>
+    ) -> FlightReceiver
     where
         T: Serialize + Send + 'static,
         F: FnOnce() -> Fut + Send + 'static,
@@ -323,7 +325,7 @@ impl StatsCache {
             };
 
             let encoded = match fetcher().await {
-                Ok(value) => serde_json::to_string(&value).map_err(FetchError::internal),
+                Ok(value) => serde_json::to_string(&value).map(Arc::new).map_err(FetchError::internal),
                 Err(error) => Err(error),
             };
 
@@ -580,8 +582,8 @@ impl StatsCache {
         let mut fetcher = Some(fetcher);
         for attempt in 0..2 {
             enum Action {
-                AwaitCurrent(watch::Receiver<Option<Result<String, FetchError>>>),
-                WaitOlderThenRetry(watch::Receiver<Option<Result<String, FetchError>>>),
+                AwaitCurrent(FlightReceiver),
+                WaitOlderThenRetry(FlightReceiver),
             }
 
             let action = {

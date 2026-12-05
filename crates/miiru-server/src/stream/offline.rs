@@ -113,20 +113,25 @@ impl Downloads {
     }
 
     pub fn file(&self, hash: &str, id: usize) -> Option<PathBuf> {
-        self.saved(hash, id).map(|saved| saved.video_path)
+        self.with_saved(hash, id, |saved| saved.video_path.clone())
     }
 
     pub fn subtitles(&self, hash: &str, id: usize) -> Option<EpisodeSubtitles> {
-        self.saved(hash, id).map(|saved| saved.subtitles)
+        self.with_saved(hash, id, |saved| saved.subtitles.clone())
     }
 
-    fn saved(&self, hash: &str, id: usize) -> Option<SavedEpisode> {
+    fn with_saved<T>(
+        &self,
+        hash: &str,
+        id: usize,
+        select: impl FnOnce(&SavedEpisode) -> T,
+    ) -> Option<T> {
         self.catalog
             .lock()
             .episodes
             .get(&(hash.to_owned(), id))
             .filter(|saved| saved.available())
-            .cloned()
+            .map(select)
     }
 
     pub fn busy(&self, torrent_id: usize) -> bool {

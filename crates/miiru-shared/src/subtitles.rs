@@ -11,6 +11,62 @@ pub struct SubtitleCue {
     pub speaker: Option<String>,
 }
 
+/// Bounds lookups on the same cue slice used at construction. Unsorted tracks use a linear scan.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct CueLookup {
+    max_duration: Option<u64>,
+}
+
+impl CueLookup {
+    pub fn new(cues: &[SubtitleCue]) -> Self {
+        let max_duration = cues.is_sorted_by_key(|cue| cue.start_ms).then(|| {
+            cues.iter()
+                .map(|cue| cue.end_ms.saturating_sub(cue.start_ms))
+                .max()
+                .unwrap_or(0)
+        });
+        Self { max_duration }
+    }
+
+    pub(crate) fn candidates<'a>(
+        &self,
+        cues: &'a [SubtitleCue],
+        from: u64,
+        to: u64,
+    ) -> &'a [SubtitleCue] {
+        let Some(duration) = self.max_duration else {
+            return cues;
+        };
+        let stop = cues.partition_point(|cue| cue.start_ms <= to);
+        let first =
+            cues[..stop].partition_point(|cue| cue.start_ms < from.saturating_sub(duration));
+        &cues[first..stop]
+    }
+
+    pub fn active<'a>(
+        &self,
+        cues: &'a [SubtitleCue],
+        time: u64,
+    ) -> impl Iterator<Item = &'a SubtitleCue> {
+        self.candidates(cues, time, time)
+            .iter()
+            .filter(move |cue| cue.start_ms <= time && time <= cue.end_ms)
+    }
+
+    pub fn follow(&self, cues: &[SubtitleCue], time: u64) -> Option<usize> {
+        self.active(cues, time)
+            .next()
+            .or_else(|| {
+                if self.max_duration.is_some() {
+                    cues[..cues.partition_point(|cue| cue.start_ms <= time)].last()
+                } else {
+                    cues.iter().rev().find(|cue| cue.start_ms <= time)
+                }
+            })
+            .map(|cue| cue.index)
+    }
+}
+
 /// Supported subtitle file formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -433,15 +489,24 @@ pub fn parse_timestamp_ms(raw: &str) -> Option<u64> {
     let mins: u64 = parts.next().unwrap_or("0").trim().parse().ok()?;
     let hours: u64 = parts.next().unwrap_or("0").trim().parse().ok()?;
 
-    let frac_digits: String = frac_str.chars().take_while(|c| c.is_ascii_digit()).collect();
-    let ms = match frac_digits.len() {
-        0 => 0,
-        1 => frac_digits.parse::<u64>().ok()? * 100,
-        2 => frac_digits.parse::<u64>().ok()? * 10,
-        _ => frac_digits[..3].parse::<u64>().ok()?,
-    };
-
-    Some((hours * 3600 + mins * 60 + secs) * 1000 + ms)
+    if parts.next().is_some() {
+        return None;
+    }
+    let mut ms = 0;
+    for (digit, place) in frac_str
+        .bytes()
+        .take_while(u8::is_ascii_digit)
+        .zip([100, 10, 1])
+    {
+        ms += u64::from(digit - b'0') * place;
+    }
+    hours
+        .checked_mul(60)?
+        .checked_add(mins)?
+        .checked_mul(60)?
+        .checked_add(secs)?
+        .checked_mul(1000)?
+        .checked_add(ms)
 }
 
 fn clean_cue_text(input: &str, strip_tags: bool) -> String {
@@ -497,6 +562,45 @@ fn clean_cue_text(input: &str, strip_tags: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indexed_lookup_matches_scan_for_overlaps_gaps_and_unordered_tracks() {
+        let mut cues: Vec<_> = [(2, 19), (4, 4), (4, 8), (12, 10), (23, 28)]
+            .into_iter()
+            .enumerate()
+            .map(|(index, (start_ms, end_ms))| SubtitleCue {
+                index,
+                start_ms,
+                end_ms,
+                text: index.to_string(),
+                speaker: None,
+            })
+            .collect();
+        for _ in 0..2 {
+            let lookup = CueLookup::new(&cues);
+            for t in (0..32).rev().chain([u64::MAX]) {
+                let expected: Vec<_> = cues
+                    .iter()
+                    .filter(|c| c.start_ms <= t && t <= c.end_ms)
+                    .collect();
+                assert_eq!(lookup.active(&cues, t).collect::<Vec<_>>(), expected);
+                let follow = expected
+                    .first()
+                    .copied()
+                    .or_else(|| cues.iter().rev().find(|c| c.start_ms <= t));
+                assert_eq!(lookup.follow(&cues, t), follow.map(|c| c.index));
+            }
+            cues.reverse();
+        }
+        assert_eq!(CueLookup::new(&[]).follow(&[], 10), None);
+    }
+
+    #[test]
+    fn timestamps_handle_fractional_precision_and_overflow() {
+        assert_eq!(parse_timestamp_ms("1:02:03.4567"), Some(3723456));
+        assert_eq!(parse_timestamp_ms("18446744073709551615:00:00"), None);
+        assert_eq!(parse_timestamp_ms("1:2:3:4"), None);
+    }
 
     #[test]
     fn parses_srt_cues() {
