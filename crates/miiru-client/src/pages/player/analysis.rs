@@ -13,7 +13,41 @@ use wasm_bindgen::JsCast;
 
 use super::{cue_media_time, format_duration_sec};
 
-pub type HighlightIndex = Arc<BTreeMap<char, Vec<Highlight>>>;
+pub type HighlightIndex = Arc<BTreeMap<char, HighlightBucket>>;
+
+#[derive(Default, PartialEq, Eq)]
+pub struct HighlightBucket {
+    entries: Vec<Highlight>,
+    lengths: Vec<(usize, std::ops::Range<usize>)>,
+}
+
+impl HighlightBucket {
+    fn prepare(&mut self) {
+        self.entries.sort_unstable_by(|a, b| {
+            b.word.len().cmp(&a.word.len()).then_with(|| a.word.cmp(&b.word))
+        });
+        if self.entries.len() > 16 {
+            let mut start = 0;
+            for group in self.entries.chunk_by(|a, b| a.word.len() == b.word.len()) {
+                let end = start + group.len();
+                self.lengths.push((group[0].word.len(), start..end));
+                start = end;
+            }
+        }
+    }
+
+    fn longest_prefix(&self, text: &str) -> Option<&Highlight> {
+        if self.lengths.is_empty() {
+            return self.entries.iter().find(|entry| text.starts_with(&entry.word));
+        }
+        self.lengths.iter().find_map(|(len, range)| {
+            let prefix = text.get(..*len)?;
+            let group = &self.entries[range.clone()];
+            let i = group.binary_search_by(|entry| entry.word.as_str().cmp(prefix)).ok()?;
+            Some(&group[i])
+        })
+    }
+}
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Highlight {
@@ -24,7 +58,7 @@ pub struct Highlight {
 
 fn parse_hex_rgb(hex: &str, fallback: (u8, u8, u8)) -> (u8, u8, u8) {
     let raw = hex.trim().strip_prefix('#').unwrap_or(hex.trim());
-    if raw.len() != 6 {
+    if raw.len() != 6 || !raw.is_ascii() {
         return fallback;
     }
     let Ok(r) = u8::from_str_radix(&raw[0..2], 16) else {
@@ -44,7 +78,7 @@ pub fn highlight_index(
     settings: AnkiHighlights,
     local: Vec<String>,
 ) -> HighlightIndex {
-    let mut index = BTreeMap::<char, Vec<Highlight>>::new();
+    let mut index = BTreeMap::<char, HighlightBucket>::new();
     if !settings.enabled {
         return Arc::new(index);
     }
@@ -82,7 +116,7 @@ pub fn highlight_index(
     }
     for (word, (_, _, label, color)) in styles {
         if let Some(first) = word.chars().next().filter(|_| word.chars().count() <= 28) {
-            index.entry(first).or_default().push(Highlight {
+            index.entry(first).or_default().entries.push(Highlight {
                 word: word.to_owned(),
                 label,
                 color,
@@ -90,7 +124,7 @@ pub fn highlight_index(
         }
     }
     for bucket in index.values_mut() {
-        bucket.sort_by_key(|entry| std::cmp::Reverse(entry.word.len()));
+        bucket.prepare();
     }
     Arc::new(index)
 }
@@ -103,11 +137,7 @@ pub fn render_highlighted_text(text: &str, index: &HighlightIndex) -> AnyView {
     let mut remaining = text;
     let mut untouched = 0;
     while let Some(ch) = remaining.chars().next() {
-        let matched = index.get(&ch).and_then(|entries| {
-            entries
-                .iter()
-                .find(|entry| remaining.starts_with(&entry.word))
-        });
+        let matched = index.get(&ch).and_then(|bucket| bucket.longest_prefix(remaining));
         if let Some(entry) = matched {
             let start = text.len() - remaining.len();
             if untouched < start {
@@ -639,6 +669,29 @@ mod tests {
     #[test]
     fn parses_custom_anki_highlight_hex_colors() {
         assert_eq!(parse_hex_rgb("#ff5500", (0, 0, 0)), (255, 85, 0));
+        assert_eq!(parse_hex_rgb("aé123", (1, 2, 3)), (1, 2, 3));
         assert_eq!(parse_hex_rgb("invalid", (1, 2, 3)), (1, 2, 3));
+    }
+}
+
+#[cfg(test)]
+mod highlight_tests {
+    use super::*;
+
+    #[test]
+    fn indexed_prefixes_match_longest_first_scan() {
+        for size in [4, 128] {
+            let mut bucket = HighlightBucket::default();
+            for word in (0..size).map(|n| format!("学{n:03}")).chain(
+                ["学", "学生", "学生会", "学ぶ", "学é"].into_iter().map(String::from)
+            ) {
+                bucket.entries.push(Highlight { word, label: "Other", color: (0, 0, 0) });
+            }
+            bucket.prepare();
+            for input in ["", "学生会長", "学", "学éぶ", "学ぶ", "学009!", "学?", "学校", "山"] {
+                let expected = bucket.entries.iter().filter(|e| input.starts_with(&e.word)).max_by_key(|e| e.word.len());
+                assert_eq!(bucket.longest_prefix(input).map(|e| &e.word), expected.map(|e| &e.word));
+            }
+        }
     }
 }

@@ -2051,17 +2051,17 @@ pub fn should_fast_forward_silence(
     }
     let sub_t = sub_t_i64 as u64;
 
-    if cues.iter().any(|c| c.start_ms <= sub_t && sub_t <= c.end_ms) {
-        return false;
+    let mut prev_end = 0;
+    let mut next_start: Option<u64> = None;
+    for cue in cues {
+        if cue.end_ms < sub_t {
+            prev_end = prev_end.max(cue.end_ms);
+        } else if cue.start_ms > sub_t {
+            next_start = Some(next_start.map_or(cue.start_ms, |next| next.min(cue.start_ms)));
+        } else {
+            return false;
+        }
     }
-
-    let prev_end = cues
-        .iter()
-        .rev()
-        .find(|c| c.end_ms < sub_t)
-        .map(|c| c.end_ms)
-        .unwrap_or(0);
-    let next_start = cues.iter().find(|c| c.start_ms > sub_t).map(|c| c.start_ms);
 
     match next_start {
         Some(ns) => {
@@ -2235,45 +2235,59 @@ pub fn active_secondary_cues_for_time(
     primary_active: &[subtitles::SubtitleCue],
     primary_offset_ms: i64,
 ) -> Vec<subtitles::SubtitleCue> {
-    if secondary_cues.is_empty() {
-        return Vec::new();
-    }
+    secondary_cues_with_lookup(
+        secondary_cues,
+        Default::default(),
+        cur_media_ms,
+        secondary_offset_ms,
+        primary_active,
+        primary_offset_ms,
+    )
+}
 
-    let sec_t_i64 = (cur_media_ms as i64).saturating_add(secondary_offset_ms);
-    if sec_t_i64 >= 0 {
-        let sec_t = sec_t_i64 as u64;
-        let exact: Vec<subtitles::SubtitleCue> = secondary_cues
-            .iter()
-            .filter(|c| c.start_ms <= sec_t && sec_t <= c.end_ms)
-            .cloned()
-            .collect();
+pub fn secondary_cues_with_lookup(
+    secondary_cues: &[subtitles::SubtitleCue],
+    lookup: subtitles::CueLookup,
+    cur_media_ms: u64,
+    secondary_offset_ms: i64,
+    primary_active: &[subtitles::SubtitleCue],
+    primary_offset_ms: i64,
+) -> Vec<subtitles::SubtitleCue> {
+    let offset = i128::from(secondary_offset_ms);
+    if let Ok(t) = u64::try_from(i128::from(cur_media_ms) + offset) {
+        let exact: Vec<_> = lookup.active(secondary_cues, t).cloned().collect();
         if !exact.is_empty() {
             return exact;
         }
     }
-
-    if primary_active.is_empty() {
+    let primary_time = |t: u64| (i128::from(t) - i128::from(primary_offset_ms)).max(0);
+    let Some(start) = primary_active
+        .iter()
+        .map(|c| primary_time(c.start_ms))
+        .min()
+    else {
+        return Vec::new();
+    };
+    let end = primary_active
+        .iter()
+        .map(|c| primary_time(c.end_ms))
+        .max()
+        .unwrap();
+    let upper = end + offset;
+    let lower = if start == 0 {
+        0
+    } else {
+        (start + offset).max(0)
+    };
+    if upper < 0 || lower > i128::from(u64::MAX) {
         return Vec::new();
     }
-
-    let min_p_start = primary_active
+    let upper = upper.min(i128::from(u64::MAX)) as u64;
+    let lower = lower as u64;
+    lookup
+        .candidates(secondary_cues, lower, upper)
         .iter()
-        .map(|c| (c.start_ms as i64 - primary_offset_ms).max(0) as u64)
-        .min()
-        .unwrap_or(cur_media_ms);
-    let max_p_end = primary_active
-        .iter()
-        .map(|c| (c.end_ms as i64 - primary_offset_ms).max(0) as u64)
-        .max()
-        .unwrap_or(cur_media_ms);
-
-    secondary_cues
-        .iter()
-        .filter(|c| {
-            let s_start = (c.start_ms as i64 - secondary_offset_ms).max(0) as u64;
-            let s_end = (c.end_ms as i64 - secondary_offset_ms).max(0) as u64;
-            s_start <= max_p_end && s_end >= min_p_start
-        })
+        .filter(|c| c.start_ms <= upper && c.end_ms >= lower)
         .cloned()
         .collect()
 }
@@ -2801,6 +2815,43 @@ Dialogue: 0,0:01:55.00,0:02:00.00,Default,,0,0,0,,After 10s silence
             step_auto_pause_at_cue_end(&cues, 6_050, 0, &mut state),
             Some(5_985)
         );
+    }
+
+    #[test]
+    fn silence_gap_begins_after_all_overlapping_dialogue_ends() {
+        let cues: Vec<_> = [(0, 9000), (1000, 2000), (11000, 12000)]
+            .into_iter()
+            .enumerate()
+            .map(|(index, (start_ms, end_ms))| subtitles::SubtitleCue {
+                index,
+                start_ms,
+                end_ms,
+                text: String::new(),
+                speaker: None,
+            })
+            .collect();
+        assert!(!should_fast_forward_silence(
+            &cues, 9500, 0, 15000, 3000, 300
+        ));
+    }
+
+    #[test]
+    fn secondary_lookup_handles_extreme_offsets_and_zero_clamping() {
+        let cue = subtitles::SubtitleCue {
+            speaker: None,
+            index: 0,
+            start_ms: 0,
+            end_ms: 5,
+            text: "Example".into(),
+        };
+        let cues = [cue];
+        let lookup = subtitles::CueLookup::new(&cues);
+        assert_eq!(
+            secondary_cues_with_lookup(&cues, lookup, 100, 10, &cues, 10),
+            cues
+        );
+        assert!(secondary_cues_with_lookup(&cues, lookup, u64::MAX, i64::MIN, &[], 0).is_empty());
+        assert!(secondary_cues_with_lookup(&cues, lookup, 0, i64::MIN, &cues, i64::MAX).is_empty());
     }
 
     #[test]
