@@ -136,11 +136,11 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
-    let initial_mined = db.list_mined_words(None, None, None, None).unwrap_or_default();
+    let (mined_count, latest_word) = db.mined_summary().unwrap_or_default();
     let discord = DiscordRpc::start(
         initial_settings.discord.clone(),
-        initial_mined.len(),
-        initial_mined.first().map(|w| w.word.clone()),
+        mined_count,
+        latest_word,
     );
 
     let stats_cache = stats_cache::StatsCache::new(db.clone());
@@ -1228,10 +1228,8 @@ async fn mining_capture(
             if result.mined_word.is_some() {
                 state.stats_cache.mark_stale(stats_cache::NS_SHINCHOKU, None);
                 state.shinchoku_wake.notify_one();
-                if let Ok(all) = state.db.list_mined_words(None, None, None, None) {
-                    state
-                        .discord
-                        .record_mined_word(all.len(), all.first().map(|w| w.word.clone()));
+                if let Ok((count, latest)) = state.db.mined_summary() {
+                    state.discord.record_mined_word(count, latest);
                 }
             }
             Json(result).into_response()
@@ -1254,10 +1252,8 @@ async fn mining_steal(
             invalidate_and_refresh_anki_words(&state, &settings);
             state.stats_cache.mark_stale(stats_cache::NS_SHINCHOKU, None);
             state.shinchoku_wake.notify_one();
-            if let Ok(all) = state.db.list_mined_words(None, None, None, None) {
-                state
-                    .discord
-                    .record_mined_word(all.len(), all.first().map(|w| w.word.clone()));
+            if let Ok((count, latest)) = state.db.mined_summary() {
+                state.discord.record_mined_word(count, latest);
             }
             Json(result).into_response()
         }

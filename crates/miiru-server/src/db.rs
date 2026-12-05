@@ -89,6 +89,9 @@ impl Database {
                 UNIQUE(user_id, info_hash, file_id)
             );
 
+            CREATE INDEX IF NOT EXISTS idx_watch_sessions_recent
+                ON watch_sessions (user_id, updated_at DESC, id DESC);
+
             CREATE TABLE IF NOT EXISTS favourites (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -129,6 +132,11 @@ impl Database {
                 UNIQUE(user_id, note_id)
             );
             CREATE INDEX IF NOT EXISTS idx_mined_words_anime ON mined_words (user_id, anime_key);
+
+            CREATE INDEX IF NOT EXISTS idx_mined_words_episode
+                ON mined_words (user_id, info_hash, file_id);
+            CREATE INDEX IF NOT EXISTS idx_mined_words_recent
+                ON mined_words (user_id, id DESC);
 
             CREATE TABLE IF NOT EXISTS episode_cast_cache (
                 anime_key TEXT PRIMARY KEY,
@@ -456,18 +464,16 @@ impl Database {
             ORDER BY updated_at DESC, id DESC
             "#,
         )?;
-        let rows = stmt
-            .query_map(params![uid], row_to_watch_session)?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-
+        let mut rows = stmt.query(params![uid])?;
         let mut seen_hashes = HashSet::new();
         let mut seen_names = HashSet::new();
         let mut grouped = Vec::new();
-        for mut rec in rows {
-            let hash_ok = seen_hashes.insert(rec.info_hash.clone());
-            let name_key = normalize_anime_group_key(&rec.torrent_title);
-            let name_ok = seen_names.insert(name_key);
+        while let Some(row) = rows.next()? {
+            let hash_ok = seen_hashes.insert(row.get::<_, String>(2)?);
+            let title = row.get_ref(3)?.as_str()?;
+            let name_ok = seen_names.insert(normalize_anime_group_key(title));
             if hash_ok && name_ok {
+                let mut rec = row_to_watch_session(row)?;
                 attach_session_metadata(&conn, &mut rec)?;
                 grouped.push(rec);
                 if grouped.len() >= 24 {
@@ -939,6 +945,16 @@ impl Database {
         Ok(())
     }
 
+    pub fn mined_summary(&self) -> Result<(usize, Option<String>)> {
+        let (count, latest) = self.conn.lock().query_row(
+            "SELECT count(*), (SELECT word FROM mined_words WHERE user_id = ?1 ORDER BY id DESC LIMIT 1)
+             FROM mined_words WHERE user_id = ?1",
+            [DEFAULT_USER_ID],
+            |row| Ok((row.get::<_, i64>(0)?, row.get(1)?)),
+        )?;
+        Ok((usize::try_from(count)?, latest))
+    }
+
     pub fn list_mined_words(
         &self,
         user_id: Option<&str>,
@@ -948,27 +964,13 @@ impl Database {
     ) -> Result<Vec<MinedWordRecord>> {
         let uid = user_id.unwrap_or(DEFAULT_USER_ID);
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
-            r#"
-            SELECT id, anime_key, anime_title, info_hash, file_id, file_name,
+        list_study_records(
+            &conn,
+            "SELECT id, anime_key, anime_title, info_hash, file_id, file_name,
                    episode_number, note_id, word, reading, sentence, timestamp_ms, created_at
-            FROM mined_words
-            WHERE user_id = ?1
-              AND (?2 IS NULL OR anime_key = ?2)
-              AND (?3 IS NULL OR info_hash = ?3)
-              AND (?4 IS NULL OR file_id = ?4)
-            ORDER BY id DESC
-            "#,
-        )?;
-        let rows = stmt.query_map(
-            params![uid, anime_key, info_hash, file_id.map(|f| f as i64)],
-            row_to_mined_word,
-        )?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+            FROM mined_words",
+            uid, anime_key, info_hash, file_id, row_to_mined_word,
+        )
     }
 
     pub fn delete_mined_word(&self, user_id: Option<&str>, id: i64) -> Result<bool> {
@@ -1059,28 +1061,14 @@ impl Database {
     ) -> Result<Vec<BookmarkedCueRecord>> {
         let uid = user_id.unwrap_or(DEFAULT_USER_ID);
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
-            r#"
-            SELECT id, anime_key, anime_title, info_hash, torrent_title,
+        list_study_records(
+            &conn,
+            "SELECT id, anime_key, anime_title, info_hash, torrent_title,
                    file_id, file_name, episode_number, start_ms, end_ms,
                    timestamp_ms, sentence, secondary_text, created_at
-            FROM bookmarked_cues
-            WHERE user_id = ?1
-              AND (?2 IS NULL OR anime_key = ?2)
-              AND (?3 IS NULL OR info_hash = ?3)
-              AND (?4 IS NULL OR file_id = ?4)
-            ORDER BY id DESC
-            "#,
-        )?;
-        let rows = stmt.query_map(
-            params![uid, anime_key, info_hash, file_id.map(|f| f as i64)],
-            row_to_bookmarked_cue,
-        )?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+            FROM bookmarked_cues",
+            uid, anime_key, info_hash, file_id, row_to_bookmarked_cue,
+        )
     }
 
     pub fn delete_bookmarked_cue(&self, user_id: Option<&str>, id: i64) -> Result<bool> {
@@ -1268,6 +1256,35 @@ fn queue_mined(
         params![destination, id, payload.to_string()],
     )?;
     Ok(true)
+}
+
+fn list_study_records<T>(
+    conn: &Connection,
+    select: &str,
+    user: &str,
+    anime_key: Option<&str>,
+    info_hash: Option<&str>,
+    file_id: Option<usize>,
+    decode: fn(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Vec<T>> {
+    let file_id = file_id.map(|id| id as i64);
+    let mut sql = format!("{select} WHERE user_id = ?");
+    let mut bindings: Vec<&dyn rusqlite::ToSql> = vec![&user];
+    if anime_key.is_some() {
+        sql.push_str(" AND anime_key = ?");
+        bindings.push(&anime_key);
+    }
+    if info_hash.is_some() {
+        sql.push_str(" AND info_hash = ?");
+        bindings.push(&info_hash);
+    }
+    if file_id.is_some() {
+        sql.push_str(" AND file_id = ?");
+        bindings.push(&file_id);
+    }
+    sql.push_str(" ORDER BY id DESC");
+    let mut stmt = conn.prepare_cached(&sql)?;
+    Ok(stmt.query_map(bindings.as_slice(), decode)?.collect::<rusqlite::Result<_>>()?)
 }
 
 fn row_to_favourite(row: &rusqlite::Row<'_>) -> rusqlite::Result<FavouriteRecord> {
@@ -1685,6 +1702,7 @@ mod tests {
     #[test]
     fn records_lists_and_deletes_mined_words() {
         let db = Database::open_in_memory().unwrap();
+        assert_eq!(db.mined_summary().unwrap(), (0, None));
         let rec1 = db
             .record_mined_word(
                 None,
@@ -1719,6 +1737,10 @@ mod tests {
                 None,
             )
             .unwrap();
+        assert_eq!(db.mined_summary().unwrap(), (2, Some("緊張".into())));
+        assert!(db.list_mined_words(None, Some("missing"), Some("hash1"), Some(0)).unwrap().is_empty());
+        assert!(db.list_mined_words(Some("other"), None, None, None).unwrap().is_empty());
+        assert_eq!(db.list_mined_words(None, None, None, Some(1)).unwrap()[0].id, rec2.id);
         assert_eq!(rec1.word, "練習");
         assert_eq!(rec2.episode_number, Some(2));
 

@@ -13,6 +13,12 @@ pub async fn list(State(state): State<AppState>) -> impl IntoResponse {
 }
 
 pub async fn releases(State(state): State<AppState>) -> Response {
+    {
+        let releases = state.releases.read();
+        if releases.is_empty() {
+            return Json(&*releases).into_response();
+        }
+    }
     let watched = match state.db.latest_watched_episodes() {
         Ok(watched) => watched,
         Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err),

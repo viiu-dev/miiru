@@ -138,6 +138,9 @@ impl EphemeralStorageInner {
     }
 
     fn touch_lru(lru: &mut VecDeque<u32>, piece_idx: u32) {
+        if lru.back() == Some(&piece_idx) {
+            return;
+        }
         if let Some(pos) = lru.iter().position(|&p| p == piece_idx) {
             lru.remove(pos);
         }
@@ -317,6 +320,15 @@ impl TorrentStorage for EphemeralStreamStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_piece_hits_preserve_eviction_order() {
+        let mut lru = VecDeque::from([3, 1, 4]);
+        for piece in [4, 4, 3, 3, 2, 2] {
+            EphemeralStorageInner::touch_lru(&mut lru, piece);
+        }
+        assert_eq!(lru, [1, 4, 3, 2]);
+    }
 
     #[test]
     fn uncached_read_returns_error() {

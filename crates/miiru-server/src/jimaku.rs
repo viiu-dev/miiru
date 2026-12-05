@@ -3,7 +3,8 @@ use std::{
     sync::Arc,
 };
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
+use bytes::Bytes;
 use miiru_shared::{
     is_archive_filename, is_subtitle_filename, natural_cmp, parse_episode_number,
     parse_season_number, rank_subtitle_archive_entries,
@@ -15,7 +16,7 @@ use tokio::sync::Mutex;
 #[derive(Clone)]
 pub struct JimakuClient {
     http: reqwest::Client,
-    zip_cache: Arc<Mutex<Vec<(String, Vec<u8>)>>>,
+    zip_cache: Arc<Mutex<Vec<(String, Bytes)>>>,
 }
 
 impl JimakuClient {
@@ -97,7 +98,7 @@ impl JimakuClient {
         cfg: &SubtitleProviderConfig,
         file_url: &str,
         use_cache: bool,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<Bytes> {
         if use_cache {
             let guard = self.zip_cache.lock().await;
             if let Some((_, bytes)) = guard.iter().find(|(u, _)| u == file_url) {
@@ -105,10 +106,12 @@ impl JimakuClient {
             }
         }
 
-        let mut req = self.http.get(file_url);
-        if file_url.starts_with("https://jimaku.cc")
-            && !cfg.jimaku_api_key.trim().is_empty()
-        {
+        let url = reqwest::Url::parse(file_url).context("invalid subtitle URL")?;
+        let send_key = url.scheme() == "https"
+            && url.host_str() == Some("jimaku.cc")
+            && url.port_or_known_default() == Some(443);
+        let mut req = self.http.get(url);
+        if send_key && !cfg.jimaku_api_key.trim().is_empty() {
             req = req.header(reqwest::header::AUTHORIZATION, cfg.jimaku_api_key.trim());
         }
 
@@ -122,7 +125,7 @@ impl JimakuClient {
             bail!("Failed downloading subtitle (HTTP {})", status.as_u16());
         }
 
-        let bytes = resp.bytes().await.context("reading subtitle bytes")?.to_vec();
+        let bytes = resp.bytes().await.context("reading subtitle bytes")?;
         if use_cache && bytes.len() <= 25 * 1024 * 1024 {
             let mut guard = self.zip_cache.lock().await;
             guard.retain(|(u, _)| u != file_url);
@@ -317,6 +320,23 @@ mod tests {
     use std::io::Write;
 
     use super::*;
+
+    #[tokio::test]
+    async fn cached_archive_reuses_the_download_buffer() {
+        let client = JimakuClient::new(reqwest::Client::new());
+        let bytes = Bytes::from(vec![1; 1024]);
+        let url = "https://jimaku.cc/subtitles.zip";
+        client
+            .zip_cache
+            .lock()
+            .await
+            .push((url.into(), bytes.clone()));
+        let cached = client
+            .fetch_file_bytes(&Default::default(), url, true)
+            .await
+            .unwrap();
+        assert_eq!(cached.as_ptr(), bytes.as_ptr());
+    }
 
     #[test]
     fn lists_and_extracts_matching_season_episode_from_zip_pack() {

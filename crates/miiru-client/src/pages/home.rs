@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use aikyatchi::{
     Badge, Button, ButtonSize, ButtonType, ButtonVariant, EmptyState, Field, LoadingSpinner,
@@ -59,6 +59,18 @@ pub fn format_duration_sec(sec: f64) -> String {
     }
 }
 
+fn counts_by_title<'a>(keys: impl Iterator<Item = &'a str>) -> HashMap<String, usize> {
+    let mut counts = HashMap::<String, usize>::new();
+    for key in keys {
+        if let Some(count) = counts.get_mut(key) {
+            *count += 1;
+        } else {
+            counts.insert(key.to_owned(), 1);
+        }
+    }
+    counts
+}
+
 fn recent_session(updated_at: &str, now_minute: i64) -> bool {
     let timestamp = chrono::NaiveDateTime::parse_from_str(updated_at, "%Y-%m-%d %H:%M:%S%.f")
         .map(|date| date.and_utc().timestamp())
@@ -101,6 +113,15 @@ pub fn HomePage(
 
     let current_minute = || (js_sys::Date::now() / 60_000.0) as i64;
     let shelf_minute = RwSignal::new(current_minute());
+    let favourite_keys = Memo::new(move |_| favourites.with(|items| {
+        items.iter().map(|item| item.anime_key.clone()).collect::<HashSet<_>>()
+    }));
+    let mined_counts = Memo::new(move |_| mined_words.with(|items| {
+        counts_by_title(items.iter().map(|word| word.anime_key.as_str()))
+    }));
+    let bookmark_counts = Memo::new(move |_| bookmarks.with(|items| {
+        counts_by_title(items.iter().map(|bookmark| bookmark.anime_key.as_str()))
+    }));
     let favourite_query = RwSignal::new(String::new());
 
     Effect::new(move |_| {
@@ -161,7 +182,11 @@ pub fn HomePage(
             items
                 .iter()
                 .filter(|item| {
-                    let name = item.title.to_lowercase();
+                    let name = if resolution.is_empty() && terms.is_empty() {
+                        String::new()
+                    } else {
+                        item.title.to_lowercase()
+                    };
                     (resolution.is_empty()
                         || name.contains(&resolution)
                         || (resolution == "2160p" && name.contains("4k")))
@@ -644,7 +669,7 @@ pub fn HomePage(
                                     size_formatted: None,
                                 };
                                 let is_fav = Signal::derive(move || {
-                                    favourites.with(|list| list.iter().any(|f| f.anime_key == fav_key))
+                                    favourite_keys.with(|keys| keys.contains(&fav_key))
                                 });
                                 let ep_label = parse_episode_number(&s.file_name)
                                     .map(|ep| format!("Episode {ep}"))
@@ -731,7 +756,7 @@ pub fn HomePage(
                                                     <IconBookOpen size=13 />
                                                     <span>{move || {
                                                         let mk = &mined_key;
-                                                        mined_words.with(|list| list.iter().filter(|w| w.anime_key == *mk).count())
+                                                        mined_counts.with(|counts| counts.get(mk).copied().unwrap_or(0))
                                                     }}</span>
                                                 </Button>
                                                 <Button
@@ -749,7 +774,7 @@ pub fn HomePage(
                                                     <IconBookmark size=13 filled=Signal::derive(|| true) />
                                                     <span>{move || {
                                                         let bk = &bm_key;
-                                                        bookmarks.with(|list| list.iter().filter(|b| b.anime_key == *bk).count())
+                                                        bookmark_counts.with(|counts| counts.get(bk).copied().unwrap_or(0))
                                                     }}</span>
                                                 </Button>
                                                 <Button
@@ -1043,7 +1068,7 @@ pub fn HomePage(
                             title="Results"
                         >
                             {move || {
-                                if searching.get() && results.get().is_empty() {
+                                if searching.get() && results.with(Vec::is_empty) {
                                     return view! {
                                         <LoadingSpinner label="Searching enabled trackers…" />
                                     }.into_any();
@@ -1081,7 +1106,7 @@ pub fn HomePage(
                                                     .unwrap_or_else(|| "-".to_string());
                                                 let item_key = normalize_anime_group_key(&item.title);
                                                 let is_item_fav = Signal::derive(move || {
-                                                    favourites.with(|list| list.iter().any(|f| f.anime_key == item_key))
+                                                    favourite_keys.with(|keys| keys.contains(&item_key))
                                                 });
                                                 let fav_req = UpsertFavouriteRequest {
                                                     torrent_title: item.title.clone(),
@@ -1237,7 +1262,7 @@ pub fn HomePage(
                         {render_session_and_rooms_section(false)}
                     </Show>
 
-                    <Show when=move || !favourites.get().is_empty()>
+                    <Show when=move || !favourites.with(Vec::is_empty)>
                         <Section
                             class="miiru-shelf"
                         >
@@ -1377,7 +1402,7 @@ pub fn HomePage(
                                                             <IconBookOpen size=13 />
                                                             <span>{move || {
                                                                 let mk = &fav_mined_key;
-                                                                mined_words.with(|list| list.iter().filter(|w| w.anime_key == *mk).count())
+                                                                mined_counts.with(|counts| counts.get(mk).copied().unwrap_or(0))
                                                             }}</span>
                                                         </Button>
                                                         <Button
@@ -1395,7 +1420,7 @@ pub fn HomePage(
                                                             <IconBookmark size=13 filled=Signal::derive(|| true) />
                                                             <span>{move || {
                                                                 let bk = &fav_bm_key;
-                                                                bookmarks.with(|list| list.iter().filter(|b| b.anime_key == *bk).count())
+                                                                bookmark_counts.with(|counts| counts.get(bk).copied().unwrap_or(0))
                                                             }}</span>
                                                         </Button>
                                                         <Button
@@ -1907,5 +1932,47 @@ pub fn HomePage(
                 })
             }}
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::counts_by_title;
+    use std::{hint::black_box, time::Instant};
+
+    #[test]
+    #[ignore = "release-mode title badge benchmark"]
+    fn library_badge_counts() {
+        let titles: Vec<_> = (0..1000).map(|i| format!("title-{i}")).collect();
+        let words: Vec<_> = (0..100_000).map(|i| titles[i % titles.len()].clone()).collect();
+        fn measure(mut count: impl FnMut() -> Vec<usize>) -> (std::time::Duration, Vec<usize>) {
+            let mut times = Vec::new();
+            let mut result = Vec::new();
+            for _ in 0..5 {
+                let start = Instant::now();
+                result = black_box(count());
+                times.push(start.elapsed());
+            }
+            times.sort_unstable();
+            (times[2], result)
+        }
+
+        for visible in [24, 1000] {
+            let keys = &titles[..visible];
+            let read_counts = |counts: &std::collections::HashMap<String, usize>| {
+                keys.iter().map(|key| counts[key]).collect::<Vec<_>>()
+            };
+            let (before, expected) = measure(|| {
+                keys.iter().map(|key| black_box(&words).iter().filter(|word| *word == key).count()).collect()
+            });
+            let (cold, actual) = measure(|| {
+                read_counts(&counts_by_title(black_box(&words).iter().map(String::as_str)))
+            });
+            let existing = counts_by_title(words.iter().map(String::as_str));
+            let (warm, cached) = measure(|| read_counts(black_box(&existing)));
+            assert_eq!(actual, expected);
+            assert_eq!(cached, expected);
+            println!("{visible} visible titles: {before:?} -> {cold:?} (rebuild), {warm:?} (reuse)");
+        }
     }
 }
