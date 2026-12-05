@@ -30,7 +30,7 @@ use jimaku::JimakuClient;
 use miiru_shared::{
     clean_anime_title, extract_anime_title_candidates, normalize_anime_group_key,
     mining::{MiningCaptureRequest, MiningCatalogRequest, MiningStealRequest},
-    AppSettings, CreateBookmarkRequest, FlareSolverrConfig, PlaybackHeartbeat, StartStreamRequest,
+    AppSettings, CreateBookmarkRequest, FlareSolverrConfig, PlaybackHeartbeatRequest, StartStreamRequest,
     UpsertFavouriteRequest,
 };
 use serde::{Deserialize, Serialize};
@@ -806,7 +806,7 @@ async fn stream_embedded_subs(
 
 async fn post_playback_heartbeat(
     State(state): State<AppState>,
-    Json(hb): Json<PlaybackHeartbeat>,
+    Json(PlaybackHeartbeatRequest { heartbeat: hb, subtitle_sync }): Json<PlaybackHeartbeatRequest>,
 ) -> Response {
     let display = clean_anime_title(&hb.torrent_title);
     let title = if display.is_empty() {
@@ -818,13 +818,14 @@ async fn post_playback_heartbeat(
     state
         .discord
         .set_watching_state(Some(title), episode_num, !hb.is_playing);
-    match state.db.upsert_playback_heartbeat(&hb) {
-        Ok(rec) => {
+    match state.db.save_playback_heartbeat(&hb, subtitle_sync.as_ref()) {
+        Ok(Some(rec)) => {
             state
                 .stats_cache
                 .mark_stale_if_fresh(stats_cache::NS_SHINCHOKU, None);
             Json(rec).into_response()
         }
+        Ok(None) => json_error(StatusCode::CONFLICT, "Subtitle sync required"),
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }

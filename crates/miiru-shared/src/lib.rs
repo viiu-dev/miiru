@@ -632,6 +632,21 @@ pub struct PlaybackHeartbeat {
     pub secondary_subtitle_offset_ms: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlaybackHeartbeatRequest {
+    #[serde(flatten)]
+    pub heartbeat: PlaybackHeartbeat,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle_sync: Option<PlaybackSubtitleSync>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "mode", content = "revision", rename_all = "snake_case")]
+pub enum PlaybackSubtitleSync {
+    Full(String),
+    Reuse(String),
+}
+
 /// Persisted record of a client playback session stored in SQLite.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WatchSessionRecord {

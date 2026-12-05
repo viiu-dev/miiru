@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use miiru_shared::{
     clean_anime_title, default_trackers, normalize_anime_group_key, subtitles::SubtitleTrack,
     AppSettings, BookmarkedCueRecord, CreateBookmarkRequest, FavouriteRecord, MinedWordRecord,
-    PlaybackHeartbeat, TrackerConfig, UpsertFavouriteRequest, WatchSessionRecord,
+    PlaybackHeartbeat, PlaybackSubtitleSync, TrackerConfig, UpsertFavouriteRequest, WatchSessionRecord,
     shinchoku::ShinchokuConfig,
 };
 use parking_lot::Mutex;
@@ -207,6 +207,7 @@ impl Database {
 
         // Idempotent schema migrations for existing miiru.db files
         for stmt in [
+            "ALTER TABLE watch_sessions ADD COLUMN subtitle_revision TEXT",
             "ALTER TABLE watch_sessions ADD COLUMN subtitle_track_json TEXT",
             "ALTER TABLE watch_sessions ADD COLUMN subtitle_offset_ms INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE watch_sessions ADD COLUMN secondary_subtitle_track TEXT",
@@ -337,85 +338,124 @@ impl Database {
         Ok(settings)
     }
 
+    #[cfg(test)]
     pub fn upsert_playback_heartbeat(&self, hb: &PlaybackHeartbeat) -> Result<WatchSessionRecord> {
+        self.save_playback_heartbeat(hb, None)?
+            .context("legacy playback heartbeat always writes a session")
+    }
+
+    pub fn save_playback_heartbeat(
+        &self,
+        hb: &PlaybackHeartbeat,
+        sync: Option<&PlaybackSubtitleSync>,
+    ) -> Result<Option<WatchSessionRecord>> {
         let uid = hb.user_id.as_deref().unwrap_or(DEFAULT_USER_ID);
-        let subtitle_track_json = hb
-            .subtitle_track_data
-            .as_ref()
-            .and_then(|t| serde_json::to_string(t).ok());
-        let secondary_subtitle_track_json = hb
-            .secondary_subtitle_track_data
-            .as_ref()
-            .and_then(|t| serde_json::to_string(t).ok());
         let conn = self.conn.lock();
-        conn.execute(
-            "INSERT OR IGNORE INTO users (id, display_name) VALUES (?1, ?2)",
-            params![uid, uid],
-        )?;
-        conn.execute(
-            r#"
-            INSERT INTO watch_sessions (
-                user_id, info_hash, torrent_title, file_id, file_name,
-                magnet_or_url, position_sec, duration_sec, playback_rate,
-                is_playing, subtitle_track, subtitle_track_json, subtitle_offset_ms,
-                secondary_subtitle_track, secondary_subtitle_track_json, secondary_subtitle_offset_ms,
-                updated_at
-            )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, strftime('%Y-%m-%d %H:%M:%f', 'now'))
-            ON CONFLICT(user_id, info_hash, file_id) DO UPDATE SET
-                torrent_title = excluded.torrent_title,
-                file_name = excluded.file_name,
-                magnet_or_url = excluded.magnet_or_url,
-                position_sec = excluded.position_sec,
-                duration_sec = CASE
-                    WHEN excluded.duration_sec > 0 THEN excluded.duration_sec
-                    ELSE watch_sessions.duration_sec
-                END,
-                playback_rate = excluded.playback_rate,
-                is_playing = excluded.is_playing,
-                subtitle_track = COALESCE(excluded.subtitle_track, watch_sessions.subtitle_track),
-                subtitle_track_json = COALESCE(excluded.subtitle_track_json, watch_sessions.subtitle_track_json),
-                subtitle_offset_ms = excluded.subtitle_offset_ms,
-                secondary_subtitle_track = excluded.secondary_subtitle_track,
-                secondary_subtitle_track_json = excluded.secondary_subtitle_track_json,
-                secondary_subtitle_offset_ms = excluded.secondary_subtitle_offset_ms,
-                updated_at = strftime('%Y-%m-%d %H:%M:%f', 'now')
-            "#,
-            params![
-                uid,
-                hb.info_hash,
-                hb.torrent_title,
-                hb.file_id as i64,
-                hb.file_name,
-                hb.magnet_or_url,
-                hb.position_sec,
-                hb.duration_sec,
-                hb.playback_rate,
-                if hb.is_playing { 1i64 } else { 0i64 },
-                hb.subtitle_track,
-                subtitle_track_json,
-                hb.subtitle_offset_ms,
-                hb.secondary_subtitle_track,
-                secondary_subtitle_track_json,
-                hb.secondary_subtitle_offset_ms,
-            ],
-        )?;
+        let reuse = matches!(sync, Some(PlaybackSubtitleSync::Reuse(_)));
+        if let Some(PlaybackSubtitleSync::Reuse(revision)) = sync {
+            let updated = conn.execute(
+                "UPDATE watch_sessions SET torrent_title = ?5, file_name = ?6,
+                    magnet_or_url = ?7, position_sec = ?8,
+                    duration_sec = CASE WHEN ?9 > 0 THEN ?9 ELSE duration_sec END,
+                    playback_rate = ?10, is_playing = ?11, subtitle_offset_ms = ?12,
+                    secondary_subtitle_offset_ms = ?13,
+                    updated_at = strftime('%Y-%m-%d %H:%M:%f', 'now')
+                 WHERE user_id = ?1 AND info_hash = ?2 AND file_id = ?3 AND subtitle_revision = ?4",
+                params![
+                    uid, hb.info_hash, hb.file_id as i64, revision, hb.torrent_title,
+                    hb.file_name, hb.magnet_or_url, hb.position_sec, hb.duration_sec,
+                    hb.playback_rate, i64::from(hb.is_playing), hb.subtitle_offset_ms,
+                    hb.secondary_subtitle_offset_ms,
+                ],
+            )?;
+            if updated == 0 {
+                return Ok(None);
+            }
+        } else {
+            let revision = match sync {
+                Some(PlaybackSubtitleSync::Full(revision)) => Some(revision.as_str()),
+                _ => None,
+            };
+            let subtitle_track_json = hb
+                .subtitle_track_data
+                .as_ref()
+                .and_then(|t| serde_json::to_string(t).ok());
+            let secondary_subtitle_track_json = hb
+                .secondary_subtitle_track_data
+                .as_ref()
+                .and_then(|t| serde_json::to_string(t).ok());
+            conn.execute(
+                "INSERT OR IGNORE INTO users (id, display_name) VALUES (?1, ?2)",
+                params![uid, uid],
+            )?;
+            conn.execute(
+                r#"
+                INSERT INTO watch_sessions (
+                    user_id, info_hash, torrent_title, file_id, file_name,
+                    magnet_or_url, position_sec, duration_sec, playback_rate,
+                    is_playing, subtitle_track, subtitle_track_json, subtitle_offset_ms,
+                    secondary_subtitle_track, secondary_subtitle_track_json, secondary_subtitle_offset_ms,
+                    subtitle_revision, updated_at
+                )
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, strftime('%Y-%m-%d %H:%M:%f', 'now'))
+                ON CONFLICT(user_id, info_hash, file_id) DO UPDATE SET
+                    torrent_title = excluded.torrent_title,
+                    file_name = excluded.file_name,
+                    magnet_or_url = excluded.magnet_or_url,
+                    position_sec = excluded.position_sec,
+                    duration_sec = CASE
+                        WHEN excluded.duration_sec > 0 THEN excluded.duration_sec
+                        ELSE watch_sessions.duration_sec
+                    END,
+                    playback_rate = excluded.playback_rate,
+                    is_playing = excluded.is_playing,
+                    subtitle_track = COALESCE(excluded.subtitle_track, watch_sessions.subtitle_track),
+                    subtitle_track_json = COALESCE(excluded.subtitle_track_json, watch_sessions.subtitle_track_json),
+                    subtitle_offset_ms = excluded.subtitle_offset_ms,
+                    secondary_subtitle_track = excluded.secondary_subtitle_track,
+                    secondary_subtitle_track_json = excluded.secondary_subtitle_track_json,
+                    secondary_subtitle_offset_ms = excluded.secondary_subtitle_offset_ms,
+                    subtitle_revision = excluded.subtitle_revision,
+                    updated_at = strftime('%Y-%m-%d %H:%M:%f', 'now')
+                "#,
+                params![
+                    uid,
+                    hb.info_hash,
+                    hb.torrent_title,
+                    hb.file_id as i64,
+                    hb.file_name,
+                    hb.magnet_or_url,
+                    hb.position_sec,
+                    hb.duration_sec,
+                    hb.playback_rate,
+                    if hb.is_playing { 1i64 } else { 0i64 },
+                    hb.subtitle_track,
+                    subtitle_track_json,
+                    hb.subtitle_offset_ms,
+                    hb.secondary_subtitle_track,
+                    secondary_subtitle_track_json,
+                    hb.secondary_subtitle_offset_ms,
+                    revision,
+                ],
+            )?;
+
+        }
 
         let mut rec = conn.query_row(
             r#"
             SELECT id, user_id, info_hash, torrent_title, file_id, file_name,
                    magnet_or_url, position_sec, duration_sec, playback_rate,
-                   is_playing, subtitle_track, subtitle_track_json, subtitle_offset_ms,
-                   secondary_subtitle_track, secondary_subtitle_track_json, secondary_subtitle_offset_ms,
+                   is_playing, subtitle_track, CASE WHEN ?4 THEN NULL ELSE subtitle_track_json END, subtitle_offset_ms,
+                   secondary_subtitle_track, CASE WHEN ?4 THEN NULL ELSE secondary_subtitle_track_json END, secondary_subtitle_offset_ms,
                    updated_at
             FROM watch_sessions
             WHERE user_id = ?1 AND info_hash = ?2 AND file_id = ?3
             "#,
-            params![uid, hb.info_hash, hb.file_id as i64],
+            params![uid, hb.info_hash, hb.file_id as i64, reuse],
             row_to_watch_session,
         )?;
         attach_session_metadata(&conn, &mut rec)?;
-        Ok(rec)
+        Ok(Some(rec))
     }
 
     pub fn get_watch_session(
@@ -1497,6 +1537,60 @@ mod tests {
         assert!(!reloaded.general.auto_fetch_subtitles);
         assert!(reloaded.general.pitch_black_video_borders);
         assert!(reloaded.trackers.iter().any(|t| t.id == "custom-feed"));
+    }
+
+    #[test]
+    fn heartbeat_revision_preserves_tracks_and_requires_resync_after_legacy_write() {
+        let db = Database::open_in_memory().unwrap();
+        let track = miiru_shared::subtitles::parse_subtitle_content(
+            "fixture", "日本語", Some("ja".into()), "fixture.srt",
+            "1\n00:00:01,000 --> 00:00:02,000\n日本語\n", false,
+        );
+        let mut hb = PlaybackHeartbeat {
+            user_id: None, torrent_id: 1, info_hash: "hash".into(), torrent_title: "Title".into(),
+            file_id: 0, file_name: "Episode".into(), magnet_or_url: "local".into(),
+            position_sec: 1.0, duration_sec: 2.0, playback_rate: 1.0, is_playing: true,
+            subtitle_track: Some(track.label.clone()), subtitle_track_data: Some(track.clone()),
+            subtitle_offset_ms: 0,
+            secondary_subtitle_track: Some(track.label.clone()),
+            secondary_subtitle_track_data: Some(track.clone()), secondary_subtitle_offset_ms: 0,
+        };
+        let full = PlaybackSubtitleSync::Full("first".into());
+        let delta = PlaybackSubtitleSync::Reuse("first".into());
+        assert!(db.save_playback_heartbeat(&hb, Some(&delta)).unwrap().is_none());
+        let first = db.save_playback_heartbeat(&hb, Some(&full)).unwrap().unwrap();
+        assert_eq!(first.subtitle_track_data.as_ref(), Some(&track));
+        hb.subtitle_track_data = None;
+        hb.secondary_subtitle_track_data = None;
+        hb.subtitle_track = None;
+        hb.secondary_subtitle_track = None;
+        hb.position_sec = 1.5;
+        hb.duration_sec = 0.0;
+        hb.playback_rate = 1.25;
+        hb.is_playing = false;
+        hb.subtitle_offset_ms = -500;
+        hb.secondary_subtitle_offset_ms = 250;
+        let result = db.save_playback_heartbeat(&hb, Some(&delta)).unwrap().unwrap();
+        assert_eq!(result.id, first.id);
+        assert!(result.subtitle_track_data.is_none() && result.secondary_subtitle_track_data.is_none());
+        let read = db.get_watch_session(None, "hash", 0).unwrap().unwrap();
+        assert_eq!(read.subtitle_track_data.as_ref(), Some(&track));
+        assert_eq!(read.secondary_subtitle_track_data.as_ref(), Some(&track));
+        assert_eq!((read.position_sec, read.duration_sec, read.playback_rate, read.is_playing), (1.5, 2.0, 1.25, false));
+        assert_eq!((read.subtitle_offset_ms, read.secondary_subtitle_offset_ms), (-500, 250));
+
+        db.upsert_playback_heartbeat(&hb).unwrap();
+        hb.position_sec = 0.25;
+        assert!(db.save_playback_heartbeat(&hb, Some(&delta)).unwrap().is_none());
+        assert_eq!(db.get_watch_session(None, "hash", 0).unwrap().unwrap().position_sec, 1.5);
+
+        hb.subtitle_track = Some(track.label.clone());
+        hb.subtitle_track_data = Some(track.clone());
+        let next = PlaybackSubtitleSync::Full("next".into());
+        let result = db.save_playback_heartbeat(&hb, Some(&next)).unwrap().unwrap();
+        assert_eq!(result.subtitle_track_data, Some(track));
+        assert!(result.secondary_subtitle_track_data.is_none());
+        assert!(db.save_playback_heartbeat(&hb, Some(&delta)).unwrap().is_none());
     }
 
     #[test]

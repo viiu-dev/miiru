@@ -9,7 +9,7 @@ use miiru_shared::{
     CreateWatchTogetherRoomResponse, CreateBookmarkRequest, DiscordStatusResponse,
     EmbeddedSubtitlesResponse, FavouriteRecord, FlareSolverrConfig, FlareSolverrManageStatus,
     FlareSolverrTestResponse, JimakuEntry, JimakuFile, JimakuTestResponse,
-    JoinWatchTogetherRoomRequest, JoinWatchTogetherRoomResponse, MinedWordRecord, PlaybackHeartbeat,
+    JoinWatchTogetherRoomRequest, JoinWatchTogetherRoomResponse, MinedWordRecord, PlaybackHeartbeatRequest,
     ShareMinedWordRequest, SharedMinedWordEvent, StartStreamRequest, SubtitleArchiveEntry,
     SyncWatchTogetherRoomRequest, SyncWatchTogetherRoomResponse, TorrentSearchResponse,
     UpsertFavouriteRequest, WatchSessionRecord,
@@ -100,14 +100,19 @@ pub async fn stop_stream(torrent_id: usize) -> Result<(), String> {
     Ok(())
 }
 
-pub async fn send_playback_heartbeat(hb: &PlaybackHeartbeat) -> Result<WatchSessionRecord, String> {
+pub async fn send_playback_heartbeat(
+    hb: &PlaybackHeartbeatRequest,
+) -> Result<Option<WatchSessionRecord>, String> {
     let resp = Request::post("/api/playback/heartbeat")
         .json(hb)
         .map_err(|e| format!("Serialize error: {e}"))?
         .send()
         .await
         .map_err(|e| format!("Network error: {e}"))?;
-    parse_json_response(resp).await
+    if resp.status() == 409 {
+        return Ok(None);
+    }
+    parse_json_response(resp).await.map(Some)
 }
 
 pub async fn fetch_watch_sessions() -> Result<Vec<WatchSessionRecord>, String> {

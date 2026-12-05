@@ -210,6 +210,9 @@ pub fn HomePage(
 
     // Deduplicate recent sessions by title group, keeping the most recently watched episode.
     let grouped_sessions = Memo::new(move |_| {
+        if !is_active.get() {
+            return Vec::new();
+        }
         let raw = sessions.get();
         let mut seen_hashes = HashSet::new();
         let mut seen_names = HashSet::new();
@@ -1300,9 +1303,12 @@ pub fn HomePage(
                                         let fav_page = fav.page_url.clone();
                                         let fav_size = fav.size_formatted.clone();
                                         let matched_session = Memo::new(move |_| {
-                                            sessions.get().into_iter().find(|s| {
+                                            if !is_active.get() {
+                                                return None;
+                                            }
+                                            sessions.with(|list| list.iter().find(|s| {
                                                 normalize_anime_group_key(&s.torrent_title) == fav_key
-                                            })
+                                            }).cloned())
                                         });
 
                                         view! {

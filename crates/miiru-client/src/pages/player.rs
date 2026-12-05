@@ -2,11 +2,13 @@ mod analysis;
 pub(crate) mod audio;
 pub mod controls_config;
 mod downloads;
+mod heartbeat;
 mod notice;
 mod observation;
 mod preview;
 mod session;
 mod telemetry;
+mod transcript;
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -21,7 +23,7 @@ use leptos::{html, prelude::*};
 use miiru_shared::{
     AppSettings, AutoPauseCueState, BookmarkedCueRecord, CreateWatchTogetherRoomRequest,
     CreateBookmarkRequest, EmbeddedSubtitleInfo, FavouriteRecord, JimakuEntry, JimakuFile,
-    JoinWatchTogetherRoomRequest, MinedWordRecord, PlaybackHeartbeat, ShareMinedWordRequest,
+    JoinWatchTogetherRoomRequest, MinedWordRecord, PlaybackHeartbeat, PlaybackHeartbeatRequest, PlaybackSubtitleSync, ShareMinedWordRequest,
     SubtitleArchiveEntry, SyncWatchTogetherRoomRequest, UpsertFavouriteRequest, WatchSessionRecord,
     WatchTogetherParticipant, active_secondary_cues_for_time, binds::Action, clean_anime_title,
     compute_auto_playback_rate,
@@ -50,7 +52,7 @@ use aikyatchi::{
     MediaPlayer, Notice as AkNotice, PickerItem, PlayerActionButton, PlayerActionPill,
     PlayerActionState,
     PlayerControlBar, PlayerControlButton, PlayerControlPriority, PlayerControlSeparator,
-    PlayerCueAction, PlayerCueItem, PlayerCueSidebar, PlayerFeedback, PlayerFeedbackEvent,
+    PlayerFeedback, PlayerFeedbackEvent,
     PlayerFeedbackState, PlayerLayout, PlayerNotification, PlayerNotificationState,
     PlayerNotificationStatus, PlayerSettingAction, PlayerSettingToggle, PlayerSettingsPopover,
     PlayerTimeDisplay, PlayerTimeline, PlayerVolumeControl, Section, SegmentedPicker,
@@ -61,7 +63,7 @@ use crate::{
     icons::{
         IconBookOpen, IconBookmark, IconCaptions, IconChevronLeft,
         IconChevronRight, IconEye, IconEyeOff, IconHeart, IconLanguages, IconList, IconLock,
-        IconMaximize, IconMinimize, IconPause, IconPictureInPicture, IconPlay, IconRefreshCw,
+        IconMaximize, IconMinimize, IconPause, IconPictureInPicture, IconPlay,
         IconRepeat, IconRotateCcw, IconSkipBack, IconSkipForward, IconSparkles, IconSquare,
         IconStepForward, IconTrash2, IconUsers,
     },
@@ -335,7 +337,6 @@ pub fn PlayerPage(
 ) -> impl IntoView {
     let _stage_ref = NodeRef::<html::Div>::new();
     let video_ref = NodeRef::<html::Video>::new();
-    let cue_list_ref = NodeRef::<html::Div>::new();
 
     let initial = launch.get_untracked();
     let stream_info = RwSignal::new(initial.as_ref().map(|l| l.stream.clone()));
@@ -722,7 +723,18 @@ pub fn PlayerPage(
         let _ = bump_cb.try_run(());
     };
 
+    let track_version = Memo::new(move |previous: Option<&u64>| {
+        subtitle_track.track();
+        secondary_subtitle_track.track();
+        previous.map_or(0, |version| version.wrapping_add(1))
+    });
+    let last_launch_track_version = RwSignal::new(None);
     let sync_launch_tracks = move || {
+        let version = track_version.try_get_untracked();
+        if version.is_none() || last_launch_track_version.try_get_untracked() == Some(version) {
+            return;
+        }
+        last_launch_track_version.try_set(version);
         launch.try_update_untracked(|slot| {
             if let Some(state) = slot {
                 if let Some(track) = subtitle_track.try_get_untracked() {
@@ -912,44 +924,22 @@ pub fn PlayerPage(
         })
     });
 
-    // Latest cue index matching playback time so the transcript sidebar scrolls with the video
-    let follow_cue_index = Memo::new(move |_| -> Option<usize> {
+    let transcript_position = Memo::new(move |_| {
+        if !show_transcript.get() {
+            return None;
+        }
         subtitle_track.with(|track| {
             let cues = &track.as_ref()?.cues;
-            match u64::try_from(primary_time()) {
-                Ok(time) => primary_lookup.get().follow(cues, time),
-                Err(_) => cues.first().map(|cue| cue.index),
+            let Ok(time) = u64::try_from(primary_time()) else {
+                return (!cues.is_empty()).then_some(0);
+            };
+            let index = primary_lookup.get().follow(cues, time)?;
+            if cues.get(index).is_some_and(|cue| cue.index == index) {
+                Some(index)
+            } else {
+                cues.iter().position(|cue| cue.index == index)
             }
         })
-    });
-
-    // Auto-scroll the cue container inside itself without jumping the outer page
-    Effect::new(move |_| {
-        if !show_transcript.get() {
-            return;
-        }
-        let Some(cue_idx) = follow_cue_index.get() else {
-            return;
-        };
-        let Some(container_el) = cue_list_ref.get() else {
-            return;
-        };
-        let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
-            return;
-        };
-        let Some(cue_el) = doc.get_element_by_id(&format!("miiru-cue-{cue_idx}")) else {
-            return;
-        };
-        let Ok(container_html) = container_el.clone().dyn_into::<HtmlElement>() else {
-            return;
-        };
-        let Ok(cue_html) = cue_el.dyn_into::<HtmlElement>() else {
-            return;
-        };
-        let rel_top = cue_html.offset_top() - container_html.offset_top();
-        let center_offset = (container_html.client_height() / 2) - (cue_html.client_height() / 2);
-        let desired_scroll = (rel_top - center_offset).max(0);
-        container_el.set_scroll_top(desired_scroll);
     });
 
     // Chapter times already use the video clock. Subtitle-derived ranges need the subtitle offset.
@@ -1220,33 +1210,43 @@ pub fn PlayerPage(
         }
     });
 
+    let subtitle_revision = Memo::new(move |_| {
+        track_version.track();
+        let mut bytes = [0; 16];
+        window().crypto().ok()?.get_random_values_with_u8_array(&mut bytes).ok()?;
+        Some(format!("{:032x}", u128::from_be_bytes(bytes)))
+    });
     let send_heartbeat_now = move || {
         sync_launch_snapshot();
-        let Some(Some(info)) = stream_info.try_get_untracked() else {
-            return;
-        };
         let Some(fid) = selected_file_id.try_get_untracked() else {
             return;
         };
-        let fname = info
-            .files
-            .iter()
-            .find(|f| f.file_id == fid)
-            .map(|f| f.name.clone())
-            .unwrap_or_else(|| info.name.clone());
-        let Some(sub_data) = subtitle_track.try_get_untracked() else {
+        let Some((torrent_id, info_hash, title, file_name)) = stream_info.try_with_untracked(|info| {
+            let info = info.as_ref()?;
+            let name = info.files.iter().find(|f| f.file_id == fid).map_or(&info.name, |f| &f.name);
+            Some((info.torrent_id, info.info_hash.clone(), info.name.clone(), name.clone()))
+        }).flatten() else {
             return;
         };
-        let sec_sub_data = secondary_subtitle_track
-            .try_get_untracked()
-            .unwrap_or(None);
+        let subtitle_sync = subtitle_revision.try_get_untracked().flatten().map(|revision| {
+            if heartbeat::can_reuse(&info_hash, fid, &revision) {
+                PlaybackSubtitleSync::Reuse(revision)
+            } else {
+                PlaybackSubtitleSync::Full(revision)
+            }
+        });
+        let (sub_data, sec_sub_data) = if matches!(subtitle_sync, Some(PlaybackSubtitleSync::Reuse(_))) {
+            (None, None)
+        } else {
+            (subtitle_track.try_get_untracked().flatten(), secondary_subtitle_track.try_get_untracked().flatten())
+        };
         let hb = PlaybackHeartbeat {
             user_id: None,
-            torrent_id: info.torrent_id,
-            info_hash: info.info_hash,
-            torrent_title: info.name,
+            torrent_id,
+            info_hash,
+            torrent_title: title,
             file_id: fid,
-            file_name: fname,
+            file_name,
             magnet_or_url: magnet_or_url.try_get_untracked().unwrap_or_default(),
             position_sec: current_time.try_get_untracked().unwrap_or(0.0),
             duration_sec: duration.try_get_untracked().unwrap_or(0.0),
@@ -1261,14 +1261,7 @@ pub fn PlayerPage(
                 .try_get_untracked()
                 .unwrap_or(0),
         };
-        leptos::task::spawn_local(async move {
-            if let Ok(saved) = api::send_playback_heartbeat(&hb).await {
-                sessions.try_update(|list| {
-                    list.retain(|s| s.id != saved.id);
-                    list.insert(0, saved);
-                });
-            }
-        });
+        heartbeat::enqueue(PlaybackHeartbeatRequest { heartbeat: hb, subtitle_sync }, sessions);
     };
 
     // Keep launch snapshot updated and clear hovered/recent cues whenever subtitle track changes
@@ -3154,6 +3147,13 @@ pub fn PlayerPage(
         let toggle_autopause_key = toggle_auto_pause_at_cue_end.clone();
         let bookmark_key = bookmark_current_cue.clone();
         Callback::new(move |ev: web_sys::KeyboardEvent| {
+            if matches!(ev.key().as_str(), "ArrowUp" | "ArrowDown" | "Escape" | "Home" | "End")
+                && ev.target()
+                    .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
+                    .is_some_and(|target| target.closest(".miiru-transcript").ok().flatten().is_some())
+            {
+                return;
+            }
             if shortcuts_enabled.try_get_untracked() != Some(true) {
                 return;
             }
@@ -3712,58 +3712,6 @@ pub fn PlayerPage(
         })
     });
 
-    let transcript_initialized = Memo::new(move |opened: Option<&bool>| {
-        opened.copied().unwrap_or(false) || show_transcript.get()
-    });
-    let cue_sidebar_items = Memo::new(move |_| {
-        if !transcript_initialized.get() {
-            return Vec::new();
-        }
-        let offset = subtitle_offset_ms.get();
-        subtitle_track.with(|track| {
-            track
-                .as_ref()
-                .map(|t| {
-                    t.cues
-                        .iter()
-                        .map(|cue| {
-                            let start_sec = cue_media_time(cue.start_ms, offset) as f64 / 1000.0;
-                            let end_sec = cue_media_time(cue.end_ms, offset) as f64 / 1000.0;
-                            let mut item = PlayerCueItem::new(
-                                cue.index.to_string(),
-                                start_sec,
-                                cue.text.clone(),
-                            )
-                            .with_end(end_sec);
-                            if let Some(speaker) = cue.speaker.as_ref().filter(|s| !s.trim().is_empty()) {
-                                item = item.with_secondary_text(speaker.clone());
-                            }
-                            item
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default()
-        })
-    });
-
-    let active_cue_key = Memo::new(move |_| {
-        if show_transcript.get() {
-            follow_cue_index.get().map(|idx| idx.to_string())
-        } else {
-            None
-        }
-    });
-    let cue_row_actions: Signal<Vec<PlayerCueAction>> = Signal::derive(|| {
-        vec![
-            PlayerCueAction::new("bookmark", "Bookmark this cue")
-                .with_icon(|| view! { <IconBookmark size=13 /> }.into_any()),
-            PlayerCueAction::new("sync", "Sync subtitle offset to current time")
-                .with_icon(|| view! { <IconRefreshCw size=13 /> }.into_any()),
-            PlayerCueAction::new("mine", "Update last Anki card from this cue")
-                .with_icon(|| view! { <IconSparkles size=13 /> }.into_any()),
-        ]
-    });
-
     let first_shortcut = move |action: Action| -> Option<String> {
         settings.with_untracked(|s| action.keys(&s.binds).into_iter().next())
     };
@@ -4194,33 +4142,19 @@ pub fn PlayerPage(
                 <PlayerLayout
                     sidebar_open=show_transcript
                     sidebar=move || view! {
-                        <PlayerCueSidebar
-                            title="Subtitle Cues"
+                        <transcript::Transcript
                             open=show_transcript
-                            cues=cue_sidebar_items
-                            active_key=active_cue_key
-                            row_actions=cue_row_actions
-                            empty_message="No subtitle track loaded yet. Pick one from the Subtitle Manager below."
-                            on_select=Callback::new(move |cue: PlayerCueItem| {
-                                seek_to(cue.start);
-                            })
-                            on_row_action=Callback::new(move |(cue_key, act_key): (String, String)| {
-                                let Ok(cue_idx) = cue_key.parse::<usize>() else {
-                                    return;
-                                };
-                                let found = subtitle_track.with_untracked(|track| {
-                                    track.as_ref().and_then(|t| t.cues.iter().find(|c| c.index == cue_idx).cloned())
-                                });
-                                if let Some(cue) = found {
-                                    match act_key.as_str() {
-                                        "bookmark" => bookmark_cue(cue, None),
-                                        "sync" => sync_cue_to_current_time(cue.start_ms),
-                                        "mine" => mine_cue(cue, None, None, false),
-                                        _ => {}
-                                    }
+                            track=subtitle_track
+                            offset=subtitle_offset_ms
+                            active_position=transcript_position
+                            seek=Callback::new(seek_to)
+                            act=Callback::new(move |(cue, action)| {
+                                match action {
+                                    transcript::Action::Bookmark => bookmark_cue(cue, None),
+                                    transcript::Action::Sync => sync_cue_to_current_time(cue.start_ms),
+                                    transcript::Action::Mine => mine_cue(cue, None, None, false),
                                 }
                             })
-                            on_close=Callback::new(move |_| show_transcript.set(false))
                         />
                     }
                 >
