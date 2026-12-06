@@ -89,6 +89,115 @@ pub async fn fetch_stream_status(torrent_id: usize) -> Result<ActiveStreamInfo, 
     parse_json_response(resp).await
 }
 
+pub async fn fetch_kana_trainer() -> Result<miiru_shared::kana::SavedTrainer, String> {
+    let response = Request::get("/api/study/kana").send().await.map_err(|e| e.to_string())?;
+    parse_json_response(response).await
+}
+
+pub async fn save_kana_trainer(saved: &miiru_shared::kana::SavedTrainer) -> Result<u64, String> {
+    let response = Request::put("/api/study/kana").json(saved).map_err(|e| e.to_string())?
+        .send().await.map_err(|e| e.to_string())?;
+    parse_json_response(response).await
+}
+
+pub async fn fetch_grammar_catalog() -> Result<miiru_shared::grammar::GrammarCatalog, String> {
+    let response = Request::get("/api/study/grammar/catalog?v=sakubi4")
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    parse_json_response(response).await
+}
+
+pub async fn fetch_grammar_trainer() -> Result<miiru_shared::grammar::SavedGrammarTrainer, String> {
+    let response = Request::get("/api/study/grammar")
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    parse_json_response(response).await
+}
+
+pub async fn save_grammar_trainer(
+    saved: &miiru_shared::grammar::SavedGrammarTrainer,
+) -> Result<u64, String> {
+    let response = Request::put("/api/study/grammar")
+        .json(saved)
+        .map_err(|e| e.to_string())?
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    parse_json_response(response).await
+}
+
+pub async fn fetch_grammar_progress() -> Result<miiru_shared::grammar::GrammarProgressSummary, String>
+{
+    let response = Request::get("/api/study/grammar/progress")
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    parse_json_response(response).await
+}
+
+pub async fn fetch_learning_matchers()
+-> Result<Vec<miiru_shared::grammar::LearningMatcherItem>, String> {
+    let response = Request::get("/api/study/grammar/learning-matchers")
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    parse_json_response(response).await
+}
+
+pub async fn fetch_seen_grammar_ids() -> Result<Vec<String>, String> {
+    let response = Request::get("/api/study/grammar/seen-ids")
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    parse_json_response(response).await
+}
+
+pub async fn fetch_seen_grammar_counts()
+-> Result<std::collections::BTreeMap<String, u32>, String> {
+    let response = Request::get("/api/study/grammar/seen-counts")
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    parse_json_response(response).await
+}
+
+pub async fn reset_grammar_trainer(scope: &str) -> Result<u64, String> {
+    let response = Request::post("/api/study/grammar/reset")
+        .json(&serde_json::json!({ "scope": scope }))
+        .map_err(|e| e.to_string())?
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    parse_json_response(response).await
+}
+
+pub async fn reset_kana_stats() -> Result<u64, String> {
+    let response = Request::post("/api/study/kana/reset")
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    parse_json_response(response).await
+}
+
+pub async fn fetch_grammar_examples(
+    id: &str,
+) -> Result<Vec<miiru_shared::grammar::AnimeGrammarExample>, String> {
+    let url = format!("/api/study/grammar/examples/{}", urlencoding::encode(id));
+    let response = Request::get(&url)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    parse_json_response(response).await
+}
+
+pub async fn restore_settings(backup: &miiru_shared::SettingsBackup) -> Result<AppSettings, String> {
+    let response = Request::put("/api/settings").json(backup).map_err(|e| e.to_string())?
+        .send().await.map_err(|e| e.to_string())?;
+    parse_json_response(response).await
+}
+
 pub async fn stop_stream(torrent_id: usize) -> Result<(), String> {
     let resp = Request::delete(&format!("/api/stream/{torrent_id}"))
         .send()

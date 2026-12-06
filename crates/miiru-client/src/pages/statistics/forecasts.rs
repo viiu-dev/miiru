@@ -9,18 +9,30 @@ use chrono::{Datelike, Days, NaiveDate};
 
 use std::collections::BTreeMap;
 
-const METRICS: [(&str, &str); 3] = [
+const METRICS: [(&str, &str); 4] = [
     ("vocabulary", "Words"),
     ("kanji", "Kanji"),
     ("immersion", "Immersion (h)"),
+    ("grammar", "Grammar"),
 ];
-const LEVELS: [(&str, [u32; 3]); 5] = [
-    ("N5", [800, 100, 120]),
-    ("N4", [1500, 300, 225]),
-    ("N3", [3750, 650, 563]),
-    ("N2", [6000, 1000, 900]),
-    ("N1", [10000, 2000, 1500]),
+const LEVELS: [(&str, [u32; 4]); 5] = [
+    ("N5", [800, 100, 120, 81]),
+    ("N4", [1500, 300, 225, 179]),
+    ("N3", [3750, 650, 563, 280]),
+    ("N2", [6000, 1000, 900, 403]),
+    ("N1", [10000, 2000, 1500, 526]),
 ];
+
+fn active_metric_indices(include_hours: bool, include_grammar: bool) -> Vec<usize> {
+    let mut indices = vec![0, 1];
+    if include_hours {
+        indices.push(2);
+    }
+    if include_grammar {
+        indices.push(3);
+    }
+    indices
+}
 
 fn days_until_goal(pace: MetricPace, goal: f64) -> Option<u64> {
     if !goal.is_finite() || goal <= 0.0 {
@@ -63,17 +75,25 @@ fn joint_days(paces: &[MetricPace], targets: &[f64]) -> Option<u64> {
 }
 
 #[component]
-pub(super) fn ForecastsPanel(revision: RwSignal<u64>) -> impl IntoView {
+pub(super) fn ForecastsPanel(
+    revision: RwSignal<u64>,
+    use_grammar_stats: Signal<bool>,
+    include_grammar_pref: Signal<bool>,
+    on_toggle_grammar: Callback<bool>,
+) -> impl IntoView {
+    let study_sync = expect_context::<crate::pages::study::StudySync>();
     let forecast_state = RwSignal::new(None::<Result<ForecastSnapshot, String>>);
     let fetch_seq = RwSignal::new(0_u64);
     let last_revision = RwSignal::new(revision.get_untracked());
-    let goals = ["10000", "2136", "1500"].map(|value| RwSignal::new(value.to_owned()));
+    let goals = ["10000", "2136", "1500", "526"].map(|value| RwSignal::new(value.to_owned()));
     let word_rate = RwSignal::new(String::new());
     let immersion = RwSignal::new(false);
     let near_term = RwSignal::new(false);
 
     Effect::new(move |_| {
         let rev = revision.get();
+        let _grammar_on = use_grammar_stats.get();
+        let _gv = study_sync.grammar_version.get();
         let force_refresh = rev != last_revision.get_untracked();
         last_revision.set(rev);
         super::spawn_cached_fetch::<ForecastSnapshot, _>(
@@ -104,30 +124,72 @@ pub(super) fn ForecastsPanel(revision: RwSignal<u64>) -> impl IntoView {
                         let viiset = snapshot.preset == "viiset";
                         let snapshot = StoredValue::new(snapshot);
                         let include_hours = Signal::derive(move || viiset && immersion.get());
-                        let plotted = Memo::new(move |_| snapshot.with_value(|data| projection(data, &forecast_paces(data, include_hours.get()), &goal_values(goals, include_hours.get()), &word_rate.get(), near_term.get())));
+                        let include_grammar = Signal::derive(move || {
+                            use_grammar_stats.get() && include_grammar_pref.get()
+                        });
+                        let plotted = Memo::new(move |_| {
+                            let active = active_metric_indices(include_hours.get(), include_grammar.get());
+                            snapshot.with_value(|data| {
+                                projection(
+                                    data,
+                                    &active,
+                                    &forecast_paces(data, &active),
+                                    &goal_values(goals, &active),
+                                    &word_rate.get(),
+                                    near_term.get(),
+                                )
+                            })
+                        });
                         let boundary = snapshot.with_value(|data| data.today.parse::<NaiveDate>().ok().map(|date| date.num_days_from_ce().to_string()));
                         view! {
                             <div class="ak-stack">
                                 <Section title="JLPT study milestones" description="Estimated months for reaching both word and kanji targets, using recent and longer-term growth.">
-                                    {viiset.then(|| view! {
-                                        <aikyatchi::Checkbox label="Include immersion hours" checked=Signal::derive(move || immersion.get())
-                                            on_change=Callback::new(move |value| immersion.set(value)) />
-                                    })}
+                                    <div class="ak-cluster">
+                                        {viiset.then(|| view! {
+                                            <aikyatchi::Checkbox label="Include immersion hours" checked=Signal::derive(move || immersion.get())
+                                                on_change=Callback::new(move |value| immersion.set(value)) />
+                                        })}
+                                        <aikyatchi::Checkbox
+                                            label="Include grammar"
+                                            checked=include_grammar
+                                            disabled=Signal::derive(move || !use_grammar_stats.get())
+                                            on_change=on_toggle_grammar
+                                        />
+                                    </div>
                                     <ol class="miiru-milestones">{LEVELS.into_iter().enumerate().map(|(i,(level,targets))| {
-                                        let days = Memo::new(move |_| snapshot.with_value(|data| joint_days(&forecast_paces(data, include_hours.get()), &targets.map(f64::from))));
-                                        let next = move || snapshot.with_value(|data| {
-                                            let paces = forecast_paces(data, include_hours.get());
-                                            days.get() != Some(0) && (i == 0 || joint_days(&paces, &LEVELS[i-1].1.map(f64::from)) == Some(0))
+                                        let days = Memo::new(move |_| {
+                                            let active = active_metric_indices(include_hours.get(), include_grammar.get());
+                                            let lvl_targets: Vec<f64> = active.iter().map(|&idx| f64::from(targets[idx])).collect();
+                                            snapshot.with_value(|data| joint_days(&forecast_paces(data, &active), &lvl_targets))
                                         });
+                                        let next = move || {
+                                            let active = active_metric_indices(include_hours.get(), include_grammar.get());
+                                            snapshot.with_value(|data| {
+                                                let paces = forecast_paces(data, &active);
+                                                let prev_done = i == 0 || {
+                                                    let prev_targets: Vec<f64> = active.iter().map(|&idx| f64::from(LEVELS[i - 1].1[idx])).collect();
+                                                    joint_days(&paces, &prev_targets) == Some(0)
+                                                };
+                                                days.get() != Some(0) && prev_done
+                                            })
+                                        };
                                         let date = move || plotted.with(|calendar| calendar.level_estimate(level, days.get()));
+                                        let display_indices = active_metric_indices(viiset, true);
                                         view! { <aikyatchi::MilestoneCard label=level upcoming=Signal::derive(next) complete=Signal::derive(move || days.get()==Some(0)) estimate=Signal::derive(date)>
-                                            {snapshot.with_value(|data| forecast_paces(data,viiset).into_iter().enumerate().map(|(index,pace)| {
-                                                let target = f64::from(targets[index]);
-                                                let remaining = (target-pace.current).max(0.0);
-                                                let reading = if remaining == 0.0 { super::format_count(target) } else { format!("{} / {}",super::format_count(pace.current),super::format_count(target)) };
-                                                let row = view! { <GoalProgress label=METRICS[index].1 current=pace.current target=target reading=reading
+                                            {snapshot.with_value(|data| display_indices.into_iter().map(|m_idx| {
+                                                let pace = data.metrics.get(METRICS[m_idx].0).copied().unwrap_or_default();
+                                                let target = f64::from(targets[m_idx]);
+                                                let remaining = (target - pace.current).max(0.0);
+                                                let reading = if remaining == 0.0 { super::format_count(target) } else { format!("{} / {}", super::format_count(pace.current), super::format_count(target)) };
+                                                let row = view! { <GoalProgress label=METRICS[m_idx].1 current=pace.current target=target reading=reading
                                                     remaining=(remaining > 0.0).then(|| format!("{} left", super::format_count(remaining))) /> };
-                                                if index == 2 { view! { <Reveal open=include_hours>{row}</Reveal> }.into_any() } else { row.into_any() }
+                                                if m_idx == 2 {
+                                                    view! { <Reveal open=include_hours>{row}</Reveal> }.into_any()
+                                                } else if m_idx == 3 {
+                                                    view! { <Reveal open=include_grammar>{row}</Reveal> }.into_any()
+                                                } else {
+                                                    row.into_any()
+                                                }
                                             }).collect_view())}
                                         </aikyatchi::MilestoneCard> }
                                     }).collect_view()}</ol>
@@ -138,19 +200,31 @@ pub(super) fn ForecastsPanel(revision: RwSignal<u64>) -> impl IntoView {
                                         selected=Signal::derive(move || if near_term.get() { "near".to_owned() } else { "all".to_owned() })
                                         on_change=Callback::new(move |value: String| near_term.set(value == "near")) /> }.into_any())
                                     summary=Box::new(move || {
-                                        let next = Memo::new(move |_| snapshot.with_value(|data| {
-                                            let paces = forecast_paces(data, include_hours.get());
-                                            LEVELS.iter().find_map(|(level, targets)| {
-                                                let days = joint_days(&paces, &targets.map(f64::from));
-                                                (days != Some(0)).then(|| (format!("{} milestone",level),plotted.with(|calendar| calendar.level_estimate(level, days))))
-                                            }).unwrap_or_else(|| ("N1 milestone".into(),"Target reached".into()))
-                                        }));
+                                        let next = Memo::new(move |_| {
+                                            let active = active_metric_indices(include_hours.get(), include_grammar.get());
+                                            snapshot.with_value(|data| {
+                                                let paces = forecast_paces(data, &active);
+                                                LEVELS.iter().find_map(|(level, targets)| {
+                                                    let lvl_targets: Vec<f64> = active.iter().map(|&idx| f64::from(targets[idx])).collect();
+                                                    let days = joint_days(&paces, &lvl_targets);
+                                                    (days != Some(0)).then(|| (format!("{} milestone", level), plotted.with(|calendar| calendar.level_estimate(level, days))))
+                                                }).unwrap_or_else(|| ("N1 milestone".into(), "Target reached".into()))
+                                            })
+                                        });
+                                        let pace_indices = active_metric_indices(viiset, true);
                                         view! { <div class="miiru-forecast-summary">
                                             <p><strong data-ak-motion=move || next.get().1>{move || next.get().1}</strong>" "{move || next.get().0}</p>
                                             <div class="miiru-forecast-pace" aria-label="Current daily pace">
-                                                {snapshot.with_value(|data| forecast_paces(data, viiset).into_iter().enumerate().map(|(index, pace)| {
-                                                    let reading = view! { <span>{format!("{} {}/day",super::format_grouped_decimal(pace.per_day,2),["words","kanji","h immersion"][index])}</span> };
-                                                    if index == 2 { view! { <Reveal open=include_hours>{reading}</Reveal> }.into_any() } else { reading.into_any() }
+                                                {snapshot.with_value(|data| pace_indices.into_iter().map(|m_idx| {
+                                                    let pace = data.metrics.get(METRICS[m_idx].0).copied().unwrap_or_default();
+                                                    let reading = view! { <span>{format!("{} {}/day", super::format_grouped_decimal(pace.per_day, 2), ["words", "kanji", "h immersion", "grammar"][m_idx])}</span> };
+                                                    if m_idx == 2 {
+                                                        view! { <Reveal open=include_hours>{reading}</Reveal> }.into_any()
+                                                    } else if m_idx == 3 {
+                                                        view! { <Reveal open=include_grammar>{reading}</Reveal> }.into_any()
+                                                    } else {
+                                                        reading.into_any()
+                                                    }
                                                 }).collect_view())}
                                             </div>
                                         </div> }.into_any()
@@ -172,23 +246,36 @@ pub(super) fn ForecastsPanel(revision: RwSignal<u64>) -> impl IntoView {
                                     </div>
                                 </aikyatchi::TrendCard>
                                 <Section title="Goal estimate">
-                                    <div class="miiru-joint-goals" data-hours=move || include_hours.get().then_some("")>
-                                        {snapshot.with_value(|data| forecast_paces(data,viiset).into_iter().enumerate().map(|(index, pace)| {
-                                            let input = goals[index];
-                                            let field = view! { <div class="miiru-goal-field"><Field label=METRICS[index].1><input class="ak-input" type="number"
-                                                min=if index==2 {"0.01"} else {"1"} step=if index==2 {"any"} else {"1"}
+                                    <div class="miiru-joint-goals" data-hours=move || (include_hours.get() || include_grammar.get()).then_some("")>
+                                        {snapshot.with_value(|data| active_metric_indices(viiset, true).into_iter().map(|m_idx| {
+                                            let pace = data.metrics.get(METRICS[m_idx].0).copied().unwrap_or_default();
+                                            let input = goals[m_idx];
+                                            let field = view! { <div class="miiru-goal-field"><Field label=METRICS[m_idx].1><input class="ak-input" type="number"
+                                                min=if m_idx == 2 { "0.01" } else { "1" } step=if m_idx == 2 { "any" } else { "1" }
                                                 prop:value=move || input.get() on:input=move |ev| input.set(event_target_value(&ev)) /></Field>
-                                                <small>{format!("Current {} · {}/day",super::format_grouped_decimal(pace.current,2),super::format_grouped_decimal(pace.per_day,2))}</small></div> };
-                                            if index==2 { view! { <Reveal open=include_hours>{field}</Reveal> }.into_any() } else {field.into_any()}
+                                                <small>{format!("Current {} · {}/day", super::format_grouped_decimal(pace.current, 2), super::format_grouped_decimal(pace.per_day, 2))}</small></div> };
+                                            if m_idx == 2 {
+                                                view! { <Reveal open=include_hours>{field}</Reveal> }.into_any()
+                                            } else if m_idx == 3 {
+                                                view! { <Reveal open=include_grammar>{field}</Reveal> }.into_any()
+                                            } else {
+                                                field.into_any()
+                                            }
                                         }).collect_view())}
                                         <div class="miiru-joint-date" aria-live="polite"><small>"All goals reached by"</small>
-                                            {let date = Memo::new(move |_| snapshot.with_value(|data| {
-                                                let targets = goal_values(goals,include_hours.get());
-                                                if targets.iter().any(|v|!v.is_finite()) {"Enter valid targets".into()}
-                                                else if let Some(paces) = goal_paces(&forecast_paces(data,include_hours.get()), &word_rate.get()) {
-                                                    format_forecast_date(&data.today,joint_days(&paces,&targets))
-                                                } else {"Enter a positive word pace".into()}
-                                            })); view! {<strong data-ak-motion=move || date.get()>{move || date.get()}</strong>} }
+                                            {let date = Memo::new(move |_| {
+                                                let active = active_metric_indices(include_hours.get(), include_grammar.get());
+                                                snapshot.with_value(|data| {
+                                                    let targets = goal_values(goals, &active);
+                                                    if targets.iter().any(|v| !v.is_finite()) {
+                                                        "Enter valid targets".into()
+                                                    } else if let Some(paces) = goal_paces(&forecast_paces(data, &active), &word_rate.get()) {
+                                                        format_forecast_date(&data.today, joint_days(&paces, &targets))
+                                                    } else {
+                                                        "Enter a positive word pace".into()
+                                                    }
+                                                })
+                                            }); view! {<strong data-ak-motion=move || date.get()>{move || date.get()}</strong>} }
                                         </div>
                                     </div>
                                     <Field label="Custom word pace (words/day)"><input class="ak-input miiru-word-rate" type="number" min="0.01" step="any"
@@ -203,23 +290,22 @@ pub(super) fn ForecastsPanel(revision: RwSignal<u64>) -> impl IntoView {
     }
 }
 
-fn forecast_paces(snapshot: &ForecastSnapshot, immersion: bool) -> Vec<MetricPace> {
-    METRICS[..if immersion { 3 } else { 2 }]
+fn forecast_paces(snapshot: &ForecastSnapshot, active: &[usize]) -> Vec<MetricPace> {
+    active
         .iter()
-        .map(|(key, _)| snapshot.metrics.get(*key).copied().unwrap_or_default())
+        .map(|&idx| snapshot.metrics.get(METRICS[idx].0).copied().unwrap_or_default())
         .collect()
 }
 
-fn goal_values(inputs: [RwSignal<String>; 3], immersion: bool) -> Vec<f64> {
-    inputs[..if immersion { 3 } else { 2 }]
+fn goal_values(inputs: [RwSignal<String>; 4], active: &[usize]) -> Vec<f64> {
+    active
         .iter()
-        .enumerate()
-        .map(|(index, input)| {
-            input
+        .map(|&idx| {
+            inputs[idx]
                 .get()
                 .parse::<f64>()
                 .ok()
-                .filter(|n| n.is_finite() && *n > 0.0 && (index == 2 || n.fract() == 0.0))
+                .filter(|n| n.is_finite() && *n > 0.0 && (idx == 2 || n.fract() == 0.0))
                 .unwrap_or(f64::NAN)
         })
         .collect()
@@ -260,6 +346,7 @@ fn goal_paces(paces: &[MetricPace], rate: &str) -> Option<Vec<MetricPace>> {
 
 fn projection(
     snapshot: &ForecastSnapshot,
+    active: &[usize],
     paces: &[MetricPace],
     goals: &[f64],
     word_rate: &str,
@@ -268,13 +355,12 @@ fn projection(
     let Ok(today) = snapshot.today.parse::<NaiveDate>() else {
         return ForecastCalendar::default();
     };
-    let histories: Vec<BTreeMap<i64, f64>> = METRICS
+    let histories: Vec<BTreeMap<i64, f64>> = active
         .iter()
-        .take(paces.len())
-        .map(|(key, _)| {
+        .map(|&m_idx| {
             snapshot
                 .histories
-                .get(*key)
+                .get(METRICS[m_idx].0)
                 .into_iter()
                 .flatten()
                 .filter_map(|point| {
@@ -316,7 +402,12 @@ fn projection(
     let mut windows = BTreeMap::new();
     let milestones = LEVELS
         .iter()
-        .map(|(name, values)| (*name, values.map(f64::from).to_vec()))
+        .map(|(name, values)| {
+            (
+                *name,
+                active.iter().map(|&idx| f64::from(values[idx])).collect::<Vec<_>>(),
+            )
+        })
         .chain(std::iter::once(("Goal", goals.to_vec())));
     let mut events = Vec::new();
     for (label, targets) in milestones {
@@ -441,7 +532,8 @@ fn projection(
         .iter()
         .enumerate()
         .map(|(index, pace)| {
-            let scale = f64::from(LEVELS[4].1[index]);
+            let m_idx = active[index];
+            let scale = f64::from(LEVELS[4].1[m_idx]);
             let points = days
                 .iter()
                 .map(|&day| {
@@ -469,8 +561,8 @@ fn projection(
                     point.detail = value.map(|v| {
                         format!(
                             "{} {}{}",
-                            super::format_grouped_decimal(v, if index == 2 { 1 } else { 0 }),
-                            ["words", "kanji", "h"][index],
+                            super::format_grouped_decimal(v, if m_idx == 2 { 1 } else { 0 }),
+                            ["words", "kanji", "h", "grammar"][m_idx],
                             if day > 0 { " projected" } else { " recorded" }
                         )
                     });
@@ -507,14 +599,15 @@ fn projection(
                 })
                 .collect();
             LineSeries::new(
-                METRICS[index].0,
-                METRICS[index].1,
+                METRICS[m_idx].0,
+                METRICS[m_idx].1,
                 points,
                 [
                     "var(--ak-accent)",
                     "var(--ak-secondary)",
                     "var(--ak-success)",
-                ][index],
+                    "var(--ak-warning)",
+                ][m_idx],
             )
         })
         .collect();
@@ -547,8 +640,8 @@ mod tests {
             },
         ];
         let goal = [2400.0, 200.0];
-        let recorded = projection(&snapshot, &paces, &goal, "", false);
-        let manual = projection(&snapshot, &paces, &goal, "100", false);
+        let recorded = projection(&snapshot, &[0, 1], &paces, &goal, "", false);
+        let manual = projection(&snapshot, &[0, 1], &paces, &goal, "100", false);
         assert_eq!(recorded.windows["N4"], "Apr 2027");
         assert_eq!(recorded.windows, manual.windows);
         assert!(manual.dates.contains(&("Goal", "11 Jan 2027".into())));
@@ -557,10 +650,53 @@ mod tests {
         let mut with_hours = paces.to_vec();
         with_hours.push(MetricPace::default());
         assert!(
-            projection(&snapshot, &with_hours, &[2400.0, 200.0, 225.0], "", false)
+            projection(&snapshot, &[0, 1, 2], &with_hours, &[2400.0, 200.0, 225.0], "", false)
                 .bands
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn cumulative_grammar_targets_and_zero_pace_handle_gracefully() {
+        assert_eq!(
+            LEVELS.map(|(_, t)| t[3]),
+            [81, 179, 280, 403, 526]
+        );
+        let snapshot = ForecastSnapshot {
+            today: "2027-01-01".into(),
+            ..Default::default()
+        };
+        let paces_zero_grammar = [
+            MetricPace { current: 1400.0, per_day: 10.0 },
+            MetricPace { current: 200.0, per_day: 1.0 },
+            MetricPace { current: 10.0, per_day: 0.0 },
+        ];
+        let cal = projection(
+            &snapshot,
+            &[0, 1, 3],
+            &paces_zero_grammar,
+            &[2400.0, 200.0, 526.0],
+            "",
+            false,
+        );
+        assert!(cal.bands.is_empty());
+        assert_eq!(cal.series.len(), 3);
+        assert!(cal.series[2].points.iter().all(|p| p.value.is_none_or(f64::is_finite)));
+
+        let paces_active_grammar = [
+            MetricPace { current: 1400.0, per_day: 10.0 },
+            MetricPace { current: 200.0, per_day: 1.0 },
+            MetricPace { current: 100.0, per_day: 1.0 },
+        ];
+        let cal_active = projection(
+            &snapshot,
+            &[0, 1, 3],
+            &paces_active_grammar,
+            &[2400.0, 200.0, 526.0],
+            "",
+            false,
+        );
+        assert!(cal_active.windows.contains_key("N4"));
     }
 
     #[test]

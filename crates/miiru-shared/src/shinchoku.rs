@@ -12,6 +12,10 @@ pub struct ShinchokuConfig {
     pub password: String,
     pub send_telemetry: bool,
     pub send_watch_time: bool,
+    #[serde(default)]
+    pub use_grammar_trainer_stats: bool,
+    #[serde(default)]
+    pub include_grammar_in_forecasts: bool,
     #[serde(default = "default_shinchoku_preset")]
     pub preset: String,
 }
@@ -24,6 +28,8 @@ impl Default for ShinchokuConfig {
             password: String::new(),
             send_telemetry: false,
             send_watch_time: false,
+            use_grammar_trainer_stats: false,
+            include_grammar_in_forecasts: false,
             preset: default_shinchoku_preset(),
         }
     }

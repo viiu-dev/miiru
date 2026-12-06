@@ -217,8 +217,12 @@ pub fn StatisticsPage(
     configured: Signal<bool>,
     shinchoku_url: Signal<String>,
     shinchoku_preset: Signal<String>,
+    use_grammar_stats: Signal<bool>,
+    include_grammar_in_forecasts: Signal<bool>,
+    on_toggle_forecast_grammar: Callback<bool>,
     on_configure: Callback<()>,
 ) -> impl IntoView {
+    let study_sync = expect_context::<crate::pages::study::StudySync>();
     let active_tab = RwSignal::new(StatsTab::Overview);
     let metric = RwSignal::new(if shinchoku_preset.get_untracked() == "tenset" {
         Metric::Vocabulary
@@ -236,6 +240,8 @@ pub fn StatisticsPage(
         let rev = revision.get();
         let is_configured = configured.get();
         let preset = shinchoku_preset.get();
+        let _use_grammar = use_grammar_stats.get();
+        let _gv = study_sync.grammar_version.get();
         let force_refresh = rev != last_revision.get_untracked();
         last_revision.set(rev);
 
@@ -301,19 +307,24 @@ pub fn StatisticsPage(
             <Show
                 when=move || configured.get()
                 fallback=move || view! {
-                    <Section>
-                        <EmptyState
-                            title="Shinchoku is not configured"
-                            description="Connect your Shinchoku account in Settings to track anime watch time, mined cards, and learning recaps."
-                        >
-                            <Button
-                                variant=ButtonVariant::Primary
-                                on_press=Callback::new(move |_| on_configure.run(()))
+                    <div class="ak-stack">
+                        <Show when=move || use_grammar_stats.get()>
+                            <GrammarProgressSection revision=revision />
+                        </Show>
+                        <Section>
+                            <EmptyState
+                                title="Shinchoku is not configured"
+                                description="Connect your Shinchoku account in Settings to track anime watch time, mined cards, and learning recaps."
                             >
-                                "Configure Shinchoku"
-                            </Button>
-                        </EmptyState>
-                    </Section>
+                                <Button
+                                    variant=ButtonVariant::Primary
+                                    on_press=Callback::new(move |_| on_configure.run(()))
+                                >
+                                    "Configure Shinchoku"
+                                </Button>
+                            </EmptyState>
+                        </Section>
+                    </div>
                 }
             >
                 <div data-ak-motion=move || active_tab.get().key() class="ak-stack">
@@ -337,11 +348,19 @@ pub fn StatisticsPage(
                                         <OverviewDashboard stats=stats metric=metric days=days />
                                     }.into_any(),
                                 }}
+                                <Show when=move || use_grammar_stats.get()>
+                                    <GrammarProgressSection revision=revision />
+                                </Show>
                                 <LearningWrapped revision=revision />
                             </div>
                         }.into_any(),
                         StatsTab::Forecasts => view! {
-                            <ForecastsPanel revision=revision />
+                            <ForecastsPanel
+                                revision=revision
+                                use_grammar_stats=use_grammar_stats
+                                include_grammar_pref=include_grammar_in_forecasts
+                                on_toggle_grammar=on_toggle_forecast_grammar
+                            />
                         }.into_any(),
                         StatsTab::WatchMining => view! {
                             <div class="miiru-watch-mining">
@@ -921,6 +940,105 @@ fn MinedWords(revision: RwSignal<u64>) -> impl IntoView {
                 }}
             </div>
         </Section>
+    }
+}
+
+#[component]
+fn GrammarProgressSection(revision: RwSignal<u64>) -> impl IntoView {
+    let study_sync = expect_context::<crate::pages::study::StudySync>();
+    let summary = RwSignal::new(None::<miiru_shared::grammar::GrammarProgressSummary>);
+
+    Effect::new(move |_| {
+        let _rev = revision.get();
+        let _gv = study_sync.grammar_version.get();
+        leptos::task::spawn_local(async move {
+            if let Ok(data) = api::fetch_grammar_progress().await {
+                let _ = summary.try_set(Some(data));
+            }
+        });
+    });
+
+    view! {
+        <Show when=move || summary.with(Option::is_some)>
+            {move || summary.get().map(|data| {
+                let total_pct = data.known_percentage;
+                let yokubi_pct = if data.chapters_total > 0 {
+                    f64::from(data.chapters_done) * 100.0 / f64::from(data.chapters_total)
+                } else {
+                    0.0
+                };
+                view! {
+                    <Section title="Grammar progress">
+                        <div class="ak-stack grammar-stats-section">
+                            <div class="miiru-section-toolbar">
+                                <div class="ak-cluster">
+                                    <Badge tone=Tone::Neutral>
+                                        {format!("{} / {} known", data.known_points, data.total_points)}
+                                    </Badge>
+                                    {(data.learning_points > 0).then(|| view! {
+                                        <Badge tone=Tone::Warning>
+                                            {format!("{} learning", data.learning_points)}
+                                        </Badge>
+                                    })}
+                                </div>
+                                <strong class="grammar-stats-pct">
+                                    {format_percentage(total_pct)}
+                                </strong>
+                            </div>
+                            <div class="grammar-stats-rows">
+                                {data.levels.into_iter().map(|lvl| {
+                                    let pct = if lvl.total > 0 {
+                                        f64::from(lvl.known) * 100.0 / f64::from(lvl.total)
+                                    } else {
+                                        0.0
+                                    };
+                                    let bar_opts = ProgressOptions {
+                                        max: 100.0,
+                                        animate: false,
+                                        show_percentage: false,
+                                        ..Default::default()
+                                    };
+                                    let label = lvl.level.as_str();
+                                    view! {
+                                        <div class="grammar-stats-row">
+                                            <span class="grammar-stats-level">{label}</span>
+                                            <div class="grammar-stats-bar">
+                                                <ProgressBar
+                                                    label=format!("{label} grammar")
+                                                    value=Signal::derive(move || pct)
+                                                    options=Signal::derive(move || bar_opts.clone())
+                                                />
+                                            </div>
+                                            <span class="grammar-stats-count">
+                                                {format!("{} / {}", lvl.known, lvl.total)}
+                                            </span>
+                                        </div>
+                                    }
+                                }).collect_view()}
+                                <div class="grammar-stats-row grammar-stats-row-yokubi">
+                                    <span class="grammar-stats-level">"Sakubi"</span>
+                                    <div class="grammar-stats-bar">
+                                        <ProgressBar
+                                            label="Sakubi chapters"
+                                            value=Signal::derive(move || yokubi_pct)
+                                            options=Signal::derive(move || ProgressOptions {
+                                                max: 100.0,
+                                                animate: false,
+                                                show_percentage: false,
+                                                ..Default::default()
+                                            })
+                                        />
+                                    </div>
+                                    <span class="grammar-stats-count">
+                                        {format!("{} / {}", data.chapters_done, data.chapters_total)}
+                                    </span>
+                                </div>
+                            </div>
+                        </div>
+                    </Section>
+                }
+            })}
+        </Show>
     }
 }
 

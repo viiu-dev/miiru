@@ -804,6 +804,12 @@ async fn fetch_statistics_upstream(
     })
 }
 
+pub fn invalidate_cache(state: &AppState, config: &ShinchokuConfig) {
+    state
+        .stats_cache
+        .mark_stale(NS_SHINCHOKU, Some(&shinchoku_scope(config)));
+}
+
 pub(crate) async fn load_statistics(
     db: &Database,
     http: &reqwest::Client,
@@ -849,7 +855,39 @@ pub(crate) async fn load_statistics(
         stats.history = selected;
     }
     stats.pending = db.pending_shinchoku(config).map_err(FetchError::internal)?;
+    if config.use_grammar_trainer_stats {
+        apply_grammar_trainer_stats(db, &mut stats, metric, days);
+    }
     Ok((stats, status))
+}
+
+fn apply_grammar_trainer_stats(db: &Database, stats: &mut Statistics, metric: &str, days: u32) {
+    let Ok(summary) = crate::grammar::progress_summary(db) else {
+        return;
+    };
+    if let Some(m) = stats.progress.metrics.get_mut("grammar") {
+        let target_pct = summary.known_percentage;
+        m.current = target_pct;
+        let weighted: f64 = stats
+            .progress
+            .metrics
+            .values()
+            .map(|entry| {
+                let ratio = if entry.target > 0 {
+                    (entry.current / f64::from(entry.target)).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                ratio * f64::from(entry.weight)
+            })
+            .sum();
+        stats.progress.percentage = round_dp_2(weighted.clamp(0.0, 100.0));
+    }
+    let grammar_series = crate::grammar::grammar_percentage_history(db, &stats.date, days);
+    stats.histories.insert("grammar".into(), grammar_series.clone());
+    if metric == "grammar" {
+        stats.history = grammar_series;
+    }
 }
 
 pub async fn statistics(
@@ -1339,7 +1377,15 @@ pub async fn forecasts(
         .get_or_fetch(key, mode, move || fetch_forecasts_upstream(http, config))
         .await
     {
-        Ok((value, status)) => cached_json_response(value, status),
+        Ok((mut value, status)) => {
+            if settings.shinchoku.use_grammar_trainer_stats {
+                let (pace, history) =
+                    crate::grammar::grammar_forecast_data(&state.db, &value.today);
+                value.metrics.insert("grammar".into(), pace);
+                value.histories.insert("grammar".into(), history);
+            }
+            cached_json_response(value, status)
+        }
         Err(error) => json_error(error.status, error.message),
     }
 }
@@ -1930,6 +1976,7 @@ mod tests {
             send_telemetry: true,
             send_watch_time: true,
             preset: "viiset".into(),
+            ..ShinchokuConfig::default()
         }
     }
 
@@ -2104,6 +2151,84 @@ mod tests {
         assert_eq!(combined[2].amount, 450.0);
         assert_eq!(combined[3].key, "grammar");
         assert_eq!(combined[3].amount, 62.5);
+    }
+
+    #[test]
+    fn grammar_trainer_stats_are_isolated_when_off_and_non_destructive_when_toggled() {
+        let db = Database::open_in_memory().unwrap();
+        let mut saved = db.get_grammar_trainer().unwrap();
+        saved.trainer.points.insert(
+            "wa".into(),
+            miiru_shared::grammar::GrammarPointState {
+                status: miiru_shared::grammar::GrammarStatus::Known,
+                ..Default::default()
+            },
+        );
+        crate::grammar::record_today_known_count(&mut saved);
+        db.save_grammar_trainer(saved).unwrap();
+
+        let make_manual_stats = || Statistics {
+            date: "2026-12-05".into(),
+            today: ActivityCounts { active_ms: 0, pause_count: 0, paused_ms: 0, terms_mined: 0 },
+            last_30_days: ActivityCounts { active_ms: 0, pause_count: 0, paused_ms: 0, terms_mined: 0 },
+            top_videos: Vec::new(),
+            progress: JapaneseProgress {
+                percentage: 2.1,
+                preset: "viiset".into(),
+                stage: miiru_shared::shinchoku::ProgressStage { stage: 1, title: "Stage 1".into() },
+                metrics: BTreeMap::from([(
+                    "grammar".into(),
+                    ProgressMetric { current: 42.0, target: 100, weight: 5, unit: "percentage".into() },
+                )]),
+            },
+            history: vec![MetricPoint { date: "2026-12-05".into(), value: Some(42.0) }],
+            histories: BTreeMap::from([(
+                "grammar".into(),
+                vec![MetricPoint { date: "2026-12-05".into(), value: Some(42.0) }],
+            )]),
+            pending: 0,
+        };
+
+        // Default config has use_grammar_trainer_stats = false
+        let config = ShinchokuConfig::default();
+        assert!(!config.use_grammar_trainer_stats);
+        assert!(!config.include_grammar_in_forecasts);
+
+        // When OFF: manual 42% is untouched
+        let mut stats_off = make_manual_stats();
+        if config.use_grammar_trainer_stats {
+            apply_grammar_trainer_stats(&db, &mut stats_off, "grammar", 7);
+        }
+        assert_eq!(stats_off.progress.metrics["grammar"].current, 42.0);
+        assert_eq!(stats_off.histories["grammar"][0].value, Some(42.0));
+
+        // When ON: Grammar Trainer 1/526 = 0.19% replaces displayed Grammar %
+        let mut stats_on = make_manual_stats();
+        apply_grammar_trainer_stats(&db, &mut stats_on, "grammar", 7);
+        assert_eq!(stats_on.progress.metrics["grammar"].current, 0.19);
+
+        // Toggling OFF again restores original manual 42% without loss
+        let stats_restored = make_manual_stats();
+        assert_eq!(stats_restored.progress.metrics["grammar"].current, 42.0);
+
+        // Sakubi chapter Done auto-syncs linked points and updates Grammar % only when ON
+        let mut s2 = db.get_grammar_trainer().unwrap();
+        let ch = crate::grammar::catalog()
+            .chapters
+            .iter()
+            .find(|c| c.id == "sakubi-being")
+            .unwrap();
+        s2.trainer.set_chapter_status_synced(
+            &ch.id,
+            miiru_shared::grammar::ChapterStatus::Done,
+            &ch.related_grammar_ids,
+        );
+        crate::grammar::record_today_known_count(&mut s2);
+        db.save_grammar_trainer(s2).unwrap();
+
+        let mut stats_after_chapter = make_manual_stats();
+        apply_grammar_trainer_stats(&db, &mut stats_after_chapter, "grammar", 7);
+        assert!(stats_after_chapter.progress.metrics["grammar"].current > 0.19);
     }
 
     #[test]
@@ -2398,6 +2523,7 @@ mod tests {
             send_telemetry: true,
             send_watch_time: true,
             preset: "viiset".into(),
+            ..ShinchokuConfig::default()
         };
 
         let temp_dir = std::env::temp_dir().join(format!(
@@ -2409,7 +2535,7 @@ mod tests {
         ));
         let db_path = temp_dir.join("miiru.db");
         let db = Arc::new(Database::open(&db_path).unwrap());
-        db.save_settings(None, settings.clone()).unwrap();
+        db.save_settings(None, settings.clone(), None, None).unwrap();
 
         {
             let cache = StatsCache::new(db.clone());

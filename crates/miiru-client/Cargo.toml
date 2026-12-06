@@ -26,6 +26,8 @@ urlencoding = "2"
 version = "0.3"
 features = [
     "Window",
+    "InputEvent",
+    "MediaQueryList",
     "Crypto",
     "Navigator",
     "Performance",
