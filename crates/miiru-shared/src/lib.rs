@@ -2,6 +2,8 @@ pub mod binds;
 pub mod episode;
 
 pub mod mining;
+pub mod grammar;
+pub mod kana;
 pub mod shinchoku;
 pub mod subtitles;
 pub mod theme;
@@ -143,6 +145,8 @@ pub struct SubtitleProviderConfig {
     pub outline_width_px: u32,
     #[serde(default)]
     pub blur_subtitles: bool,
+    #[serde(default)]
+    pub highlight_learning_grammar: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anki_highlights: Option<mining::AnkiHighlights>,
 }
@@ -164,6 +168,7 @@ impl Default for SubtitleProviderConfig {
             outline_color: default_outline_color(),
             outline_width_px: default_outline_width(),
             blur_subtitles: false,
+            highlight_learning_grammar: false,
             anki_highlights: None,
         }
     }
@@ -490,6 +495,18 @@ pub struct AppSettings {
     pub discord: DiscordRpcConfig,
     #[serde(default)]
     pub shinchoku: shinchoku::ShinchokuConfig,
+    #[serde(default)]
+    pub study: grammar::StudySettings,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SettingsBackup {
+    #[serde(flatten)]
+    pub settings: AppSettings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kana_trainer: Option<kana::Trainer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grammar_trainer: Option<grammar::GrammarTrainerState>,
 }
 
 impl Default for AppSettings {
@@ -505,6 +522,7 @@ impl Default for AppSettings {
             watch_together: WatchTogetherConfig::default(),
             discord: DiscordRpcConfig::default(),
             shinchoku: shinchoku::ShinchokuConfig::default(),
+            study: grammar::StudySettings::default(),
         }
     }
 }

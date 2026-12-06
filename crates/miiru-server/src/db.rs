@@ -32,6 +32,17 @@ pub struct PersistedStatsCacheEntry {
     pub stale: bool,
 }
 
+#[derive(Clone, Debug)]
+pub struct SubtitleSessionRow {
+    pub info_hash: String,
+    pub torrent_title: String,
+    pub file_id: usize,
+    pub file_name: String,
+    pub magnet_or_url: String,
+    pub subtitle_track_json: Option<String>,
+    pub subtitle_offset_ms: i64,
+}
+
 impl Database {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
@@ -65,6 +76,18 @@ impl Database {
                 user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
                 settings_json TEXT NOT NULL,
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+
+            CREATE TABLE IF NOT EXISTS kana_trainer (
+                user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+                revision INTEGER NOT NULL,
+                trainer_json TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS grammar_trainer (
+                user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+                revision INTEGER NOT NULL,
+                trainer_json TEXT NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS watch_sessions (
@@ -288,10 +311,123 @@ impl Database {
         Ok(parsed)
     }
 
+    pub fn get_kana_trainer(&self) -> Result<miiru_shared::kana::SavedTrainer> {
+        let conn = self.conn.lock();
+        let saved = conn.query_row(
+            "SELECT revision, trainer_json FROM kana_trainer WHERE user_id = ?1",
+            [DEFAULT_USER_ID],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        ).optional()?;
+        match saved {
+            Some((revision, raw)) => Ok(miiru_shared::kana::SavedTrainer {
+                revision: u64::try_from(revision)?,
+                trainer: serde_json::from_str(&raw)?,
+            }),
+            None => Ok(miiru_shared::kana::SavedTrainer::default()),
+        }
+    }
+
+    pub fn save_kana_trainer(&self, mut saved: miiru_shared::kana::SavedTrainer) -> Result<Option<u64>> {
+        saved.trainer.normalize();
+        let raw = serde_json::to_string(&saved.trainer)?;
+        let conn = self.conn.lock();
+        let revision: Option<i64> = conn.query_row(
+            "INSERT INTO kana_trainer (user_id, revision, trainer_json)
+             SELECT ?1, 1, ?2 WHERE ?3 = 0 OR EXISTS (
+                 SELECT 1 FROM kana_trainer WHERE user_id = ?1 AND revision = ?3
+             )
+             ON CONFLICT(user_id) DO UPDATE SET
+                 revision = kana_trainer.revision + 1, trainer_json = excluded.trainer_json
+             WHERE kana_trainer.revision = ?3 RETURNING revision",
+            params![DEFAULT_USER_ID, raw, i64::try_from(saved.revision)?],
+            |row| row.get(0),
+        ).optional()?;
+        Ok(revision.map(u64::try_from).transpose()?)
+    }
+
+    pub fn get_grammar_trainer(&self) -> Result<miiru_shared::grammar::SavedGrammarTrainer> {
+        let conn = self.conn.lock();
+        let saved = conn
+            .query_row(
+                "SELECT revision, trainer_json FROM grammar_trainer WHERE user_id = ?1",
+                [DEFAULT_USER_ID],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        match saved {
+            Some((revision, raw)) => Ok(miiru_shared::grammar::SavedGrammarTrainer {
+                revision: u64::try_from(revision)?,
+                trainer: serde_json::from_str(&raw)?,
+            }),
+            None => Ok(miiru_shared::grammar::SavedGrammarTrainer::default()),
+        }
+    }
+
+    pub fn save_grammar_trainer(
+        &self,
+        mut saved: miiru_shared::grammar::SavedGrammarTrainer,
+    ) -> Result<Option<u64>> {
+        saved.trainer.normalize();
+        let raw = serde_json::to_string(&saved.trainer)?;
+        let conn = self.conn.lock();
+        let revision: Option<i64> = conn
+            .query_row(
+                "INSERT INTO grammar_trainer (user_id, revision, trainer_json)
+                 SELECT ?1, 1, ?2 WHERE ?3 = 0 OR EXISTS (
+                     SELECT 1 FROM grammar_trainer WHERE user_id = ?1 AND revision = ?3
+                 )
+                 ON CONFLICT(user_id) DO UPDATE SET
+                     revision = grammar_trainer.revision + 1, trainer_json = excluded.trainer_json
+                 WHERE grammar_trainer.revision = ?3 RETURNING revision",
+                params![DEFAULT_USER_ID, raw, i64::try_from(saved.revision)?],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(revision.map(u64::try_from).transpose()?)
+    }
+
+    pub fn list_sessions_with_subtitles(&self, limit: usize) -> Result<Vec<SubtitleSessionRow>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT info_hash, torrent_title, file_id, file_name, magnet_or_url,
+                    subtitle_track_json, subtitle_offset_ms
+             FROM watch_sessions
+             WHERE user_id = ?1 AND subtitle_track_json IS NOT NULL
+             ORDER BY updated_at DESC, id DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![DEFAULT_USER_ID, limit as i64], |row| {
+            Ok(SubtitleSessionRow {
+                info_hash: row.get(0)?,
+                torrent_title: row.get(1)?,
+                file_id: row.get::<_, i64>(2)?.max(0) as usize,
+                file_name: row.get(3)?,
+                magnet_or_url: row.get(4)?,
+                subtitle_track_json: row.get(5)?,
+                subtitle_offset_ms: row.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn subtitle_sessions_fingerprint(&self) -> Result<(i64, String)> {
+        let conn = self.conn.lock();
+        let fp = conn.query_row(
+            "SELECT COUNT(*), COALESCE(MAX(updated_at), '')
+             FROM watch_sessions
+             WHERE user_id = ?1 AND subtitle_track_json IS NOT NULL",
+            [DEFAULT_USER_ID],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        )?;
+        Ok(fp)
+    }
+
     pub fn save_settings(
         &self,
         user_id: Option<&str>,
         mut settings: AppSettings,
+        mut trainer: Option<miiru_shared::kana::Trainer>,
+        mut grammar_trainer: Option<miiru_shared::grammar::GrammarTrainerState>,
     ) -> Result<AppSettings> {
         let uid = user_id.unwrap_or(DEFAULT_USER_ID);
         // Guard against an uninitialized client accidentally pushing `AppSettings::default()`
@@ -320,12 +456,13 @@ impl Database {
             settings.watch_together.client_id = generate_client_id();
         }
         let json = serde_json::to_string(&settings)?;
-        let conn = self.conn.lock();
-        conn.execute(
+        let mut conn = self.conn.lock();
+        let transaction = conn.transaction()?;
+        transaction.execute(
             "INSERT OR IGNORE INTO users (id, display_name) VALUES (?1, ?2)",
             params![uid, uid],
         )?;
-        conn.execute(
+        transaction.execute(
             r#"
             INSERT INTO user_settings (user_id, settings_json, updated_at)
             VALUES (?1, ?2, datetime('now'))
@@ -335,6 +472,25 @@ impl Database {
             "#,
             params![uid, json],
         )?;
+        if let Some(trainer) = trainer.as_mut() {
+            trainer.normalize();
+            transaction.execute(
+                "INSERT INTO kana_trainer (user_id, revision, trainer_json) VALUES (?1, 1, ?2)
+                 ON CONFLICT(user_id) DO UPDATE SET revision = kana_trainer.revision + 1,
+                     trainer_json = excluded.trainer_json",
+                params![uid, serde_json::to_string(trainer)?],
+            )?;
+        }
+        if let Some(grammar) = grammar_trainer.as_mut() {
+            grammar.normalize();
+            transaction.execute(
+                "INSERT INTO grammar_trainer (user_id, revision, trainer_json) VALUES (?1, 1, ?2)
+                 ON CONFLICT(user_id) DO UPDATE SET revision = grammar_trainer.revision + 1,
+                     trainer_json = excluded.trainer_json",
+                params![uid, serde_json::to_string(grammar)?],
+            )?;
+        }
+        transaction.commit()?;
         Ok(settings)
     }
 
@@ -1468,6 +1624,9 @@ fn recover_settings_from_raw(raw: &str) -> AppSettings {
     if let Some(v) = val.get("shinchoku").and_then(|v| serde_json::from_value(v.clone()).ok()) {
         out.shinchoku = v;
     }
+    if let Some(v) = val.get("study").and_then(|v| serde_json::from_value(v.clone()).ok()) {
+        out.study = v;
+    }
     out
 }
 
@@ -1500,6 +1659,136 @@ mod tests {
     };
 
     #[test]
+    fn kana_settings_and_progress_survive_backup_round_trip() {
+        use miiru_shared::{SettingsBackup, kana::{Font, Mode, Performance, Script}};
+
+        let db = Database::open_in_memory().unwrap();
+        let mut saved = db.get_kana_trainer().unwrap();
+        assert_eq!(saved.revision, 0);
+        assert_eq!(saved.trainer.preferences.selected.len(), 46);
+        saved.trainer.preferences.script = Script::Katakana;
+        saved.trainer.preferences.mode = Mode::Similar;
+        saved.trainer.preferences.font = Font::Mincho;
+        saved.trainer.preferences.adaptive = true;
+        saved.trainer.preferences.selected.insert("sha".into());
+        saved.trainer.stats.insert("シ".into(), Performance {
+            attempts: 3, correct: 2, total_ms: 7_500, best_streak: 2,
+        });
+        assert_eq!(db.save_kana_trainer(saved.clone()).unwrap(), Some(1));
+        assert_eq!(db.save_kana_trainer(saved.clone()).unwrap(), None);
+        let reloaded = db.get_kana_trainer().unwrap();
+        assert_eq!(reloaded.trainer, saved.trainer);
+        assert_eq!(reloaded.trainer.stats["シ"].average_ms(), 2500);
+
+        let legacy = serde_json::to_string(&db.get_settings(None).unwrap()).unwrap();
+        let old: SettingsBackup = serde_json::from_str(&legacy).unwrap();
+        db.save_settings(None, old.settings, old.kana_trainer, old.grammar_trainer).unwrap();
+        assert_eq!(db.get_kana_trainer().unwrap(), reloaded);
+
+        let exported = SettingsBackup {
+            settings: db.get_settings(None).unwrap(),
+            kana_trainer: Some(reloaded.trainer.clone()),
+            grammar_trainer: None,
+        };
+        let json = serde_json::to_string_pretty(&exported).unwrap();
+        let mut previous: serde_json::Value = serde_json::from_str(&json).unwrap();
+        previous["kana_trainer"]["preferences"]["audio"] = true.into();
+        let imported: SettingsBackup = serde_json::from_value(previous).unwrap();
+        let destination = Database::open_in_memory().unwrap();
+        destination.save_settings(None, imported.settings.clone(), imported.kana_trainer.clone(), imported.grammar_trainer.clone()).unwrap();
+        assert_eq!(destination.get_kana_trainer().unwrap(), reloaded);
+        let stale = destination.get_kana_trainer().unwrap();
+        destination.save_settings(None, imported.settings, imported.kana_trainer, imported.grammar_trainer).unwrap();
+        assert_eq!(destination.save_kana_trainer(stale).unwrap(), None);
+    }
+
+    #[test]
+    fn grammar_trainer_survives_sqlite_and_backup_round_trip() {
+        use miiru_shared::{
+            SettingsBackup,
+            grammar::{
+                AnswerMode, ChapterStatus, GrammarListOrder, GrammarPath, GrammarPointState,
+                GrammarStatus, PracticeMode, StudyPageWidth, StudyTextSize,
+            },
+        };
+
+        let db = Database::open_in_memory().unwrap();
+        let mut saved = db.get_grammar_trainer().unwrap();
+        assert_eq!(saved.revision, 0);
+        saved.trainer.preferences.path = GrammarPath::N4;
+        saved.trainer.preferences.practice_mode = PracticeMode::FillNuance;
+        saved.trainer.preferences.answer_mode = AnswerMode::Choice;
+        saved.trainer.preferences.show_furigana = true;
+        saved.trainer.points.insert(
+            "kamoshirenai".into(),
+            GrammarPointState {
+                status: GrammarStatus::Learning,
+                note: "Heard in Frieren ep 1".into(),
+                next_checkin_ms: Some(1_700_000_000_000),
+                last_reviewed_ms: Some(1_699_900_000_000),
+                review_count: 2,
+                interval_hours: 24,
+                synced_from_chapter: None,
+            },
+        );
+        saved
+            .trainer
+            .chapters
+            .insert("yokubi-lesson-1".into(), ChapterStatus::Done);
+        saved.revision = db.save_grammar_trainer(saved.clone()).unwrap().unwrap();
+        assert_eq!(saved.revision, 1);
+
+        let reloaded = db.get_grammar_trainer().unwrap();
+        assert_eq!(reloaded, saved);
+
+        let mut settings = db.get_settings(None).unwrap();
+        assert!(!settings.shinchoku.use_grammar_trainer_stats);
+        assert!(!settings.shinchoku.include_grammar_in_forecasts);
+        assert_eq!(
+            settings.study.grammar_list_order,
+            GrammarListOrder::CompletedAtBottom
+        );
+        assert_eq!(settings.study.text_size, StudyTextSize::Default);
+        assert_eq!(settings.study.page_width, StudyPageWidth::Default);
+        settings.subtitles.highlight_learning_grammar = true;
+        settings.shinchoku.use_grammar_trainer_stats = true;
+        settings.shinchoku.include_grammar_in_forecasts = true;
+        settings.study.grammar_list_order = GrammarListOrder::LearningFirst;
+        settings.study.text_size = StudyTextSize::Large;
+        settings.study.page_width = StudyPageWidth::Wide;
+        db.save_settings(None, settings.clone(), None, Some(reloaded.trainer.clone()))
+            .unwrap();
+
+        let exported = SettingsBackup {
+            settings: db.get_settings(None).unwrap(),
+            kana_trainer: None,
+            grammar_trainer: Some(db.get_grammar_trainer().unwrap().trainer),
+        };
+        let raw = serde_json::to_string_pretty(&exported).unwrap();
+        let imported: SettingsBackup = serde_json::from_str(&raw).unwrap();
+
+        let dest = Database::open_in_memory().unwrap();
+        dest.save_settings(
+            None,
+            imported.settings,
+            imported.kana_trainer,
+            imported.grammar_trainer,
+        )
+        .unwrap();
+        let dest_settings = dest.get_settings(None).unwrap();
+        assert!(dest_settings.subtitles.highlight_learning_grammar);
+        assert!(dest_settings.shinchoku.use_grammar_trainer_stats);
+        assert!(dest_settings.shinchoku.include_grammar_in_forecasts);
+        assert_eq!(
+            dest_settings.study.grammar_list_order,
+            GrammarListOrder::LearningFirst
+        );
+        assert_eq!(dest_settings.study.text_size, StudyTextSize::Large);
+        assert_eq!(dest_settings.study.page_width, StudyPageWidth::Wide);
+        assert_eq!(dest.get_grammar_trainer().unwrap().trainer, reloaded.trainer);
+    }
+
+    #[test]
     fn default_settings_include_requested_trackers_and_themes() {
         let db = Database::open_in_memory().unwrap();
         let settings = db.get_settings(None).unwrap();
@@ -1530,7 +1819,7 @@ mod tests {
             is_builtin: false,
         });
 
-        db.save_settings(None, settings).unwrap();
+        db.save_settings(None, settings, None, None).unwrap();
         let reloaded = db.get_settings(None).unwrap();
         assert_eq!(reloaded.theme, ThemeId::RosePineMoon);
         assert_eq!(reloaded.subtitles.jimaku_api_key, "secret-jimaku-key");

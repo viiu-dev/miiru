@@ -1,10 +1,37 @@
-use aikyatchi::format_player_time;
+use std::{collections::BTreeMap, sync::Arc};
+
+use aikyatchi::{ButtonSize, PickerItem, SegmentedPicker, format_player_time};
 use leptos::{html, prelude::*};
-use miiru_shared::subtitles::{SubtitleCue, SubtitleTrack};
+use miiru_shared::{
+    grammar::{
+        EpisodeGrammarHit, GrammarCatalog, GrammarStatus, SavedGrammarTrainer,
+        extract_episode_grammar,
+    },
+    subtitles::{SubtitleCue, SubtitleTrack},
+};
 use wasm_bindgen::{JsCast, closure::Closure};
 use web_sys::{Element, FocusOptions, HtmlElement, ResizeObserver};
 
-use crate::icons::{IconBookmark, IconRefreshCw, IconSparkles};
+use crate::{
+    api,
+    icons::{IconBookmark, IconRefreshCw, IconSparkles},
+    pages::study::StudySync,
+};
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum SidebarTab {
+    #[default]
+    Transcript,
+    Grammar,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum EpisodeGrammarFilter {
+    #[default]
+    All,
+    New,
+    Learning,
+}
 
 const ROW_HEIGHT: usize = 88;
 const OVERSCAN: usize = 5;
@@ -46,8 +73,61 @@ pub fn Transcript(
     offset: RwSignal<i64>,
     active_position: Memo<Option<usize>>,
     seek: Callback<f64>,
+    on_open_grammar: Callback<String>,
     act: Callback<(SubtitleCue, Action)>,
 ) -> impl IntoView {
+    let study_sync = expect_context::<StudySync>();
+    let sidebar_tab = RwSignal::new(SidebarTab::Transcript);
+    let grammar_filter = RwSignal::new(EpisodeGrammarFilter::All);
+    let grammar_catalog = RwSignal::new(None::<Arc<GrammarCatalog>>);
+    let grammar_saved = RwSignal::new(SavedGrammarTrainer::default());
+    let grammar_loading = RwSignal::new(false);
+    let grammar_cache = RwSignal::new(None::<((String, usize), Vec<EpisodeGrammarHit>)>);
+    let cue_cursor = RwSignal::new(BTreeMap::<String, usize>::new());
+
+    // Lazy load grammar catalog + user state ONLY when Grammar sidebar tab is actually opened.
+    Effect::new(move |_| {
+        let is_grammar = open.get() && sidebar_tab.get() == SidebarTab::Grammar;
+        let _ver = study_sync.grammar_version.get();
+        if !is_grammar {
+            return;
+        }
+        let need_cat = grammar_catalog.with_untracked(Option::is_none);
+        if need_cat {
+            grammar_loading.set(true);
+        }
+        leptos::task::spawn_local(async move {
+            if need_cat && let Ok(cat) = api::fetch_grammar_catalog().await {
+                let _ = grammar_catalog.try_set(Some(Arc::new(cat)));
+            }
+            if let Ok(saved) = api::fetch_grammar_trainer().await {
+                let _ = grammar_saved.try_set(saved);
+            }
+            let _ = grammar_loading.try_set(false);
+        });
+    });
+
+    // Compute and cache episode grammar matches lazily per (track_id, cue_count).
+    Effect::new(move |_| {
+        if !open.get() || sidebar_tab.get() != SidebarTab::Grammar {
+            return;
+        }
+        let Some(cat) = grammar_catalog.get() else {
+            return;
+        };
+        let key_and_hits = track.with(|t| {
+            let t = t.as_ref()?;
+            let key = (t.id.clone(), t.cues.len());
+            if grammar_cache.with_untracked(|c| c.as_ref().is_some_and(|(k, _)| *k == key)) {
+                return None;
+            }
+            Some((key, extract_episode_grammar(&t.cues, &cat)))
+        });
+        if let Some(entry) = key_and_hits {
+            cue_cursor.set(BTreeMap::new());
+            grammar_cache.set(Some(entry));
+        }
+    });
     let list = NodeRef::<html::Div>::new();
     let viewport = RwSignal::new((0, ROW_HEIGHT * 6));
     let focused = RwSignal::new(None);
@@ -198,15 +278,37 @@ pub fn Transcript(
             aria-hidden=move || (!open.get()).then_some("true")
             on:keydown=navigate>
             <header class="ak-player-sidebar-header">
-                <div class="ak-player-sidebar-heading">
-                    <strong>"Subtitle Cues"</strong>
-                    <span class="ak-player-sidebar-count">{move || count.get()}</span>
+                <div class="ak-player-sidebar-heading miiru-transcript-tabs">
+                    <SegmentedPicker
+                        name="player-sidebar-tab"
+                        label="Sidebar view"
+                        size=ButtonSize::Small
+                        items=vec![
+                            PickerItem::new("transcript", "Transcript"),
+                            PickerItem::new("grammar", "Grammar"),
+                        ]
+                        selected=Signal::derive(move || match sidebar_tab.get() {
+                            SidebarTab::Transcript => "transcript".to_owned(),
+                            SidebarTab::Grammar => "grammar".to_owned(),
+                        })
+                        on_change=Callback::new(move |key: String| {
+                            sidebar_tab.set(if key == "grammar" {
+                                SidebarTab::Grammar
+                            } else {
+                                SidebarTab::Transcript
+                            });
+                        })
+                    />
+                    <Show when=move || sidebar_tab.get() == SidebarTab::Transcript>
+                        <span class="ak-player-sidebar-count">{move || count.get()}</span>
+                    </Show>
                 </div>
                 <button type="button" class="ak-player-modal-close" aria-label="Close sidebar"
                     tabindex=move || if open.get() { "0" } else { "-1" }
                     on:click=move |_| close()>"×"</button>
             </header>
             <div node_ref=list class="ak-player-sidebar-list miiru-transcript-list"
+                style:display=move || if sidebar_tab.get() == SidebarTab::Transcript { "block" } else { "none" }
                 on:scroll=move |_| update_viewport()
                 on:focusout=move |event: web_sys::FocusEvent| {
                     let remains_inside = event.related_target()
@@ -276,6 +378,124 @@ pub fn Transcript(
                     }/>
                 </div>
             </div>
+            <Show when=move || open.get() && sidebar_tab.get() == SidebarTab::Grammar>
+                <div class="ak-player-sidebar-list miiru-ep-grammar">
+                    <div class="miiru-ep-grammar-bar">
+                        <SegmentedPicker
+                            name="ep-grammar-filter"
+                            label="Filter episode grammar"
+                            size=ButtonSize::Small
+                            items=vec![
+                                PickerItem::new("all", "All"),
+                                PickerItem::new("new", "New"),
+                                PickerItem::new("learning", "Learning"),
+                            ]
+                            selected=Signal::derive(move || match grammar_filter.get() {
+                                EpisodeGrammarFilter::All => "all".to_owned(),
+                                EpisodeGrammarFilter::New => "new".to_owned(),
+                                EpisodeGrammarFilter::Learning => "learning".to_owned(),
+                            })
+                            on_change=Callback::new(move |key: String| {
+                                grammar_filter.set(match key.as_str() {
+                                    "new" => EpisodeGrammarFilter::New,
+                                    "learning" => EpisodeGrammarFilter::Learning,
+                                    _ => EpisodeGrammarFilter::All,
+                                });
+                            })
+                        />
+                    </div>
+                    {move || {
+                        if count.get() == 0 {
+                            return view! {
+                                <div class="ak-player-sidebar-empty">"No subtitle track loaded."</div>
+                            }.into_any();
+                        }
+                        if grammar_loading.get() {
+                            return view! {
+                                <div class="ak-player-sidebar-empty">"Scanning episode…"</div>
+                            }.into_any();
+                        }
+                        let filter = grammar_filter.get();
+                        let hits: Vec<EpisodeGrammarHit> = grammar_cache
+                            .with(|c| c.as_ref().map(|(_, v)| v.clone()).unwrap_or_default())
+                            .into_iter()
+                            .filter(|hit| {
+                                let st = grammar_saved.with(|s| s.trainer.point_status(&hit.point_id));
+                                match filter {
+                                    EpisodeGrammarFilter::All => true,
+                                    EpisodeGrammarFilter::New => st == GrammarStatus::New,
+                                    EpisodeGrammarFilter::Learning => st == GrammarStatus::Learning,
+                                }
+                            })
+                            .collect();
+                        if hits.is_empty() {
+                            return view! {
+                                <div class="ak-player-sidebar-empty">"No matching grammar in this episode."</div>
+                            }.into_any();
+                        }
+                        view! {
+                            <ul class="miiru-ep-grammar-list">
+                                {hits.into_iter().map(|hit| {
+                                    let pid_jump = hit.point_id.clone();
+                                    let pid_open = hit.point_id.clone();
+                                    let pid_status = hit.point_id.clone();
+                                    let positions = hit.cue_positions.clone();
+                                    let occ_count = positions.len();
+                                    view! {
+                                        <li class="miiru-ep-grammar-row">
+                                            <button
+                                                type="button"
+                                                class="miiru-ep-grammar-jump"
+                                                on:click=move |_| {
+                                                    if positions.is_empty() {
+                                                        return;
+                                                    }
+                                                    let idx = cue_cursor.with_untracked(|m| m.get(&pid_jump).copied().unwrap_or(0)) % positions.len();
+                                                    let pos = positions[idx];
+                                                    cue_cursor.update(|m| {
+                                                        m.insert(pid_jump.clone(), (idx + 1) % positions.len());
+                                                    });
+                                                    let target_sec = track.with_untracked(|t| {
+                                                        t.as_ref()?.cues.get(pos).map(|c| {
+                                                            super::cue_media_time(c.start_ms, offset.get_untracked()) as f64 / 1000.0
+                                                        })
+                                                    });
+                                                    if let Some(sec) = target_sec {
+                                                        seek.run(sec);
+                                                    }
+                                                }
+                                            >
+                                                <span class="miiru-ep-grammar-main">
+                                                    <span class="miiru-ep-grammar-pat" lang="ja">{hit.pattern}</span>
+                                                    <span class="miiru-ep-grammar-meaning">{hit.meaning}</span>
+                                                </span>
+                                                <span class="miiru-ep-grammar-meta">
+                                                    <span class="grammar-hit-count">{format!("{occ_count}×")}</span>
+                                                    <span class="grammar-row-level">{hit.level.as_str()}</span>
+                                                    {move || {
+                                                        let st = grammar_saved.with(|s| s.trainer.point_status(&pid_status));
+                                                        (st != GrammarStatus::New).then(|| view! {
+                                                            <span class="grammar-status-dot" data-status=st.key() />
+                                                        })
+                                                    }}
+                                                </span>
+                                            </button>
+                                            <button
+                                                type="button"
+                                                class="miiru-ep-grammar-open"
+                                                aria-label="Open grammar page"
+                                                on:click=move |_| on_open_grammar.run(pid_open.clone())
+                                            >
+                                                "↗"
+                                            </button>
+                                        </li>
+                                    }
+                                }).collect_view()}
+                            </ul>
+                        }.into_any()
+                    }}
+                </div>
+            </Show>
         </aside>
     }
 }

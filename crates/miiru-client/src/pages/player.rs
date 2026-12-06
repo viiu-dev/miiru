@@ -41,7 +41,7 @@ use miiru_shared::{
     },
     suggest_anime_search_queries,
 };
-use analysis::{EpisodeStatistics, WordSegmenter, highlight_index, render_highlighted_text};
+use analysis::{EpisodeStatistics, WordSegmenter, highlight_index};
 use downloads::EpisodeDownload;
 use notice::{Notice, NoticeAction, Notices};
 use wasm_bindgen::{JsCast, closure::Closure};
@@ -333,6 +333,7 @@ pub fn PlayerPage(
     mined_words: RwSignal<Vec<MinedWordRecord>>,
     bookmarks: RwSignal<Vec<BookmarkedCueRecord>>,
     on_back_home: Callback<()>,
+    on_open_grammar: Callback<String>,
     shortcuts_enabled: Signal<bool>,
 ) -> impl IntoView {
     let _stage_ref = NodeRef::<html::Div>::new();
@@ -539,6 +540,34 @@ pub fn PlayerPage(
             fetch_deck(true);
         }
     });
+    let study_sync = expect_context::<crate::pages::study::StudySync>();
+    let learning_matchers = RwSignal::new(Vec::<miiru_shared::grammar::LearningMatcherItem>::new());
+    let active_grammar_note = RwSignal::new(None::<(String, String, String, String)>);
+
+    Effect::new(move |_| {
+        let enabled = settings.with(|s| s.subtitles.highlight_learning_grammar);
+        let _version = study_sync.grammar_version.get();
+        if !enabled {
+            learning_matchers.set(Vec::new());
+            active_grammar_note.set(None);
+            return;
+        }
+        leptos::task::spawn_local(async move {
+            if let Ok(items) = api::fetch_learning_matchers().await {
+                let _ = learning_matchers.try_set(items);
+            }
+        });
+    });
+
+    let grammar_highlight_index = Memo::new(move |_| {
+        if !settings.with(|s| s.subtitles.highlight_learning_grammar) {
+            return std::sync::Arc::new(miiru_shared::grammar::GrammarHighlightIndex::default());
+        }
+        learning_matchers.with(|items| {
+            std::sync::Arc::new(miiru_shared::grammar::GrammarHighlightIndex::compile(items))
+        })
+    });
+
     let known_word_index = Memo::new(move |_| {
         let cfg = settings.with(AppSettings::anki_highlights);
         let local = if cfg.enabled {
@@ -4148,6 +4177,7 @@ pub fn PlayerPage(
                             offset=subtitle_offset_ms
                             active_position=transcript_position
                             seek=Callback::new(seek_to)
+                            on_open_grammar=on_open_grammar
                             act=Callback::new(move |(cue, action)| {
                                 match action {
                                     transcript::Action::Bookmark => bookmark_cue(cue, None),
@@ -4253,6 +4283,38 @@ pub fn PlayerPage(
                                         }
                                     }
                                 />
+                                <Show when=move || active_grammar_note.with(Option::is_some)>
+                                    {move || active_grammar_note.get().map(|(point_id, pattern, level, meaning)| {
+                                        view! {
+                                            <div
+                                                class="sub-grammar-note"
+                                                on:click=move |ev: web_sys::MouseEvent| ev.stop_propagation()
+                                            >
+                                                <span class="sub-grammar-note-pattern" lang="ja">{pattern}</span>
+                                                <span class="sub-grammar-note-level">{level}</span>
+                                                <span class="sub-grammar-note-meaning">{meaning}</span>
+                                                <button
+                                                    type="button"
+                                                    class="sub-grammar-note-btn"
+                                                    on:click=move |_| {
+                                                        active_grammar_note.set(None);
+                                                        on_open_grammar.run(point_id.clone());
+                                                    }
+                                                >
+                                                    "Open"
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    class="sub-grammar-note-btn"
+                                                    aria-label="Close"
+                                                    on:click=move |_| active_grammar_note.set(None)
+                                                >
+                                                    "×"
+                                                </button>
+                                            </div>
+                                        }
+                                    })}
+                                </Show>
                                 <For
                                     each=move || active_cues.get()
                                     key=|c| format!("{}-{}", c.index, c.text)
@@ -4280,7 +4342,13 @@ pub fn PlayerPage(
                                             >
                                                 {move || {
                                                     let idx = known_word_index.get();
-                                                    render_highlighted_text(&cue_text, &idx)
+                                                    let g_idx = grammar_highlight_index.get();
+                                                    analysis::render_subtitle_text(
+                                                        &cue_text,
+                                                        &idx,
+                                                        &g_idx,
+                                                        Callback::new(move |info| active_grammar_note.set(Some(info))),
+                                                    )
                                                 }}
                                             </div>
                                         }

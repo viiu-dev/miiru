@@ -2,6 +2,7 @@ mod watch_together;
 mod db;
 mod discord;
 mod episode;
+mod grammar;
 mod jimaku;
 mod mining;
 mod paths;
@@ -175,9 +176,12 @@ async fn main() -> anyhow::Result<()> {
     let app = Router::new()
         .route("/", get(serve_index))
         .route("/api/health", get(health_check))
+        .route("/favicon.svg", get(serve_favicon))
+        .route("/favicon.ico", get(serve_favicon))
         .route("/style.css", get(serve_css))
         .route("/assets/aikyatchi.css", get(serve_aikyatchi_css))
         .route("/assets/aikyatchi.js", get(serve_aikyatchi_js))
+        .nest_service("/assets/fonts", ServeDir::new(assets_dir.join("fonts")))
         .nest_service("/pkg", ServeDir::new(pkg_dir))
         // Tracker search & FlareSolverr
         .route("/api/search", get(search_torrents))
@@ -253,6 +257,38 @@ async fn main() -> anyhow::Result<()> {
                     get(episode::chapters),
                 )
                 .route("/api/settings", get(get_settings).put(put_settings))
+                .route("/api/study/kana", get(get_kana_trainer).put(put_kana_trainer))
+                .route("/api/study/kana/reset", post(reset_kana_stats))
+                .route("/api/study/grammar/catalog", get(grammar::get_catalog))
+                .route(
+                    "/api/study/grammar",
+                    get(grammar::get_grammar_trainer).put(grammar::put_grammar_trainer),
+                )
+                .route("/api/study/grammar/progress", get(grammar::get_grammar_progress))
+                .route(
+                    "/api/study/grammar/learning-matchers",
+                    get(grammar::get_learning_matchers),
+                )
+                .route(
+                    "/api/study/grammar/seen-ids",
+                    get(grammar::get_seen_grammar_ids),
+                )
+                .route(
+                    "/api/study/grammar/seen-counts",
+                    get(grammar::get_seen_grammar_counts),
+                )
+                .route(
+                    "/api/study/grammar/audio",
+                    get(grammar::get_grammar_audio_clip),
+                )
+                .route(
+                    "/api/study/grammar/reset",
+                    post(grammar::reset_grammar_trainer),
+                )
+                .route(
+                    "/api/study/grammar/examples/{id}",
+                    get(grammar::get_grammar_examples),
+                )
                 .route("/api/shinchoku/test", post(shinchoku::test_connection))
                 .route("/api/shinchoku/playback", post(shinchoku::queue_playback))
                 .route(
@@ -352,6 +388,24 @@ async fn serve_index(State(state): State<AppState>) -> Response {
     }
 }
 
+async fn serve_favicon(State(state): State<AppState>) -> Response {
+    let path = state.assets_dir.join("favicon.svg");
+    match tokio::fs::read_to_string(&path).await {
+        Ok(svg) => (
+            [
+                (header::CONTENT_TYPE, "image/svg+xml; charset=utf-8"),
+                (header::CACHE_CONTROL, "public, max-age=86400"),
+            ],
+            svg,
+        )
+            .into_response(),
+        Err(e) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("missing favicon.svg at {}: {e}", path.display()),
+        ),
+    }
+}
+
 async fn serve_css(State(state): State<AppState>) -> Response {
     let path = state.assets_dir.join("style.css");
     match tokio::fs::read_to_string(&path).await {
@@ -392,7 +446,11 @@ async fn get_settings(State(state): State<AppState>) -> Response {
 
 async fn put_settings(
     State(state): State<AppState>,
-    Json(payload): Json<AppSettings>,
+    Json(miiru_shared::SettingsBackup {
+        settings: payload,
+        kana_trainer,
+        grammar_trainer,
+    }): Json<miiru_shared::SettingsBackup>,
 ) -> Response {
     if let Err(error) = shinchoku::validate_settings(&payload.shinchoku) {
         return json_error(StatusCode::BAD_REQUEST, error);
@@ -401,7 +459,10 @@ async fn put_settings(
     state
         .streams
         .update_cache_mb(payload.general.stream_cache_mb);
-    match state.db.save_settings(None, payload) {
+    match state
+        .db
+        .save_settings(None, payload, kana_trainer, grammar_trainer)
+    {
         Ok(saved) => {
             if old_settings
                 .as_ref()
@@ -424,6 +485,40 @@ async fn put_settings(
             Json(saved).into_response()
         }
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn get_kana_trainer(State(state): State<AppState>) -> Response {
+    match state.db.get_kana_trainer() {
+        Ok(saved) => Json(saved).into_response(),
+        Err(error) => json_error(StatusCode::INTERNAL_SERVER_ERROR, error),
+    }
+}
+
+async fn put_kana_trainer(
+    State(state): State<AppState>,
+    Json(saved): Json<miiru_shared::kana::SavedTrainer>,
+) -> Response {
+    match state.db.save_kana_trainer(saved) {
+        Ok(Some(revision)) => Json(revision).into_response(),
+        Ok(None) => json_error(StatusCode::CONFLICT, "Kana data changed. Reopen Study to load the saved version."),
+        Err(error) => json_error(StatusCode::INTERNAL_SERVER_ERROR, error),
+    }
+}
+
+async fn reset_kana_stats(State(state): State<AppState>) -> Response {
+    let mut saved = match state.db.get_kana_trainer() {
+        Ok(s) => s,
+        Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, error),
+    };
+    saved.trainer.stats.clear();
+    match state.db.save_kana_trainer(saved) {
+        Ok(Some(revision)) => Json(revision).into_response(),
+        Ok(None) => json_error(
+            StatusCode::CONFLICT,
+            "Kana data changed. Reopen Study and try again.",
+        ),
+        Err(error) => json_error(StatusCode::INTERNAL_SERVER_ERROR, error),
     }
 }
 

@@ -20,6 +20,7 @@ use pages::{
     player::PlayerPage,
     settings::{SettingsPage, SettingsTab},
     statistics::StatisticsPage,
+    study::{StudyPage, StudySync},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +29,7 @@ pub enum ActiveRoute {
     Library,
     Player,
     Statistics,
+    Study,
     Settings,
 }
 
@@ -38,6 +40,7 @@ impl ActiveRoute {
             ActiveRoute::Library => "library",
             ActiveRoute::Player => "player",
             ActiveRoute::Statistics => "statistics",
+            ActiveRoute::Study => "study",
             ActiveRoute::Settings => "settings",
         }
     }
@@ -90,6 +93,9 @@ fn parse_hash(raw: &str) -> (ActiveRoute, Option<SettingsTab>) {
             .and_then(SettingsTab::from_slug);
         return (ActiveRoute::Settings, tab);
     }
+    if lower == "study" || lower.starts_with("study/") {
+        return (ActiveRoute::Study, None);
+    }
     match lower.as_str() {
         "library" => (ActiveRoute::Library, None),
         "player" => (ActiveRoute::Player, None),
@@ -104,6 +110,7 @@ fn route_hash(route: ActiveRoute, settings_tab: SettingsTab) -> String {
         ActiveRoute::Library => "#library".to_string(),
         ActiveRoute::Player => "#player".to_string(),
         ActiveRoute::Statistics => "#statistics".to_string(),
+        ActiveRoute::Study => "#study".to_string(),
         ActiveRoute::Settings => format!("#settings/{}", settings_tab.slug()),
     }
 }
@@ -154,6 +161,10 @@ fn nav_icon_player() -> AnyView {
 
 fn nav_icon_statistics() -> AnyView {
     view! { <IconSliders size=15 /> }.into_any()
+}
+
+fn nav_icon_study() -> AnyView {
+    view! { <icons::IconBookOpen size=18 /> }.into_any()
 }
 
 fn nav_icon_settings() -> AnyView {
@@ -338,10 +349,18 @@ fn App() -> impl IntoView {
         }
     });
 
+    let study_sync = StudySync::new();
+    provide_context(study_sync);
+    let study_open = Signal::derive(move || route.get() == ActiveRoute::Study);
+    let study_visited = Memo::new(move |previous: Option<&bool>| {
+        study_open.get() || previous.copied().unwrap_or(false)
+    });
+
     let nav_items = vec![
         make_nav_item("search", "Search", nav_icon_search),
         make_nav_item("library", "Library", nav_icon_library),
         make_nav_item("player", "Player", nav_icon_player),
+        make_nav_item("study", "Study", nav_icon_study),
         make_nav_item("statistics", "Statistics", nav_icon_statistics),
         make_nav_item("settings", "Settings", nav_icon_settings),
     ];
@@ -370,14 +389,15 @@ fn App() -> impl IntoView {
                     </div>
                 </header>
 
-                <main data-ak-motion=move || route.get().nav_key() class="miiru-main" class:is-player-stage=move || is_player_stage.get()>
+                <main data-ak-motion=move || route.get().nav_key() class="miiru-main" class:is-player-stage=move || is_player_stage.get() class:is-study-stage=move || study_open.get()>
 
-                    <Show when=move || !is_player_stage.get()>
+                    <Show when=move || !is_player_stage.get() && !study_open.get()>
                         <h1 class="miiru-page-title">{move || match route.get() {
                             ActiveRoute::Search => "Search",
                             ActiveRoute::Library => "Library",
                             ActiveRoute::Player => "Player",
                             ActiveRoute::Statistics => "Statistics",
+                            ActiveRoute::Study => "Study",
                             ActiveRoute::Settings => "Settings",
                         }}</h1>
                     </Show>
@@ -458,17 +478,47 @@ fn App() -> impl IntoView {
                                     mined_words=mined_words
                                     bookmarks=bookmarks
                                     on_back_home=on_back_home
-                                    shortcuts_enabled=Signal::derive(move || route.get() != ActiveRoute::Statistics)
+                                    on_open_grammar=Callback::new(move |point_id: String| {
+                                        study_sync.open_grammar_point.set(Some(point_id));
+                                        navigate_to(ActiveRoute::Study);
+                                    })
+                                    shortcuts_enabled=Signal::derive(move || !matches!(route.get(), ActiveRoute::Statistics | ActiveRoute::Study))
                                 />
                             </div>
                         }
                     />
+
+                    <Show when=move || study_visited.get()>
+                        <div hidden=move || !study_open.get()>
+                            <StudyPage
+                                active=study_open
+                                study_settings=Signal::derive(move || saved_settings.with(|s| s.study.clone()))
+                                on_open_player=on_open_player
+                            />
+                        </div>
+                    </Show>
 
                     <Show when=move || route.get() == ActiveRoute::Statistics>
                         <StatisticsPage
                             configured=Signal::derive(move || saved_settings.with(|s| s.shinchoku.is_configured()))
                             shinchoku_url=Signal::derive(move || saved_settings.with(|s| s.shinchoku.url.clone()))
                             shinchoku_preset=Signal::derive(move || saved_settings.with(|s| s.shinchoku.normalized_preset().to_string()))
+                            use_grammar_stats=Signal::derive(move || saved_settings.with(|s| s.shinchoku.use_grammar_trainer_stats))
+                            include_grammar_in_forecasts=Signal::derive(move || saved_settings.with(|s| s.shinchoku.include_grammar_in_forecasts))
+                            on_toggle_forecast_grammar=Callback::new(move |checked: bool| {
+                                let mut next = saved_settings.get_untracked();
+                                if !next.shinchoku.use_grammar_trainer_stats {
+                                    return;
+                                }
+                                next.shinchoku.include_grammar_in_forecasts = checked;
+                                settings.update(|s| s.shinchoku.include_grammar_in_forecasts = checked);
+                                saved_settings.set(next.clone());
+                                leptos::task::spawn_local(async move {
+                                    if let Ok(saved) = api::save_settings(&next).await {
+                                        saved_settings.try_set(saved);
+                                    }
+                                });
+                            })
                             on_configure=Callback::new(move |()| {
                                 settings_tab.set(SettingsTab::Shinchoku);
                                 navigate_to(ActiveRoute::Settings);

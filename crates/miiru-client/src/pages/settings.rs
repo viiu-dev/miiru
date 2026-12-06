@@ -8,15 +8,16 @@ use miiru_shared::{
     AppSettings, DiscordActivityType, DiscordStatusResponse, FlareSolverrManageStatus,
     OpEdSpeedMode, TrackerConfig, TrackerKind, mining::AnkiHighlights,
 };
-use wasm_bindgen::{JsCast, closure::Closure};
-use web_sys::{Blob, BlobPropertyBag, FileReader, HtmlAnchorElement, HtmlInputElement, Url};
+use wasm_bindgen::JsCast;
+use wasm_bindgen_futures::JsFuture;
+use web_sys::{Blob, BlobPropertyBag, HtmlAnchorElement, HtmlInputElement, Url};
 
 use crate::{
     api,
     icons::{
-        IconCaptions, IconCheck, IconDownload, IconEye, IconEyeOff, IconPalette, IconPlay,
-        IconPlus, IconRadio, IconRefreshCw, IconSliders, IconSparkles, IconSquare, IconTrash2,
-        IconUpload, IconUsers,
+        IconBookOpen, IconCaptions, IconCheck, IconDownload, IconEye, IconEyeOff, IconPalette,
+        IconPlay, IconPlus, IconRadio, IconRefreshCw, IconSliders, IconSparkles, IconSquare,
+        IconTrash2, IconUpload, IconUsers,
     },
     pages::player::controls_config::{
         default_player_bar_layout, player_bar_customizer_items, resolve_player_bar_layout,
@@ -30,6 +31,8 @@ mod mining;
 use mining::MiningSettingsPanel;
 mod shinchoku;
 use shinchoku::ShinchokuSettings;
+mod study;
+use study::StudySettings;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
@@ -42,6 +45,7 @@ pub enum SettingsTab {
     WatchTogether,
     Discord,
     Shinchoku,
+    Study,
     Binds,
     Backup,
 }
@@ -58,6 +62,7 @@ impl SettingsTab {
             SettingsTab::WatchTogether => "watch-together",
             SettingsTab::Discord => "discord",
             SettingsTab::Shinchoku => "shinchoku",
+            SettingsTab::Study => "study",
             SettingsTab::Binds => "binds",
             SettingsTab::Backup => "backup",
         }
@@ -74,6 +79,7 @@ impl SettingsTab {
             "watch-together" => Some(SettingsTab::WatchTogether),
             "discord" => Some(SettingsTab::Discord),
             "shinchoku" => Some(SettingsTab::Shinchoku),
+            "study" => Some(SettingsTab::Study),
             "binds" => Some(SettingsTab::Binds),
             "backup" => Some(SettingsTab::Backup),
             _ => None,
@@ -107,6 +113,9 @@ fn tab_icon_discord() -> AnyView {
 }
 fn tab_icon_shinchoku() -> AnyView {
     view! { <IconSliders size=15 /> }.into_any()
+}
+fn tab_icon_study() -> AnyView {
+    view! { <IconBookOpen size=15 /> }.into_any()
 }
 fn tab_icon_binds() -> AnyView {
     view! { <IconCheck size=15 /> }.into_any()
@@ -200,14 +209,37 @@ pub fn SettingsPage(
         persist_settings(settings.get_untracked(), "Settings saved cleanly.");
     });
 
+    let study_sync = expect_context::<super::study::StudySync>();
     let export_json = move |_| {
         let current = settings.get_untracked();
-        let Ok(pretty) = serde_json::to_string_pretty(&current) else {
-            save_banner.set(Some((false, "Failed serializing settings.".to_string())));
-            return;
-        };
+        saving.set(true);
+        leptos::task::spawn_local(async move {
+            match (
+                api::fetch_kana_trainer().await,
+                api::fetch_grammar_trainer().await,
+            ) {
+                (Ok(kana), Ok(grammar)) => {
+                    let backup = miiru_shared::SettingsBackup {
+                        settings: current,
+                        kana_trainer: Some(kana.trainer),
+                        grammar_trainer: Some(grammar.trainer),
+                    };
+                    match serde_json::to_string_pretty(&backup) {
+                        Ok(pretty) => download_settings_json(&pretty),
+                        Err(error) => save_banner.set(Some((false, format!("Failed serializing settings. {error}")))),
+                    }
+                }
+                (Err(error), _) | (_, Err(error)) => {
+                    save_banner.set(Some((false, format!("Could not export Study data. {error}"))));
+                }
+            }
+            saving.set(false);
+        });
+    };
+
+    fn download_settings_json(pretty: &str) {
         let parts = js_sys::Array::new();
-        parts.push(&wasm_bindgen::JsValue::from_str(&pretty));
+        parts.push(&wasm_bindgen::JsValue::from_str(pretty));
         let opts = BlobPropertyBag::new();
         opts.set_type("application/json");
         let Ok(blob) = Blob::new_with_str_sequence_and_options(&parts, &opts) else {
@@ -225,7 +257,7 @@ pub fn SettingsPage(
             anchor.click();
         }
         let _ = Url::revoke_object_url(&url);
-    };
+    }
 
     let on_import_file = move |ev: leptos::ev::Event| {
         let target: HtmlInputElement = event_target(&ev);
@@ -235,33 +267,42 @@ pub fn SettingsPage(
         let Some(file) = files.get(0) else {
             return;
         };
-        let Ok(reader) = FileReader::new() else {
-            return;
-        };
-        let reader_clone = reader.clone();
-        let onload = Closure::wrap(Box::new(move |_e: web_sys::Event| {
-            if let Ok(result) = reader_clone.result()
-                && let Some(text) = result.as_string()
-            {
-                match serde_json::from_str::<AppSettings>(&text) {
-                    Ok(imported) => {
-                        settings.set(imported.clone());
-                        persist_settings(imported, "Imported settings saved to server.");
-                    }
-                    Err(e) => {
-                        save_banner.set(Some((
-                            false,
-                            format!("Invalid settings JSON file: {e}"),
-                        )));
-                    }
-                }
-            }
-        }) as Box<dyn FnMut(web_sys::Event)>);
-        reader.set_onload(Some(onload.as_ref().unchecked_ref()));
-        onload.forget();
-        save_banner.set(None);
-        let _ = reader.read_as_text(&file);
         target.set_value("");
+        if saving.get_untracked() || study_sync.saving.get_untracked() {
+            return;
+        }
+        saving.set(true);
+        study_sync.restoring.set(true);
+        save_banner.set(None);
+        leptos::task::spawn_local(async move {
+            let result = async {
+                let text = JsFuture::from(file.text())
+                    .await
+                    .ok()
+                    .and_then(|value| value.as_string())
+                    .ok_or_else(|| "Could not read backup file.".to_owned())?;
+                let imported: miiru_shared::SettingsBackup = serde_json::from_str(&text)
+                    .map_err(|error| format!("Invalid settings JSON file. {error}"))?;
+                let includes_study =
+                    imported.kana_trainer.is_some() || imported.grammar_trainer.is_some();
+                let restored = api::restore_settings(&imported).await?;
+                Ok::<_, String>((restored, includes_study))
+            }.await;
+            match result {
+                Ok((restored, includes_study)) => {
+                    saved_settings.set(restored.clone());
+                    settings.set(restored);
+                    if includes_study {
+                        study_sync.restored.update(|n| *n += 1);
+                        study_sync.grammar_version.update(|n| *n += 1);
+                    }
+                    save_banner.set(Some((true, "Imported settings saved to server.".to_owned())));
+                }
+                Err(error) => save_banner.set(Some((false, format!("Could not restore backup. {error}")))),
+            }
+            study_sync.restoring.set(false);
+            saving.set(false);
+        });
     };
 
     let add_custom_tracker = move |ev: leptos::ev::SubmitEvent| {
@@ -325,6 +366,7 @@ pub fn SettingsPage(
         NavItem::new("watch-together", "Watch together", "#settings/watch-together").with_icon(tab_icon_watch_together),
         NavItem::new("discord", "Discord RPC", "#settings/discord").with_icon(tab_icon_discord),
         NavItem::new("shinchoku", "Shinchoku", "#settings/shinchoku").with_icon(tab_icon_shinchoku),
+        NavItem::new("study", "Study", "#settings/study").with_icon(tab_icon_study),
         NavItem::new("binds", "Keybinds", "#settings/binds").with_icon(tab_icon_binds),
         NavItem::new("backup", "Backup & Restore", "#settings/backup").with_icon(tab_icon_backup),
     ];
@@ -1008,6 +1050,11 @@ pub fn SettingsPage(
                                             label="Blur subtitles during playback for audio training (clear when hovered or paused)"
                                             checked=Signal::derive(move || settings.get().subtitles.blur_subtitles)
                                             on_change=Callback::new(move |c| settings.update(|s| s.subtitles.blur_subtitles = c))
+                                        />
+                                        <Checkbox
+                                            label="Highlight learning grammar in subtitles"
+                                            checked=Signal::derive(move || settings.get().subtitles.highlight_learning_grammar)
+                                            on_change=Callback::new(move |c| settings.update(|s| s.subtitles.highlight_learning_grammar = c))
                                         />
                                     </div>
 
@@ -1904,6 +1951,11 @@ pub fn SettingsPage(
                         <ShinchokuSettings settings=settings on_save=save_current_action />
                     </Show>
 
+                    // 9. Study
+                    <Show when=move || active_tab.get() == SettingsTab::Study>
+                        <StudySettings settings=settings on_save=save_current_action />
+                    </Show>
+
                     // 9. Keybinds
                     <Show when=move || active_tab.get() == SettingsTab::Binds>
                         <BindSettings settings=settings />
@@ -1917,10 +1969,11 @@ pub fn SettingsPage(
                             <div class="miiru-card-grid">
                                 <Section
                                     title="Export Configuration"
-                                    description="Download all current preferences, trackers, styling rules, and integrations as miiru-settings.json."
+                                    description="Download settings and study progress as miiru-settings.json."
                                 >
                                     <Button
                                         variant=ButtonVariant::Primary
+                                        disabled=Signal::derive(move || saving.get() || study_sync.saving.get())
                                         on_press=Callback::new(export_json)
                                     >
                                         <IconDownload size=15 />
@@ -1942,6 +1995,7 @@ pub fn SettingsPage(
                                         />
                                         <Button
                                             variant=ButtonVariant::Secondary
+                                            disabled=Signal::derive(move || saving.get() || study_sync.saving.get())
                                             on_press=Callback::new(move |_| {
                                                 if let Some(el) = import_input_ref.get_untracked() {
                                                     el.click();

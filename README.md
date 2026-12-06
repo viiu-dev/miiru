@@ -19,7 +19,7 @@ Miiru is structured as a four-crate Cargo workspace so the client, server, launc
 ```text
 crates/
 ├── miiru-shared/   # Shared domain types, 13 aikyatchi theme keys, SRT/VTT/ASS subtitle parser
-├── miiru-client/   # Leptos 0.8 + aikyatchi WebAssembly SPA (Search, Library, Player + Yomitan DOM overlay, Statistics, Settings)
+├── miiru-client/   # Leptos 0.8 + aikyatchi WebAssembly SPA (Search, Library, Player + Yomitan DOM overlay, Statistics, Study, Settings)
 ├── miiru-server/   # Axum HTTP API, librqbit ephemeral HTTP Range streaming, user-configured indexers, FlareSolverr, Jimaku.cc, SQLite
 └── miiru-launcher/ # Lightweight native Rust desktop launcher (StatusNotifierItem tray, freedesktop notifications, single-instance)
 ```
@@ -105,6 +105,12 @@ The **Source** field contains a local Miiru link to the same torrent, file, and 
 ## Shinchoku and Statistics
 
 The icon rail keeps Settings at the bottom. On narrow screens, navigation moves to the bottom edge.
+
+### Kana practice
+
+Open **Study → Kana** and type romaji to advance. Use **Options** to choose a script and practice mode. **Space** reveals the answer. **Enter** checks an answer explicitly. A missed card returns after three other prompts when the deck has enough alternatives. Options also holds the prompt font and adaptive practice controls. The three prompt fonts are included for offline use.
+
+**Characters** opens the sound picker, which starts with the 46 Gojuon sounds. A sound selection applies to both scripts and also narrows Similar Pairs. Words uses a separate deck. **Reset session** clears the session counters. Lifetime accuracy, response times, and preferences are saved automatically and travel with **Settings → Backup & Restore**.
 
 Statistics opens with Japanese learning progress, followed by the seven-day metric history. Bars appear in sequence, label nonzero values and highlight the inspected day. Longer ranges fit the plot width. Inspect a column or open **View chart data** for its exact value. Choose **Trend** for cumulative totals. The 30-day study breakdown compares active days across categories. Each day with a recorded increase counts once per category. Changing the date range moves shared days into position. **Forecasts** plots recorded vocabulary and kanji totals, then extends them using up to 90 days of net growth. Hover, tap, or use the arrow keys to inspect dates and milestone markers. Colored JLPT intervals above the plot span the completion months estimated from up to 90 days of growth and the last 30 days when enough recent readings exist. Each estimate waits for both words and kanji, plus immersion when selected. The Today guide separates solid recorded lines from dotted projections. Switch between all milestones and the next 90 days, or expand **View chart data** for milestone dates and exact readings. The bullseye marks your custom goal. Hover inside a band for its level or near the goal to snap to its reading. In Goal estimate, enter a custom words/day pace to model the personal goal. Clear it to use your measured pace. Change both goals together to estimate when the last target will be reached. A projection needs at least 14 days of pace history. With **Viiset**, **Include immersion hours** adds listening, watching and reading time to the calendar and estimates. The optional planning targets scale the 1,500-hour Viiset goal by each level’s vocabulary target (120, 225, 563, 900 and 1,500 hours from N5 to N1). **Watch & Mining** ranks titles by watch time and pairs mined terms with their source and later encounters. In **Log Entry**, select a metric tile to enter its hours, count, or percentage.
 

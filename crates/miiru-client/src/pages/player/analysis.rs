@@ -6,6 +6,7 @@ use std::{
 use aikyatchi::{Badge, Button, ButtonSize, ButtonVariant, EmptyState, Section, Tone};
 use leptos::prelude::*;
 use miiru_shared::{
+    grammar::GrammarHighlightIndex,
     mining::{AnkiHighlights, AnkiWord, CardKind},
     subtitles::{SubtitleCue, SubtitleTrack},
 };
@@ -157,6 +158,61 @@ pub fn render_highlighted_text(text: &str, index: &HighlightIndex) -> AnyView {
     }
     segments.push(text[untouched..].to_owned().into_any());
     segments.collect_view().into_any()
+}
+
+pub fn render_subtitle_text(
+    text: &str,
+    word_index: &HighlightIndex,
+    grammar_index: &GrammarHighlightIndex,
+    on_grammar_select: Callback<(String, String, String, String)>,
+) -> AnyView {
+    if grammar_index.is_empty() {
+        return render_highlighted_text(text, word_index);
+    }
+    let spans = grammar_index.find_spans(text);
+    if spans.is_empty() {
+        return render_highlighted_text(text, word_index);
+    }
+
+    let mut out = Vec::with_capacity(spans.len() * 2 + 1);
+    let mut cursor = 0;
+    for span in spans {
+        if span.start > cursor {
+            out.push(render_highlighted_text(&text[cursor..span.start], word_index));
+        }
+        let inner = render_highlighted_text(&text[span.start..span.end], word_index);
+        let payload_click = (
+            span.point_id.clone(),
+            miiru_shared::grammar::format_display_pattern(&span.pattern).0,
+            span.level.as_str().to_owned(),
+            span.meaning.clone(),
+        );
+        let payload_hover = payload_click.clone();
+        out.push(
+            view! {
+                <span
+                    class="sub-learning-grammar"
+                    on:click=move |ev: web_sys::MouseEvent| {
+                        ev.stop_propagation();
+                        on_grammar_select.run(payload_click.clone());
+                    }
+                    on:mouseenter=move |ev: web_sys::MouseEvent| {
+                        if ev.alt_key() {
+                            on_grammar_select.run(payload_hover.clone());
+                        }
+                    }
+                >
+                    {inner}
+                </span>
+            }
+            .into_any(),
+        );
+        cursor = span.end;
+    }
+    if cursor < text.len() {
+        out.push(render_highlighted_text(&text[cursor..], word_index));
+    }
+    out.collect_view().into_any()
 }
 
 pub struct WordSegmenter(Option<js_sys::Intl::Segmenter>);
