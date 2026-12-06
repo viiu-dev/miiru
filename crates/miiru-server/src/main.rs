@@ -1,13 +1,13 @@
 mod watch_together;
 mod conjugation;
 mod db;
-mod discord;
 mod episode;
 mod grammar;
 mod jimaku;
 mod mcp;
 mod mining;
 mod paths;
+mod pitch;
 mod plugins;
 mod releases;
 mod shinchoku;
@@ -28,7 +28,6 @@ use axum::{
     Router,
 };
 use db::Database;
-use discord::DiscordRpc;
 use futures::{future::join_all, StreamExt};
 use jimaku::JimakuClient;
 use miiru_shared::{
@@ -55,7 +54,6 @@ struct AppState {
     flaresolverr_mgr: FlareSolverrProcessManager,
     jimaku: JimakuClient,
     streams: Arc<StreamManager>,
-    discord: DiscordRpc,
     data_dir: PathBuf,
     plugin_write: Arc<tokio::sync::Mutex<()>>,
     mining_job: Arc<tokio::sync::Mutex<()>>,
@@ -142,13 +140,6 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
-    let (mined_count, latest_word) = db.mined_summary().unwrap_or_default();
-    let discord = DiscordRpc::start(
-        initial_settings.discord.clone(),
-        mined_count,
-        latest_word,
-    );
-
     let stats_cache = stats_cache::StatsCache::new(db.clone());
     let shinchoku_wake = Arc::new(tokio::sync::Notify::new());
     let state = AppState {
@@ -161,7 +152,6 @@ async fn main() -> anyhow::Result<()> {
         flaresolverr_mgr,
         jimaku: JimakuClient::new(http),
         streams,
-        discord,
         data_dir,
         plugin_write: Default::default(),
         mining_job: Arc::new(tokio::sync::Mutex::new(())),
@@ -314,6 +304,8 @@ async fn main() -> anyhow::Result<()> {
                     "/api/study/conjugation/sync-anki",
                     post(conjugation::sync_anki_conjugation_words),
                 )
+                .route("/api/episodes/readiness", get(get_episode_readiness))
+                .route("/api/pitch/lookup", post(lookup_pitch_accents))
                 .route("/mcp", post(mcp::handle_mcp_http))
                 .route("/api/mcp/token/generate", post(mcp::generate_token))
                 .route("/api/mcp/token/revoke", post(mcp::revoke_token))
@@ -359,8 +351,6 @@ async fn main() -> anyhow::Result<()> {
                 )
                 .route("/api/watch-together/rooms/{room_id}/join", post(watch_together::join_room))
                 .route("/api/watch-together/rooms/{room_id}/sync", post(watch_together::sync_room))
-                .route("/api/discord/status", get(get_discord_status))
-                .route("/api/discord/test", post(test_discord_connection))
                 .route(
                     "/api/watch-together/rooms/{room_id}/mined",
                     post(watch_together::share_mined).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
@@ -519,10 +509,51 @@ async fn put_settings(
                     .clear_namespace(stats_cache::NS_ANKI_KNOWN_WORDS);
                 state.stats_cache.mark_stale(stats_cache::NS_SHINCHOKU, None);
             }
-            state.discord.update_config(saved.discord.clone());
             Json(saved).into_response()
         }
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn lookup_pitch_accents(
+    State(state): State<AppState>,
+    Json(req): Json<miiru_shared::pitch::PitchLookupRequest>,
+) -> Response {
+    let enabled = state
+        .db
+        .get_settings(None)
+        .map(|s| s.subtitles.show_pitch_accent)
+        .unwrap_or(false);
+    if !enabled {
+        return Json(std::collections::BTreeMap::<String, miiru_shared::pitch::PitchEntry>::new())
+            .into_response();
+    }
+    let words = req.words;
+    match tokio::task::spawn_blocking(move || pitch::lookup_words(&words, true)).await {
+        Ok(map) => Json(map).into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")),
+    }
+}
+
+async fn get_episode_readiness(State(state): State<AppState>) -> Response {
+    let anki_url = state
+        .db
+        .get_settings(None)
+        .map(|s| s.general.ankiconnect_url)
+        .unwrap_or_default();
+    let known_words: Vec<String> = state
+        .db
+        .get_stats_cache(stats_cache::NS_ANKI_KNOWN_WORDS, "", &anki_url)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<Vec<miiru_shared::mining::AnkiWord>>(&raw.payload).ok())
+        .map(|words| words.into_iter().map(|w| w.word).collect())
+        .unwrap_or_default();
+    let db = state.db.clone();
+    match tokio::task::spawn_blocking(move || grammar::episode_readiness(&db, &known_words)).await {
+        Ok(Ok(items)) => Json(items).into_response(),
+        Ok(Err(e)) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")),
     }
 }
 
@@ -564,15 +595,6 @@ async fn reset_kana_stats(State(state): State<AppState>) -> Response {
         ),
         Err(error) => json_error(StatusCode::INTERNAL_SERVER_ERROR, error),
     }
-}
-
-async fn get_discord_status(State(state): State<AppState>) -> Response {
-    Json(state.discord.status()).into_response()
-}
-
-async fn test_discord_connection(State(state): State<AppState>) -> Response {
-    let status = state.discord.test_connection().await;
-    Json(status).into_response()
 }
 
 #[derive(Deserialize)]
@@ -852,7 +874,6 @@ async fn stop_stream(
     State(state): State<AppState>,
     Path(torrent_id): Path<usize>,
 ) -> Response {
-    state.discord.set_watching(None);
     match state.streams.stop_stream(torrent_id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
@@ -947,16 +968,6 @@ async fn post_playback_heartbeat(
     State(state): State<AppState>,
     Json(PlaybackHeartbeatRequest { heartbeat: hb, subtitle_sync }): Json<PlaybackHeartbeatRequest>,
 ) -> Response {
-    let display = clean_anime_title(&hb.torrent_title);
-    let title = if display.is_empty() {
-        hb.file_name.clone()
-    } else {
-        display
-    };
-    let episode_num = miiru_shared::parse_episode_number(&hb.file_name);
-    state
-        .discord
-        .set_watching_state(Some(title), episode_num, !hb.is_playing);
     match state.db.save_playback_heartbeat(&hb, subtitle_sync.as_ref()) {
         Ok(Some(rec)) => {
             state
@@ -1376,9 +1387,6 @@ async fn mining_capture(
                 state.stats_cache.mark_stale(stats_cache::NS_SHINCHOKU, None);
                 shinchoku::notify_sync_dirty(&state, "mining");
                 state.shinchoku_wake.notify_one();
-                if let Ok((count, latest)) = state.db.mined_summary() {
-                    state.discord.record_mined_word(count, latest);
-                }
             }
             Json(result).into_response()
         }
@@ -1401,9 +1409,6 @@ async fn mining_steal(
             state.stats_cache.mark_stale(stats_cache::NS_SHINCHOKU, None);
             shinchoku::notify_sync_dirty(&state, "mining");
             state.shinchoku_wake.notify_one();
-            if let Ok((count, latest)) = state.db.mined_summary() {
-                state.discord.record_mined_word(count, latest);
-            }
             Json(result).into_response()
         }
         Err(e) => json_error(StatusCode::BAD_REQUEST, format!("{e:#}")),

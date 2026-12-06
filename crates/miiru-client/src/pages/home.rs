@@ -103,6 +103,12 @@ pub fn HomePage(
     let active_vocab_modal = RwSignal::new(Option::<(String, String, bool)>::None);
 
     let releases = RwSignal::new(BTreeMap::<String, EpisodeRelease>::new());
+    let readiness_map = RwSignal::new(
+        BTreeMap::<(String, usize), miiru_shared::EpisodeReadiness>::new(),
+    );
+    let mined_pitch_map = RwSignal::new(
+        BTreeMap::<String, miiru_shared::pitch::PitchEntry>::new(),
+    );
     let downloads = RwSignal::new(Vec::<OfflineEpisode>::new());
     let watch_together_rooms = RwSignal::new(Vec::<WatchTogetherRoomSummary>::new());
     let local_video_input_ref = NodeRef::<html::Input>::new();
@@ -123,6 +129,30 @@ pub fn HomePage(
         counts_by_title(items.iter().map(|bookmark| bookmark.anime_key.as_str()))
     }));
     let favourite_query = RwSignal::new(String::new());
+
+    Effect::new(move |_| {
+        if active_vocab_modal.with(Option::is_none)
+            || !settings.with(|s| s.subtitles.show_pitch_accent)
+        {
+            return;
+        }
+        let words: Vec<String> = mined_words.with(|items| {
+            items
+                .iter()
+                .map(|w| w.word.clone())
+                .filter(|w| !mined_pitch_map.with_untracked(|m| m.contains_key(w)))
+                .take(128)
+                .collect()
+        });
+        if words.is_empty() {
+            return;
+        }
+        leptos::task::spawn_local(async move {
+            if let Ok(found) = api::lookup_pitch_accents(words).await {
+                mined_pitch_map.try_update(|m| m.extend(found));
+            }
+        });
+    });
 
     Effect::new(move |_| {
         if !is_active.get() {
@@ -152,6 +182,29 @@ pub fn HomePage(
         if let Ok(timer) = set_interval_with_handle(refresh, std::time::Duration::from_secs(5)) {
             on_cleanup(move || timer.clear());
         }
+    });
+
+    // Fetch SQLite-cached episode readiness on Library activation or session changes (not every 5s).
+    Effect::new(move |_| {
+        if !is_active.get() {
+            return;
+        }
+        let show_difficulty = settings.with(|s| s.ui.show_episode_difficulty);
+        let _session_count = sessions.with(Vec::len);
+        let _mined_count = mined_words.with(Vec::len);
+        if !show_difficulty {
+            readiness_map.set(BTreeMap::new());
+            return;
+        }
+        leptos::task::spawn_local(async move {
+            if let Ok(items) = api::fetch_episode_readiness().await {
+                let map = items
+                    .into_iter()
+                    .map(|r| ((r.info_hash.clone(), r.file_id), r))
+                    .collect();
+                readiness_map.try_set(map);
+            }
+        });
     });
 
     let filter_resolution = RwSignal::new(String::new());
@@ -678,6 +731,7 @@ pub fn HomePage(
                                     .map(|ep| format!("Episode {ep}"))
                                     .unwrap_or_else(|| "Recent episode".to_string());
                                 let status_label = if s.is_playing { "Playing" } else { "Paused" };
+                                let readiness_key = (s.info_hash.clone(), s.file_id);
                                 let pos_text = format_duration_sec(s.position_sec);
                                 let dur_text = if s.duration_sec > 0.0 {
                                     format_duration_sec(s.duration_sec)
@@ -713,6 +767,23 @@ pub fn HomePage(
                                             <span class="miiru-media-sub" title=s.file_name.clone()>
                                                 {format!("{pos_text} / {dur_text}")}
                                             </span>
+                                            {move || {
+                                                if !settings.with(|s| s.ui.show_episode_difficulty) {
+                                                    return None;
+                                                }
+                                                let r = readiness_map.with(|m| m.get(&readiness_key).cloned())?;
+                                                if r.total_words == 0 && r.learning_grammar_count == 0 {
+                                                    return None;
+                                                }
+                                                let text = if r.learning_grammar_count > 0 {
+                                                    format!("{}% known · {} learning grammar", r.known_pct, r.learning_grammar_count)
+                                                } else {
+                                                    format!("{}% known", r.known_pct)
+                                                };
+                                                Some(view! {
+                                                    <span class="miiru-media-readiness">{text}</span>
+                                                })
+                                            }}
                                             <ProgressBar
                                                 label="Playback progress"
                                                 value=Signal::derive(move || pct)
@@ -1672,16 +1743,24 @@ pub fn HomePage(
                                                                 .map(|e| format!("Ep {e}"))
                                                                 .unwrap_or_else(|| "Episode".to_string());
                                                             let ts = format_duration_sec(item.timestamp_ms as f64 / 1000.0);
-                                                            view! {
-                                                                <div class="miiru-saved-row">
-                                                                    <div class="ak-stack" style="gap: 4px; flex: 1; min-width: 0;">
-                                                                        <div class="ak-cluster">
-                                                                            <strong>{item.word}</strong>
-                                                                            {item.reading.filter(|r| !r.is_empty()).map(|r| view! {
-                                                                                <Badge tone=Tone::Neutral>{r}</Badge>
-                                                                            })}
-                                                                            <small class="miiru-cue-position">{format!("{ep_tag} · {ts}")}</small>
-                                                                        </div>
+                                                                            let word_pitch_key = item.word.clone();
+                                                                            view! {
+                                                                                <div class="miiru-saved-row">
+                                                                                    <div class="ak-stack" style="gap: 4px; flex: 1; min-width: 0;">
+                                                                                        <div class="ak-cluster">
+                                                                                            <strong>{item.word}</strong>
+                                                                                            {item.reading.filter(|r| !r.is_empty()).map(|r| view! {
+                                                                                                <Badge tone=Tone::Neutral>{r}</Badge>
+                                                                                            })}
+                                                                                            {move || {
+                                                                                                if !settings.with(|s| s.subtitles.show_pitch_accent) {
+                                                                                                    return None;
+                                                                                                }
+                                                                                                let entry = mined_pitch_map.with(|m| m.get(&word_pitch_key).cloned())?;
+                                                                                                Some(view! { <crate::pitch::PitchTag entry=entry /> })
+                                                                                            }}
+                                                                                            <small class="miiru-cue-position">{format!("{ep_tag} · {ts}")}</small>
+                                                                                        </div>
                                                                         <div lang="ja">{item.sentence}</div>
                                                                     </div>
                                                                     <div class="ak-cluster">

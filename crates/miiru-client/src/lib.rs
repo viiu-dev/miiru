@@ -5,7 +5,8 @@ use aikyatchi::{
 use leptos::prelude::*;
 use miiru_shared::theme::ThemeId;
 use miiru_shared::{
-    AppSettings, BookmarkedCueRecord, FavouriteRecord, MinedWordRecord, WatchSessionRecord,
+    AppSettings, BookmarkedCueRecord, FavouriteRecord, MinedWordRecord, NavSection, UiDensity,
+    UiFontScale, WatchSessionRecord,
 };
 use wasm_bindgen::prelude::*;
 
@@ -13,6 +14,7 @@ pub mod api;
 pub mod binds;
 pub mod icons;
 pub mod pages;
+pub mod pitch;
 
 use icons::{IconFolder, IconPlay, IconSearch, IconSettings, IconSliders};
 use pages::{
@@ -21,6 +23,7 @@ use pages::{
     settings::{SettingsPage, SettingsTab},
     statistics::StatisticsPage,
     study::{StudyPage, StudySync},
+    welcome::WelcomeGuideModal,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +45,28 @@ impl ActiveRoute {
             ActiveRoute::Statistics => "statistics",
             ActiveRoute::Study => "study",
             ActiveRoute::Settings => "settings",
+        }
+    }
+
+    const fn as_nav_section(self) -> NavSection {
+        match self {
+            ActiveRoute::Search => NavSection::Search,
+            ActiveRoute::Library => NavSection::Library,
+            ActiveRoute::Player => NavSection::Player,
+            ActiveRoute::Statistics => NavSection::Statistics,
+            ActiveRoute::Study => NavSection::Study,
+            ActiveRoute::Settings => NavSection::Settings,
+        }
+    }
+
+    const fn from_nav_section(section: NavSection) -> Self {
+        match section {
+            NavSection::Search => ActiveRoute::Search,
+            NavSection::Library => ActiveRoute::Library,
+            NavSection::Player => ActiveRoute::Player,
+            NavSection::Statistics => ActiveRoute::Statistics,
+            NavSection::Study => ActiveRoute::Study,
+            NavSection::Settings => ActiveRoute::Settings,
         }
     }
 }
@@ -143,6 +168,22 @@ fn apply_document_theme(theme: ThemeId) {
     }
 }
 
+fn apply_document_font_scale(scale: UiFontScale) {
+    let Some(root) = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.document_element())
+        .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok())
+    else {
+        return;
+    };
+    let value = match scale {
+        UiFontScale::Small => "90%",
+        UiFontScale::Default => "",
+        UiFontScale::Large => "110%",
+    };
+    let _ = root.style().set_property("font-size", value);
+}
+
 fn make_nav_item(key: &str, label: &str, icon: fn() -> AnyView) -> NavItem {
     NavItem::new(key, label, format!("#{key}")).with_icon(icon)
 }
@@ -176,9 +217,11 @@ fn App() -> impl IntoView {
     let initial_hash = web_sys::window()
         .and_then(|w| w.location().hash().ok())
         .unwrap_or_default();
+    let had_initial_hash = !initial_hash.trim().trim_start_matches('#').is_empty();
     let (initial_route, initial_tab) = parse_hash(&initial_hash);
 
     let route = RwSignal::new(initial_route);
+    let welcome_open = RwSignal::new(false);
     let last_home_route = RwSignal::new(if initial_route == ActiveRoute::Library {
         ActiveRoute::Library
     } else {
@@ -255,10 +298,30 @@ fn App() -> impl IntoView {
     // Load initial settings, playback sessions, favourites, mined vocabulary, and bookmarks.
     leptos::task::spawn_local(async move {
         if let Ok(loaded) = api::fetch_settings().await {
+            let landing = ActiveRoute::from_nav_section(loaded.ui.resolved_landing());
+            let cur = route.get_untracked();
+            if !had_initial_hash || !loaded.ui.nav.is_visible(cur.as_nav_section()) {
+                route.set(landing);
+                replace_url_hash(&route_hash(landing, settings_tab.get_untracked()));
+            }
+            if !loaded.ui.welcome_completed {
+                welcome_open.set(true);
+            }
             saved_settings.set(loaded.clone());
             settings.set(loaded);
         }
         refresh_library();
+    });
+
+    // If the currently active route is hidden in saved settings, redirect cleanly.
+    Effect::new(move |_| {
+        let ui = saved_settings.with(|s| s.ui.clone());
+        let cur = route.get();
+        if cur != ActiveRoute::Settings && !ui.nav.is_visible(cur.as_nav_section()) {
+            let fallback = ActiveRoute::from_nav_section(ui.resolved_landing());
+            route.set(fallback);
+            replace_url_hash(&route_hash(fallback, settings_tab.get_untracked()));
+        }
     });
 
     leptos::task::spawn_local(async move {
@@ -269,9 +332,12 @@ fn App() -> impl IntoView {
         }
     });
 
-    // Keep document root & body synchronized with active aikyatchi theme key.
+    // Keep document root & body synchronized with active aikyatchi theme key and font scale.
     Effect::new(move |_| {
-        apply_document_theme(settings.get().theme);
+        apply_document_theme(settings.with(|s| s.theme));
+    });
+    Effect::new(move |_| {
+        apply_document_font_scale(settings.with(|s| s.ui.font_scale));
     });
 
     // Keep URL hash synchronized when active Settings tab changes on Settings page.
@@ -438,7 +504,7 @@ fn App() -> impl IntoView {
         commit_route(dest, None);
     });
 
-    let ak_theme = Signal::derive(move || to_ak_theme(settings.get().theme));
+    let ak_theme = Signal::derive(move || to_ak_theme(settings.with(|s| s.theme)));
     let nav_current = Signal::derive(move || route.get().nav_key().to_string());
     let is_player_stage =
         Signal::derive(move || route.get() == ActiveRoute::Player && launch_state.get().is_some());
@@ -462,36 +528,57 @@ fn App() -> impl IntoView {
         study_open.get() || previous.copied().unwrap_or(false)
     });
 
-    let nav_items = vec![
-        make_nav_item("search", "Search", nav_icon_search),
-        make_nav_item("library", "Library", nav_icon_library),
-        make_nav_item("player", "Player", nav_icon_player),
-        make_nav_item("study", "Study", nav_icon_study),
-        make_nav_item("statistics", "Statistics", nav_icon_statistics),
-        make_nav_item("settings", "Settings", nav_icon_settings),
-    ];
-
     view! {
         <ThemeScope
             theme=ak_theme
             class="miiru-app"
         >
-            <div class="miiru-shell" class:is-player-stage=move || is_player_stage.get() class:is-airplane-stage=move || is_airplane_stage.get()>
+            <div
+                class="miiru-shell"
+                class:is-compact=move || settings.with(|s| s.ui.density == UiDensity::Compact)
+                class:is-player-stage=move || is_player_stage.get()
+                class:is-airplane-stage=move || is_airplane_stage.get()
+            >
                 <header class="miiru-topbar">
                     <div class="miiru-topbar-inner">
                         <a
-                            href="#search"
+                            href=move || format!("#{}", settings.with(|s| s.ui.resolved_landing().key()))
                             class="miiru-brand"
-                            aria-label="Miiru search"
+                            aria-label="Miiru home"
                             on:click=move |ev| {
                                 ev.prevent_default();
-                                navigate_to(ActiveRoute::Search);
+                                let landing = ActiveRoute::from_nav_section(
+                                    settings.with_untracked(|s| s.ui.resolved_landing()),
+                                );
+                                navigate_to(landing);
                             }
                         >
                             <span class="miiru-brand-mark" aria-hidden="true">"観"</span>
                         </a>
 
-                        <NavList icons_only=true class="miiru-topbar-nav" label="Primary navigation" items=nav_items current=nav_current />
+                        {move || {
+                            let nav = settings.with(|s| s.ui.nav.clone());
+                            let mut items = Vec::with_capacity(6);
+                            if nav.search {
+                                items.push(make_nav_item("search", "Search", nav_icon_search));
+                            }
+                            if nav.library {
+                                items.push(make_nav_item("library", "Library", nav_icon_library));
+                            }
+                            if nav.player {
+                                items.push(make_nav_item("player", "Player", nav_icon_player));
+                            }
+                            if nav.study {
+                                items.push(make_nav_item("study", "Study", nav_icon_study));
+                            }
+                            if nav.statistics {
+                                items.push(make_nav_item("statistics", "Statistics", nav_icon_statistics));
+                            }
+                            items.push(make_nav_item("settings", "Settings", nav_icon_settings));
+                            view! {
+                                <NavList icons_only=true class="miiru-topbar-nav" label="Primary navigation" items=items current=nav_current />
+                            }
+                        }}
                     </div>
                 </header>
 
@@ -600,6 +687,7 @@ fn App() -> impl IntoView {
                             <StudyPage
                                 active=study_open
                                 study_settings=Signal::derive(move || saved_settings.with(|s| s.study.clone()))
+                                show_pitch_accent=Signal::derive(move || saved_settings.with(|s| s.subtitles.show_pitch_accent))
                                 on_open_player=on_open_player
                             />
                         </div>
@@ -641,10 +729,21 @@ fn App() -> impl IntoView {
                             active_tab=settings_tab
                             plugins=plugins
                             airplane_available=airplane_available
+                            on_open_welcome=Callback::new(move |_| welcome_open.set(true))
                         />
                     </div>
                 </main>
             </div>
+
+            <WelcomeGuideModal
+                open=welcome_open
+                settings=settings
+                saved_settings=saved_settings
+                on_open_shinchoku=Callback::new(move |_| {
+                    settings_tab.set(SettingsTab::Shinchoku);
+                    commit_route(ActiveRoute::Settings, Some(SettingsTab::Shinchoku));
+                })
+            />
 
             <Show when=move || pending_route.get().is_some()>
                 <div

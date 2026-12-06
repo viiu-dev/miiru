@@ -5,6 +5,7 @@ pub mod episode;
 pub mod mining;
 pub mod grammar;
 pub mod kana;
+pub mod pitch;
 pub mod plugins;
 pub mod shinchoku;
 pub mod subtitles;
@@ -149,6 +150,8 @@ pub struct SubtitleProviderConfig {
     pub blur_subtitles: bool,
     #[serde(default)]
     pub highlight_learning_grammar: bool,
+    #[serde(default)]
+    pub show_pitch_accent: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anki_highlights: Option<mining::AnkiHighlights>,
 }
@@ -171,6 +174,7 @@ impl Default for SubtitleProviderConfig {
             outline_width_px: default_outline_width(),
             blur_subtitles: false,
             highlight_learning_grammar: false,
+            show_pitch_accent: false,
             anki_highlights: None,
         }
     }
@@ -383,113 +387,6 @@ impl WatchTogetherConfig {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum DiscordActivityType {
-    #[default]
-    Watching,
-    Playing,
-    Listening,
-    Competing,
-}
-
-impl DiscordActivityType {
-    pub fn as_ipc_type(self) -> u8 {
-        match self {
-            Self::Playing => 0,
-            Self::Listening => 2,
-            Self::Watching => 3,
-            Self::Competing => 5,
-        }
-    }
-}
-
-fn default_discord_idle_details() -> String {
-    "Idle in library".to_string()
-}
-
-fn default_discord_details_template() -> String {
-    "{title}{episode}".to_string()
-}
-
-fn default_discord_state_template() -> String {
-    "Words mined: {count} · Latest: {latest}".to_string()
-}
-
-fn default_discord_large_text() -> String {
-    "Miiru".to_string()
-}
-
-fn default_discord_small_text() -> String {
-    "Language Learning".to_string()
-}
-
-/// User-customizable Discord Rich Presence preferences (Settings → Discord).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct DiscordRpcConfig {
-    pub enabled: bool,
-    pub client_id: String,
-    pub activity_type: DiscordActivityType,
-    pub show_title: bool,
-    pub show_episode: bool,
-    pub show_words_mined: bool,
-    pub show_latest_word: bool,
-    pub show_elapsed_time: bool,
-    pub show_pause_indicator: bool,
-    pub show_when_idle: bool,
-    #[serde(default = "default_discord_details_template")]
-    pub details_template: String,
-    #[serde(default = "default_discord_state_template")]
-    pub state_template: String,
-    #[serde(default = "default_discord_idle_details")]
-    pub idle_details: String,
-    #[serde(default = "default_discord_state_template")]
-    pub idle_state: String,
-    pub large_image_key: String,
-    #[serde(default = "default_discord_large_text")]
-    pub large_image_text: String,
-    pub small_image_key: String,
-    #[serde(default = "default_discord_small_text")]
-    pub small_image_text: String,
-}
-
-impl Default for DiscordRpcConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            client_id: String::new(),
-            activity_type: DiscordActivityType::Watching,
-            show_title: true,
-            show_episode: true,
-            show_words_mined: true,
-            show_latest_word: true,
-            show_elapsed_time: true,
-            show_pause_indicator: true,
-            show_when_idle: true,
-            details_template: default_discord_details_template(),
-            state_template: default_discord_state_template(),
-            idle_details: default_discord_idle_details(),
-            idle_state: default_discord_state_template(),
-            large_image_key: String::new(),
-            large_image_text: default_discord_large_text(),
-            small_image_key: String::new(),
-            small_image_text: default_discord_small_text(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DiscordStatusResponse {
-    pub enabled: bool,
-    pub connected: bool,
-    pub socket_path: Option<String>,
-    pub client_id: String,
-    pub last_error: Option<String>,
-    pub current_details: Option<String>,
-    pub current_state: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum McpAccessMode {
     #[default]
     ReadOnly,
@@ -540,6 +437,192 @@ pub enum PlayerRemoteCommand {
 }
 
 /// Full persisted application settings (scoped per user when accounts are added).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NavSection {
+    #[default]
+    Search,
+    Library,
+    Player,
+    Study,
+    Statistics,
+    Settings,
+}
+
+impl NavSection {
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Search => "search",
+            Self::Library => "library",
+            Self::Player => "player",
+            Self::Study => "study",
+            Self::Statistics => "statistics",
+            Self::Settings => "settings",
+        }
+    }
+
+    pub fn from_key(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "search" => Some(Self::Search),
+            "library" => Some(Self::Library),
+            "player" => Some(Self::Player),
+            "study" => Some(Self::Study),
+            "statistics" | "stats" => Some(Self::Statistics),
+            "settings" => Some(Self::Settings),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NavVisibility {
+    #[serde(default = "default_true")]
+    pub search: bool,
+    #[serde(default = "default_true")]
+    pub library: bool,
+    #[serde(default = "default_true")]
+    pub player: bool,
+    #[serde(default = "default_true")]
+    pub study: bool,
+    #[serde(default = "default_true")]
+    pub statistics: bool,
+}
+
+impl Default for NavVisibility {
+    fn default() -> Self {
+        Self {
+            search: true,
+            library: true,
+            player: true,
+            study: true,
+            statistics: true,
+        }
+    }
+}
+
+impl NavVisibility {
+    pub fn is_visible(&self, section: NavSection) -> bool {
+        match section {
+            NavSection::Search => self.search,
+            NavSection::Library => self.library,
+            NavSection::Player => self.player,
+            NavSection::Study => self.study,
+            NavSection::Statistics => self.statistics,
+            NavSection::Settings => true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiDensity {
+    #[default]
+    Default,
+    Compact,
+}
+
+impl UiDensity {
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Compact => "compact",
+        }
+    }
+
+    pub fn from_key(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "compact" => Self::Compact,
+            _ => Self::Default,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiFontScale {
+    Small,
+    #[default]
+    Default,
+    Large,
+}
+
+impl UiFontScale {
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Small => "small",
+            Self::Default => "default",
+            Self::Large => "large",
+        }
+    }
+
+    pub fn from_key(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "small" => Self::Small,
+            "large" => Self::Large,
+            _ => Self::Default,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiPreferences {
+    pub nav: NavVisibility,
+    pub default_landing: NavSection,
+    pub density: UiDensity,
+    #[serde(default)]
+    pub font_scale: UiFontScale,
+    #[serde(default = "default_true")]
+    pub show_episode_difficulty: bool,
+    #[serde(default)]
+    pub welcome_completed: bool,
+}
+
+impl Default for UiPreferences {
+    fn default() -> Self {
+        Self {
+            nav: NavVisibility::default(),
+            default_landing: NavSection::Search,
+            density: UiDensity::Default,
+            font_scale: UiFontScale::Default,
+            show_episode_difficulty: true,
+            welcome_completed: false,
+        }
+    }
+}
+
+impl UiPreferences {
+    pub fn resolved_landing(&self) -> NavSection {
+        if self.nav.is_visible(self.default_landing) {
+            self.default_landing
+        } else {
+            for candidate in [
+                NavSection::Search,
+                NavSection::Library,
+                NavSection::Player,
+                NavSection::Study,
+                NavSection::Statistics,
+            ] {
+                if self.nav.is_visible(candidate) {
+                    return candidate;
+                }
+            }
+            NavSection::Settings
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EpisodeReadiness {
+    pub info_hash: String,
+    pub file_id: usize,
+    pub total_words: u32,
+    pub known_words: u32,
+    pub known_pct: u8,
+    pub learning_grammar_count: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -555,13 +638,13 @@ pub struct AppSettings {
     #[serde(default, alias = "atsumaru")]
     pub watch_together: WatchTogetherConfig,
     #[serde(default)]
-    pub discord: DiscordRpcConfig,
-    #[serde(default)]
     pub shinchoku: shinchoku::ShinchokuConfig,
     #[serde(default)]
     pub study: grammar::StudySettings,
     #[serde(default)]
     pub mcp: McpSettings,
+    #[serde(default)]
+    pub ui: UiPreferences,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -587,10 +670,10 @@ impl Default for AppSettings {
             mining: mining::MiningSettings::default(),
             binds: binds::Bindings::new(),
             watch_together: WatchTogetherConfig::default(),
-            discord: DiscordRpcConfig::default(),
             shinchoku: shinchoku::ShinchokuConfig::default(),
             study: grammar::StudySettings::default(),
             mcp: McpSettings::default(),
+            ui: UiPreferences::default(),
         }
     }
 }

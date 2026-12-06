@@ -465,6 +465,18 @@ pub fn PlayerPage(
     });
     let sub_drawer_tab = RwSignal::new(SubtitleDrawerTab::Jimaku);
     let show_transcript = RwSignal::new(false);
+    let episode_readiness = RwSignal::new(Vec::<miiru_shared::EpisodeReadiness>::new());
+    Effect::new(move |_| {
+        if !show_transcript.get() || !settings.with(|s| s.ui.show_episode_difficulty) {
+            return;
+        }
+        let _track_present = subtitle_track.with(Option::is_some);
+        leptos::task::spawn_local(async move {
+            if let Ok(items) = api::fetch_episode_readiness().await {
+                episode_readiness.try_set(items);
+            }
+        });
+    });
     let last_hovered_cue = RwSignal::new(Option::<SubtitleCue>::None);
     let loop_cue = RwSignal::new(Option::<SubtitleCue>::None);
     let auto_ff_rate = RwSignal::new(Option::<f64>::None);
@@ -4362,6 +4374,19 @@ pub fn PlayerPage(
                             open=show_transcript
                             track=subtitle_track
                             offset=subtitle_offset_ms
+                            secondary_track=secondary_subtitle_track
+                            secondary_offset=secondary_subtitle_offset_ms
+                            readiness=Signal::derive(move || {
+                                if !settings.with(|s| s.ui.show_episode_difficulty) {
+                                    return None;
+                                }
+                                let l = launch.get()?;
+                                let hash = l.stream.info_hash.clone();
+                                let fid = selected_file_id.get();
+                                episode_readiness.with(|items| {
+                                    items.iter().find(|r| r.info_hash == hash && r.file_id == fid).cloned()
+                                })
+                            })
                             active_position=transcript_position
                             seek=Callback::new(seek_to)
                             on_open_grammar=on_open_grammar

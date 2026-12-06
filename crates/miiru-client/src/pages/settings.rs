@@ -5,8 +5,8 @@ use aikyatchi::{
 };
 use leptos::{html, prelude::*};
 use miiru_shared::{
-    AppSettings, DiscordActivityType, DiscordStatusResponse, FlareSolverrManageStatus,
-    OpEdSpeedMode, PlayerKind, TrackerConfig, TrackerKind, mining::AnkiHighlights,
+    AppSettings, FlareSolverrManageStatus, NavSection, OpEdSpeedMode, PlayerKind, TrackerConfig,
+    TrackerKind, UiDensity, UiFontScale, mining::AnkiHighlights,
 };
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
@@ -47,7 +47,6 @@ pub enum SettingsTab {
     General,
     Mining,
     WatchTogether,
-    Discord,
     Shinchoku,
     Study,
     Mcp,
@@ -66,7 +65,6 @@ impl SettingsTab {
             SettingsTab::General => "general",
             SettingsTab::Mining => "mining",
             SettingsTab::WatchTogether => "watch-together",
-            SettingsTab::Discord => "discord",
             SettingsTab::Shinchoku => "shinchoku",
             SettingsTab::Study => "study",
             SettingsTab::Mcp => "mcp",
@@ -85,7 +83,6 @@ impl SettingsTab {
             "general" => Some(SettingsTab::General),
             "mining" => Some(SettingsTab::Mining),
             "watch-together" => Some(SettingsTab::WatchTogether),
-            "discord" => Some(SettingsTab::Discord),
             "shinchoku" => Some(SettingsTab::Shinchoku),
             "study" => Some(SettingsTab::Study),
             "mcp" => Some(SettingsTab::Mcp),
@@ -117,9 +114,6 @@ fn tab_icon_mining() -> AnyView {
 fn tab_icon_watch_together() -> AnyView {
     view! { <IconUsers size=15 /> }.into_any()
 }
-fn tab_icon_discord() -> AnyView {
-    view! { <IconUsers size=15 /> }.into_any()
-}
 fn tab_icon_shinchoku() -> AnyView {
     view! { <IconSliders size=15 /> }.into_any()
 }
@@ -144,6 +138,7 @@ pub fn SettingsPage(
     active_tab: RwSignal<SettingsTab>,
     plugins: RwSignal<Vec<miiru_shared::plugins::InstalledPlugin>>,
     airplane_available: Signal<bool>,
+    on_open_welcome: Callback<()>,
 ) -> impl IntoView {
     let saving = RwSignal::new(false);
     let save_banner = RwSignal::new(Option::<(bool, String)>::None);
@@ -157,7 +152,7 @@ pub fn SettingsPage(
     let new_tracker_categories = RwSignal::new(String::new());
     let new_tracker_flare = RwSignal::new(false);
 
-    // FlareSolverr, Jimaku, Watch Together & Discord status/test states
+    // FlareSolverr, Jimaku & Watch Together status/test states
     let flare_test_status = RwSignal::new(Option::<(bool, String)>::None);
     let flare_testing = RwSignal::new(false);
     let flare_manage_status = RwSignal::new(Option::<FlareSolverrManageStatus>::None);
@@ -172,28 +167,18 @@ pub fn SettingsPage(
     let watch_together_testing = RwSignal::new(false);
     let show_watch_together_key = RwSignal::new(false);
 
-    let discord_status = RwSignal::new(Option::<DiscordStatusResponse>::None);
-    let discord_testing = RwSignal::new(false);
-
     let has_unsaved = Memo::new(move |_| settings.get() != saved_settings.get());
 
-    // Refresh local FlareSolverr & Discord status when Settings becomes active or Discord tab opens.
+    // Refresh local FlareSolverr status when Settings becomes active.
     Effect::new(move |_| {
         if !is_active.get() {
             save_banner.set(None);
             return;
         }
-        let tab = active_tab.get();
+        let _ = active_tab.get();
         leptos::task::spawn_local(async move {
             if let Ok(st) = api::fetch_flaresolverr_status().await {
                 flare_manage_status.try_set(Some(st));
-            }
-            if tab == SettingsTab::Discord {
-                if let Ok(ds) = api::fetch_discord_status().await {
-                    discord_status.try_set(Some(ds));
-                }
-            } else if let Ok(ds) = api::fetch_discord_status().await {
-                discord_status.try_set(Some(ds));
             }
         });
     });
@@ -381,7 +366,6 @@ pub fn SettingsPage(
         NavItem::new("general", "General", "#settings/general").with_icon(tab_icon_general),
         NavItem::new("mining", "Anki Mining", "#settings/mining").with_icon(tab_icon_mining),
         NavItem::new("watch-together", "Watch together", "#settings/watch-together").with_icon(tab_icon_watch_together),
-        NavItem::new("discord", "Discord RPC", "#settings/discord").with_icon(tab_icon_discord),
         NavItem::new("shinchoku", "Shinchoku", "#settings/shinchoku").with_icon(tab_icon_shinchoku),
         NavItem::new("study", "Study", "#settings/study").with_icon(tab_icon_study),
         NavItem::new("mcp", "MCP", "#settings/mcp").with_icon(tab_icon_mcp),
@@ -404,14 +388,6 @@ pub fn SettingsPage(
             PickerItem::new("match_silence", "Match silence"),
             PickerItem::new("do_not_fast_forward", "Normal speed"),
             PickerItem::new("custom_speed", "Custom speed"),
-        ]
-    }
-    fn discord_type_items() -> Vec<PickerItem> {
-        vec![
-            PickerItem::new("watching", "Watching"),
-            PickerItem::new("playing", "Playing"),
-            PickerItem::new("listening", "Listening"),
-            PickerItem::new("competing", "Competing"),
         ]
     }
 
@@ -1074,6 +1050,11 @@ pub fn SettingsPage(
                                             checked=Signal::derive(move || settings.get().subtitles.highlight_learning_grammar)
                                             on_change=Callback::new(move |c| settings.update(|s| s.subtitles.highlight_learning_grammar = c))
                                         />
+                                        <Checkbox
+                                            label="Show pitch accent (Kanjium)"
+                                            checked=Signal::derive(move || settings.get().subtitles.show_pitch_accent)
+                                            on_change=Callback::new(move |c| settings.update(|s| s.subtitles.show_pitch_accent = c))
+                                        />
                                     </div>
 
                                     <div class="miiru-form-grid">
@@ -1626,6 +1607,115 @@ pub fn SettingsPage(
                                         />
                                     </aikyatchi::PreferenceGroup>
                                 </aikyatchi::PanelGrid>
+
+                                <Divider />
+
+                                <div class="ak-stack">
+                                    <aikyatchi::PreferenceGroup label="Navigation bar">
+                                        <div class="ak-cluster">
+                                            <Checkbox
+                                                label="Search"
+                                                checked=Signal::derive(move || settings.with(|s| s.ui.nav.search))
+                                                on_change=Callback::new(move |c| settings.update(|s| s.ui.nav.search = c))
+                                            />
+                                            <Checkbox
+                                                label="Library"
+                                                checked=Signal::derive(move || settings.with(|s| s.ui.nav.library))
+                                                on_change=Callback::new(move |c| settings.update(|s| s.ui.nav.library = c))
+                                            />
+                                            <Checkbox
+                                                label="Player"
+                                                checked=Signal::derive(move || settings.with(|s| s.ui.nav.player))
+                                                on_change=Callback::new(move |c| settings.update(|s| s.ui.nav.player = c))
+                                            />
+                                            <Checkbox
+                                                label="Study"
+                                                checked=Signal::derive(move || settings.with(|s| s.ui.nav.study))
+                                                on_change=Callback::new(move |c| settings.update(|s| s.ui.nav.study = c))
+                                            />
+                                            <Checkbox
+                                                label="Statistics"
+                                                checked=Signal::derive(move || settings.with(|s| s.ui.nav.statistics))
+                                                on_change=Callback::new(move |c| settings.update(|s| s.ui.nav.statistics = c))
+                                            />
+                                        </div>
+                                    </aikyatchi::PreferenceGroup>
+
+                                    <div class="miiru-form-grid">
+                                        <Field label="Default landing view">
+                                            <select
+                                                class="ak-input"
+                                                prop:value=move || settings.with(|s| s.ui.resolved_landing().key().to_owned())
+                                                on:change=move |ev| {
+                                                    if let Some(sec) = NavSection::from_key(&event_target_value(&ev)) {
+                                                        settings.update(|s| s.ui.default_landing = sec);
+                                                    }
+                                                }
+                                            >
+                                                <Show when=move || settings.with(|s| s.ui.nav.search)>
+                                                    <option value="search">"Search"</option>
+                                                </Show>
+                                                <Show when=move || settings.with(|s| s.ui.nav.library)>
+                                                    <option value="library">"Library"</option>
+                                                </Show>
+                                                <Show when=move || settings.with(|s| s.ui.nav.player)>
+                                                    <option value="player">"Player"</option>
+                                                </Show>
+                                                <Show when=move || settings.with(|s| s.ui.nav.study)>
+                                                    <option value="study">"Study"</option>
+                                                </Show>
+                                                <Show when=move || settings.with(|s| s.ui.nav.statistics)>
+                                                    <option value="statistics">"Statistics"</option>
+                                                </Show>
+                                                <option value="settings">"Settings"</option>
+                                            </select>
+                                        </Field>
+                                        <SegmentedPicker
+                                            name="ui-density"
+                                            label="Layout density"
+                                            show_label=true
+                                            size=ButtonSize::Small
+                                            items=vec![
+                                                PickerItem::new("default", "Default"),
+                                                PickerItem::new("compact", "Compact"),
+                                            ]
+                                            selected=Signal::derive(move || settings.with(|s| s.ui.density.key().to_owned()))
+                                            on_change=Callback::new(move |val: String| {
+                                                settings.update(|s| s.ui.density = UiDensity::from_key(&val));
+                                            })
+                                        />
+                                        <SegmentedPicker
+                                            name="ui-font-scale"
+                                            label="Font size"
+                                            show_label=true
+                                            size=ButtonSize::Small
+                                            items=vec![
+                                                PickerItem::new("small", "Small"),
+                                                PickerItem::new("default", "Default"),
+                                                PickerItem::new("large", "Large"),
+                                            ]
+                                            selected=Signal::derive(move || settings.with(|s| s.ui.font_scale.key().to_owned()))
+                                            on_change=Callback::new(move |val: String| {
+                                                settings.update(|s| s.ui.font_scale = UiFontScale::from_key(&val));
+                                            })
+                                        />
+                                    </div>
+
+                                    <div class="ak-cluster" style="justify-content: space-between; align-items: center;">
+                                        <Checkbox
+                                            label="Show episode readiness on Library cards"
+                                            checked=Signal::derive(move || settings.with(|s| s.ui.show_episode_difficulty))
+                                            on_change=Callback::new(move |c| settings.update(|s| s.ui.show_episode_difficulty = c))
+                                        />
+                                        <Button
+                                            variant=ButtonVariant::Ghost
+                                            size=ButtonSize::Small
+                                            on_press=Callback::new(move |_| on_open_welcome.run(()))
+                                        >
+                                            "Open Welcome Guide"
+                                        </Button>
+                                    </div>
+                                </div>
                             </div>
                         </Section>
                     </Show>
@@ -1743,260 +1833,7 @@ pub fn SettingsPage(
                         </Section>
                     </Show>
 
-                    // 7. Discord RPC
-                    <Show when=move || active_tab.get() == SettingsTab::Discord>
-                        <Section
-                            title="Discord Rich Presence"
-                            description="Display your active Miiru session, episode progress, mined word count, and latest word on Discord."
-                        >
-                            <div class="ak-stack">
-                                <div class="miiru-section-toolbar">
-                                    <div class="ak-cluster">
-                                        {move || match discord_status.get() {
-                                            Some(st) => {
-                                                let (tone, text) = if !st.enabled {
-                                                    (Tone::Neutral, "Disabled".to_string())
-                                                } else if st.connected {
-                                                    (Tone::Success, format!("Connected ({})", st.socket_path.as_deref().unwrap_or("IPC")))
-                                                } else {
-                                                    (Tone::Danger, "Disconnected".to_string())
-                                                };
-                                                view! { <Badge tone=tone>{text}</Badge> }.into_any()
-                                            }
-                                            None => view! { <Badge tone=Tone::Neutral>"Checking status…"</Badge> }.into_any(),
-                                        }}
-                                    </div>
-                                    <div class="ak-cluster">
-                                        <Button
-                                            variant=ButtonVariant::Ghost
-                                            size=ButtonSize::Small
-                                            on_press=Callback::new(move |_| {
-                                                settings.update(|s| {
-                                                    let cur_id = s.discord.client_id.clone();
-                                                    s.discord = miiru_shared::DiscordRpcConfig {
-                                                        client_id: cur_id,
-                                                        ..Default::default()
-                                                    };
-                                                });
-                                            })
-                                        >
-                                            "Reset defaults"
-                                        </Button>
-                                    </div>
-                                </div>
-
-                                {move || discord_status.get().and_then(|st| {
-                                    st.last_error.map(|err| view! {
-                                        <Notice tone=Tone::Warning>{err}</Notice>
-                                    })
-                                })}
-
-                                <Checkbox
-                                    label="Enable Discord Rich Presence"
-                                    checked=Signal::derive(move || settings.get().discord.enabled)
-                                    on_change=Callback::new(move |c| settings.update(|s| s.discord.enabled = c))
-                                />
-
-                                <SegmentedPicker
-                                    name="discord-activity-type"
-                                    label="Activity Type"
-                                    show_label=true
-                                    size=ButtonSize::Small
-                                    items=discord_type_items()
-                                    selected=Signal::derive(move || {
-                                        match settings.get().discord.activity_type {
-                                            DiscordActivityType::Watching => "watching",
-                                            DiscordActivityType::Playing => "playing",
-                                            DiscordActivityType::Listening => "listening",
-                                            DiscordActivityType::Competing => "competing",
-                                        }.to_string()
-                                    })
-                                    on_change=Callback::new(move |val: String| {
-                                        let kind = match val.as_str() {
-                                            "playing" => DiscordActivityType::Playing,
-                                            "listening" => DiscordActivityType::Listening,
-                                            "competing" => DiscordActivityType::Competing,
-                                            _ => DiscordActivityType::Watching,
-                                        };
-                                        settings.update(|s| s.discord.activity_type = kind);
-                                    })
-                                />
-
-                                <Field label="Discord Application Client ID" hint="Leave empty to use Miiru's built-in Application ID.">
-                                    <input
-                                        class="ak-input"
-                                        type="text"
-                                        placeholder="Optional custom Discord Application ID"
-                                        prop:value=move || settings.get().discord.client_id
-                                        on:input=move |ev| {
-                                            let v = event_target_value(&ev);
-                                            settings.update(|s| s.discord.client_id = v);
-                                        }
-                                    />
-                                </Field>
-
-                                <aikyatchi::PanelGrid min_rem=13>
-                                    <aikyatchi::PreferenceGroup label="Episode details">
-                                        <Checkbox
-                                            label="Show title"
-                                            checked=Signal::derive(move || settings.get().discord.show_title)
-                                            on_change=Callback::new(move |c| settings.update(|s| s.discord.show_title = c))
-                                        />
-                                        <Checkbox
-                                            label="Show episode number"
-                                            checked=Signal::derive(move || settings.get().discord.show_episode)
-                                            on_change=Callback::new(move |c| settings.update(|s| s.discord.show_episode = c))
-                                        />
-                                        <Checkbox
-                                            label="Show elapsed playback timer"
-                                            checked=Signal::derive(move || settings.get().discord.show_elapsed_time)
-                                            on_change=Callback::new(move |c| settings.update(|s| s.discord.show_elapsed_time = c))
-                                        />
-                                    </aikyatchi::PreferenceGroup>
-                                    <aikyatchi::PreferenceGroup label="Mining activity">
-                                        <Checkbox
-                                            label="Show total mined words count"
-                                            checked=Signal::derive(move || settings.get().discord.show_words_mined)
-                                            on_change=Callback::new(move |c| settings.update(|s| s.discord.show_words_mined = c))
-                                        />
-                                        <Checkbox
-                                            label="Show latest mined word"
-                                            checked=Signal::derive(move || settings.get().discord.show_latest_word)
-                                            on_change=Callback::new(move |c| settings.update(|s| s.discord.show_latest_word = c))
-                                        />
-                                    </aikyatchi::PreferenceGroup>
-                                    <aikyatchi::PreferenceGroup label="Status">
-                                        <Checkbox
-                                            label="Show paused indicator when video is paused"
-                                            checked=Signal::derive(move || settings.get().discord.show_pause_indicator)
-                                            on_change=Callback::new(move |c| settings.update(|s| s.discord.show_pause_indicator = c))
-                                        />
-                                        <Checkbox
-                                            label="Show presence while browsing library / idle"
-                                            checked=Signal::derive(move || settings.get().discord.show_when_idle)
-                                            on_change=Callback::new(move |c| settings.update(|s| s.discord.show_when_idle = c))
-                                        />
-                                    </aikyatchi::PreferenceGroup>
-                                </aikyatchi::PanelGrid>
-
-                                <div class="miiru-form-grid">
-                                    <Field label="Playing Details Template" hint="Placeholders: {title}, {episode}, {count}, {latest}">
-                                        <input
-                                            class="ak-input"
-                                            type="text"
-                                            prop:value=move || settings.get().discord.details_template
-                                            on:input=move |ev| {
-                                                let v = event_target_value(&ev);
-                                                settings.update(|s| s.discord.details_template = v);
-                                            }
-                                        />
-                                    </Field>
-                                    <Field label="Playing State Template">
-                                        <input
-                                            class="ak-input"
-                                            type="text"
-                                            prop:value=move || settings.get().discord.state_template
-                                            on:input=move |ev| {
-                                                let v = event_target_value(&ev);
-                                                settings.update(|s| s.discord.state_template = v);
-                                            }
-                                        />
-                                    </Field>
-                                    <Field label="Idle Details Text">
-                                        <input
-                                            class="ak-input"
-                                            type="text"
-                                            prop:value=move || settings.get().discord.idle_details
-                                            on:input=move |ev| {
-                                                let v = event_target_value(&ev);
-                                                settings.update(|s| s.discord.idle_details = v);
-                                            }
-                                        />
-                                    </Field>
-                                    <Field label="Idle State Text">
-                                        <input
-                                            class="ak-input"
-                                            type="text"
-                                            prop:value=move || settings.get().discord.idle_state
-                                            on:input=move |ev| {
-                                                let v = event_target_value(&ev);
-                                                settings.update(|s| s.discord.idle_state = v);
-                                            }
-                                        />
-                                    </Field>
-                                    <Field label="Large Image Asset Key (optional)">
-                                        <input
-                                            class="ak-input"
-                                            type="text"
-                                            prop:value=move || settings.get().discord.large_image_key
-                                            on:input=move |ev| {
-                                                let v = event_target_value(&ev);
-                                                settings.update(|s| s.discord.large_image_key = v);
-                                            }
-                                        />
-                                    </Field>
-                                    <Field label="Large Image Tooltip">
-                                        <input
-                                            class="ak-input"
-                                            type="text"
-                                            prop:value=move || settings.get().discord.large_image_text
-                                            on:input=move |ev| {
-                                                let v = event_target_value(&ev);
-                                                settings.update(|s| s.discord.large_image_text = v);
-                                            }
-                                        />
-                                    </Field>
-                                    <Field label="Small Image Asset Key (optional)">
-                                        <input
-                                            class="ak-input"
-                                            type="text"
-                                            prop:value=move || settings.get().discord.small_image_key
-                                            on:input=move |ev| {
-                                                let v = event_target_value(&ev);
-                                                settings.update(|s| s.discord.small_image_key = v);
-                                            }
-                                        />
-                                    </Field>
-                                    <Field label="Small Image Tooltip">
-                                        <input
-                                            class="ak-input"
-                                            type="text"
-                                            prop:value=move || settings.get().discord.small_image_text
-                                            on:input=move |ev| {
-                                                let v = event_target_value(&ev);
-                                                settings.update(|s| s.discord.small_image_text = v);
-                                            }
-                                        />
-                                    </Field>
-                                </div>
-
-                                <div class="ak-cluster">
-                                    <Button
-                                        variant=ButtonVariant::Secondary
-                                        disabled=Signal::derive(move || discord_testing.get())
-                                        on_press=Callback::new(move |_| {
-                                            let current = settings.get_untracked();
-                                            discord_testing.set(true);
-                                            leptos::task::spawn_local(async move {
-                                                if let Ok(saved) = api::save_settings(&current).await {
-                                                    saved_settings.try_set(saved.clone());
-                                                    settings.try_set(saved);
-                                                }
-                                                if let Ok(st) = api::test_discord_connection().await {
-                                                    discord_status.try_set(Some(st));
-                                                }
-                                                discord_testing.try_set(false);
-                                            });
-                                        })
-                                    >
-                                        {move || if discord_testing.get() { "Testing…" } else { "Save & Test Discord RPC" }}
-                                    </Button>
-                                </div>
-                            </div>
-                        </Section>
-                    </Show>
-
-                    // 8. Shinchoku
+                    // 7. Shinchoku
                     <Show when=move || active_tab.get() == SettingsTab::Shinchoku>
                         <ShinchokuSettings settings=settings on_save=save_current_action />
                     </Show>

@@ -152,6 +152,214 @@ fn ensure_subtitle_grammar_index(
     Ok((sessions, index))
 }
 
+fn fnv1a_sig<'a>(items: impl Iterator<Item = &'a str>) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let mut count: u64 = 0;
+    for s in items {
+        count += 1;
+        for b in s.as_bytes() {
+            hash ^= u64::from(*b);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{count}:{hash:016x}")
+}
+
+fn is_kanji(c: char) -> bool {
+    matches!(c, '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}' | '々')
+}
+
+fn is_katakana(c: char) -> bool {
+    matches!(c, '\u{30A1}'..='\u{30FA}' | 'ー')
+}
+
+fn is_hiragana(c: char) -> bool {
+    matches!(c, '\u{3041}'..='\u{3096}')
+}
+
+/// Scans episode subtitle cues for distinct Japanese content vocabulary and counts how many
+/// are covered by `known_words`. Uses longest-prefix matching for known words first, then
+/// falls back to kanji/katakana content runs so percentages stay realistic and fast.
+pub fn estimate_episode_vocab_known(
+    track: &SubtitleTrack,
+    known_words: &HashSet<String>,
+) -> (u32, u32) {
+    let mut by_first: std::collections::HashMap<char, Vec<&str>> = std::collections::HashMap::new();
+    for w in known_words {
+        if let Some(ch) = w.chars().next()
+            && w.chars().count() <= 16
+        {
+            by_first.entry(ch).or_default().push(w.as_str());
+        }
+    }
+    for list in by_first.values_mut() {
+        list.sort_unstable_by(|a, b| b.len().cmp(&a.len()));
+    }
+
+    let mut seen_known = HashSet::<String>::new();
+    let mut seen_unknown = HashSet::<String>::new();
+
+    for cue in &track.cues {
+        let text = cue.text.as_str();
+        let mut idx = 0;
+        while idx < text.len() {
+            let rest = &text[idx..];
+            let Some(ch) = rest.chars().next() else {
+                break;
+            };
+            if !is_kanji(ch) && !is_katakana(ch) && !is_hiragana(ch) {
+                idx += ch.len_utf8();
+                continue;
+            }
+            if let Some(cands) = by_first.get(&ch)
+                && let Some(&matched) = cands.iter().find(|w| rest.starts_with(**w))
+            {
+                if is_kanji(ch) || is_katakana(ch) || matched.chars().count() >= 2 {
+                    seen_known.insert(matched.to_owned());
+                }
+                idx += matched.len();
+                continue;
+            }
+            if is_kanji(ch) {
+                let mut end = ch.len_utf8();
+                for c in rest[end..].chars() {
+                    if is_kanji(c) {
+                        end += c.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                seen_unknown.insert(rest[..end].to_owned());
+                idx += end;
+            } else if is_katakana(ch) {
+                let mut end = ch.len_utf8();
+                let mut chars_len = 1;
+                for c in rest[end..].chars() {
+                    if is_katakana(c) {
+                        end += c.len_utf8();
+                        chars_len += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if chars_len >= 2 {
+                    seen_unknown.insert(rest[..end].to_owned());
+                }
+                idx += end;
+            } else {
+                idx += ch.len_utf8();
+            }
+        }
+    }
+
+    for k in &seen_known {
+        seen_unknown.remove(k);
+    }
+    let known = seen_known.len() as u32;
+    let total = known.saturating_add(seen_unknown.len() as u32);
+    (known, total)
+}
+
+pub fn episode_readiness(
+    db: &Database,
+    known_anki_words: &[String],
+) -> Result<Vec<miiru_shared::EpisodeReadiness>> {
+    const MAX_SESSIONS: usize = 60;
+    let (sessions, grammar_index) = ensure_subtitle_grammar_index(db, MAX_SESSIONS)?;
+    if sessions.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut known_set = HashSet::<String>::with_capacity(known_anki_words.len() + 64);
+    for w in known_anki_words {
+        let trimmed = w.trim();
+        if !trimmed.is_empty() {
+            known_set.insert(trimmed.to_owned());
+        }
+    }
+    if let Ok(mined) = db.list_mined_words(None, None, None, None) {
+        for m in mined {
+            let trimmed = m.word.trim();
+            if !trimmed.is_empty() {
+                known_set.insert(trimmed.to_owned());
+            }
+        }
+    }
+    if let Ok(cached_anki) = db.get_conjugation_anki_cache() {
+        for w in cached_anki {
+            if !w.kanji.is_empty() {
+                known_set.insert(w.kanji);
+            }
+        }
+    }
+    let mut known_sorted: Vec<&str> = known_set.iter().map(String::as_str).collect();
+    known_sorted.sort_unstable();
+    let vocab_sig = fnv1a_sig(known_sorted.into_iter());
+
+    let grammar_saved = db.get_grammar_trainer()?;
+    let learning_ids = grammar_saved.trainer.learning_ids();
+    let mut learning_sorted: Vec<&str> = learning_ids.iter().map(String::as_str).collect();
+    learning_sorted.sort_unstable();
+    let grammar_sig = fnv1a_sig(learning_sorted.into_iter());
+
+    let cache = db.load_episode_readiness_cache()?;
+    let mut out = Vec::with_capacity(sessions.len());
+
+    for (info_hash, file_id, fp) in sessions {
+        let key = (info_hash.clone(), file_id);
+        if let Some((c_fp, c_vsig, c_gsig, cached_item)) = cache.get(&key)
+            && c_fp == &fp
+            && c_vsig == &vocab_sig
+            && c_gsig == &grammar_sig
+        {
+            out.push(cached_item.clone());
+            continue;
+        }
+
+        let learning_grammar_count = grammar_index
+            .get(&key)
+            .map(|(_, counts)| {
+                counts
+                    .keys()
+                    .filter(|pid| learning_ids.contains(*pid))
+                    .count() as u32
+            })
+            .unwrap_or(0);
+
+        let (known_words, total_words) =
+            if let Some(row) = db.get_subtitle_session_by_key(&info_hash, file_id)?
+                && let Some(raw_track) = row.subtitle_track_json.as_deref()
+                && let Ok(track) = serde_json::from_str::<SubtitleTrack>(raw_track)
+            {
+                estimate_episode_vocab_known(&track, &known_set)
+            } else {
+                (0, 0)
+            };
+
+        let known_pct = if total_words > 0 {
+            ((u64::from(known_words) * 100 + u64::from(total_words) / 2) / u64::from(total_words))
+                .min(100) as u8
+        } else {
+            0
+        };
+
+        let item = miiru_shared::EpisodeReadiness {
+            info_hash,
+            file_id,
+            total_words,
+            known_words,
+            known_pct,
+            learning_grammar_count,
+        };
+        let _ = db.upsert_episode_readiness_cache(&fp, &vocab_sig, &grammar_sig, &item);
+        out.push(item);
+    }
+
+    Ok(out)
+}
+
 pub fn search_watched_subtitles(
     db: &Database,
     point: &GrammarPoint,
@@ -1031,5 +1239,93 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn episode_readiness_caches_and_invalidates_on_vocab_and_grammar_changes() {
+        use miiru_shared::subtitles::{SubtitleCue, SubtitleFormat};
+        let db = Database::open_in_memory().unwrap();
+        let track = SubtitleTrack {
+            id: "sub-readiness".into(),
+            label: "Japanese".into(),
+            language: Some("ja".into()),
+            format: SubtitleFormat::Srt,
+            cues: vec![
+                SubtitleCue {
+                    index: 1,
+                    start_ms: 1000,
+                    end_ms: 4000,
+                    text: "今日は学校に行くかもしれない。".into(),
+                    speaker: None,
+                },
+                SubtitleCue {
+                    index: 2,
+                    start_ms: 5000,
+                    end_ms: 8000,
+                    text: "猫と犬が公園で遊んでいる。".into(),
+                    speaker: None,
+                },
+            ],
+            segments: Vec::new(),
+        };
+        db.upsert_playback_heartbeat(&PlaybackHeartbeat {
+            user_id: None,
+            torrent_id: 0,
+            info_hash: format!("{:040x}", 7),
+            torrent_title: "ReadinessShow - 01.mkv".into(),
+            file_id: 0,
+            file_name: "ReadinessShow - 01.mkv".into(),
+            magnet_or_url: format!("magnet:?xt=urn:btih:{:040x}", 7),
+            position_sec: 10.0,
+            duration_sec: 1400.0,
+            playback_rate: 1.0,
+            is_playing: false,
+            subtitle_track: Some("ep1.srt".into()),
+            subtitle_track_data: Some(track),
+            subtitle_offset_ms: 0,
+            secondary_subtitle_track: None,
+            secondary_subtitle_track_data: None,
+            secondary_subtitle_offset_ms: 0,
+        })
+        .unwrap();
+
+        let pt = catalog()
+            .grammar_points
+            .iter()
+            .find(|p| p.match_patterns.iter().any(|m| m.contains("かもしれない")))
+            .expect("kamoshirenai exists");
+        let mut g = db.get_grammar_trainer().unwrap();
+        g.trainer
+            .points
+            .entry(pt.id.clone())
+            .or_default()
+            .status = GrammarStatus::Learning;
+        db.save_grammar_trainer(g).unwrap();
+
+        let r1 = episode_readiness(&db, &["今日".into(), "学校".into()]).unwrap();
+        assert_eq!(r1.len(), 1);
+        assert!(r1[0].total_words >= 4);
+        assert!(r1[0].known_words >= 2);
+        assert!(r1[0].known_pct > 0);
+        assert!(r1[0].learning_grammar_count >= 1);
+
+        // Repeat call hits SQLite cache with identical result.
+        let r2 = episode_readiness(&db, &["今日".into(), "学校".into()]).unwrap();
+        assert_eq!(r1, r2);
+
+        // Adding more known words invalidates vocab_sig and raises known_pct.
+        let r3 = episode_readiness(
+            &db,
+            &[
+                "今日".into(),
+                "学校".into(),
+                "猫".into(),
+                "犬".into(),
+                "公園".into(),
+            ],
+        )
+        .unwrap();
+        assert!(r3[0].known_words > r1[0].known_words);
+        assert!(r3[0].known_pct > r1[0].known_pct);
     }
 }

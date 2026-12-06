@@ -2689,6 +2689,7 @@ dependencies = [
  "bytes",
  "chrono",
  "encoding_rs",
+ "flate2",
  "futures",
  "http",
  "librqbit",
