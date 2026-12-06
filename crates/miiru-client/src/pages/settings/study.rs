@@ -14,6 +14,7 @@ enum PendingReset {
     Sakubi,
     AllGrammar,
     KanaStats,
+    ConjugationStats,
 }
 
 #[component]
@@ -40,6 +41,9 @@ pub(super) fn StudySettings(
                 PendingReset::KanaStats => api::reset_kana_stats()
                     .await
                     .map(|_| "Kana stats reset.".to_owned()),
+                PendingReset::ConjugationStats => api::reset_conjugation_stats()
+                    .await
+                    .map(|_| "Conjugation stats reset.".to_owned()),
             };
             if outcome.is_ok() {
                 study_sync.restored.update(|n| *n += 1);
@@ -56,18 +60,21 @@ pub(super) fn StudySettings(
             <Section title="Study">
                 <div class="ak-stack">
                     <div class="ak-stack" style="gap: 8px;">
-                        <Checkbox
-                            label="Use Grammar Trainer for Grammar %"
-                            checked=Signal::derive(move || settings.get().shinchoku.use_grammar_trainer_stats)
-                            on_change=Callback::new(move |checked| {
-                                settings.update(|s| {
-                                    s.shinchoku.use_grammar_trainer_stats = checked;
-                                    if !checked {
-                                        s.shinchoku.include_grammar_in_forecasts = false;
-                                    }
-                                });
-                            })
-                        />
+                        <div class="ak-cluster" style="gap: 10px; align-items: center;">
+                            <Checkbox
+                                label="Use Grammar Trainer for Grammar %"
+                                checked=Signal::derive(move || settings.get().shinchoku.use_grammar_trainer_stats)
+                                on_change=Callback::new(move |checked| {
+                                    settings.update(|s| {
+                                        s.shinchoku.use_grammar_trainer_stats = checked;
+                                        if !checked {
+                                            s.shinchoku.include_grammar_in_forecasts = false;
+                                        }
+                                    });
+                                })
+                            />
+                            <span class="miiru-muted-note">"Sets viiset Grammar weight to 10%"</span>
+                        </div>
                         <Checkbox
                             label="Highlight learning grammar in subtitles"
                             checked=Signal::derive(move || settings.get().subtitles.highlight_learning_grammar)
@@ -173,6 +180,13 @@ pub(super) fn StudySettings(
                                 >
                                     "Reset Kana lifetime stats"
                                 </Button>
+                                <Button
+                                    size=ButtonSize::Small
+                                    variant=ButtonVariant::Secondary
+                                    on_press=Callback::new(move |_| pending.set(Some(PendingReset::ConjugationStats)))
+                                >
+                                    "Reset conjugation stats"
+                                </Button>
                             </div>
                         }.into_any(),
                         Some(kind) => {
@@ -180,6 +194,7 @@ pub(super) fn StudySettings(
                                 PendingReset::Sakubi => "Reset Sakubi chapter progress?",
                                 PendingReset::AllGrammar => "Reset all Grammar progress?",
                                 PendingReset::KanaStats => "Reset Kana lifetime stats?",
+                                PendingReset::ConjugationStats => "Reset conjugation stats?",
                             };
                             view! {
                                 <div class="ak-cluster">

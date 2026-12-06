@@ -16,9 +16,11 @@ use miiru_shared::{
     MinedWordRecord,
     shinchoku::{
         ActivityCounts, ActivityResource, CreateManualEntryRequest, ForecastSnapshot,
-        JapaneseProgress, Leaderboard, LearningRecap, ManualEntryResponse, MetricPace, MetricPoint,
-        MiningPage, PlaybackActivity, PlaybackInterval, ProgressMetric, RecapMetric,
-        ShinchokuConfig, Statistics, VideoActivity,
+        JapaneseProgress, Leaderboard, LearningRecap, LibrarySyncPayload, ManualEntryResponse,
+        MetricPace, MetricPoint, MiningPage, MiningSyncPayload, PlaybackActivity, PlaybackInterval,
+        ProgressMetric, RecapMetric, ShinchokuConfig, ShinchokuSyncStatus, Statistics,
+        StudySyncPayload, VideoActivity, merge_library_sync, merge_mining_sync, merge_study_sync,
+        viiset_weights,
     },
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -74,8 +76,10 @@ pub fn validate_settings(config: &ShinchokuConfig) -> Result<()> {
     if config.username.contains(':') || config.username.chars().any(char::is_control) {
         bail!("Enter a valid Shinchoku username.");
     }
-    if (config.send_telemetry || config.send_watch_time) && !config.is_configured() {
-        bail!("Enter the Shinchoku URL, username, and password before enabling uploads.");
+    if (config.send_telemetry || config.send_watch_time || config.sync.any_enabled())
+        && !config.is_configured()
+    {
+        bail!("Enter the Shinchoku URL, username, and password before enabling uploads or sync.");
     }
     Ok(())
 }
@@ -865,6 +869,21 @@ fn apply_grammar_trainer_stats(db: &Database, stats: &mut Statistics, metric: &s
     let Ok(summary) = crate::grammar::progress_summary(db) else {
         return;
     };
+    if stats.progress.preset.eq_ignore_ascii_case("viiset") {
+        let (vocab_w, immersion_w, output_w, grammar_w) = viiset_weights(true);
+        if let Some(m) = stats.progress.metrics.get_mut("vocabulary") {
+            m.weight = vocab_w;
+        }
+        if let Some(m) = stats.progress.metrics.get_mut("immersion") {
+            m.weight = immersion_w;
+        }
+        if let Some(m) = stats.progress.metrics.get_mut("output") {
+            m.weight = output_w;
+        }
+        if let Some(m) = stats.progress.metrics.get_mut("grammar") {
+            m.weight = grammar_w;
+        }
+    }
     if let Some(m) = stats.progress.metrics.get_mut("grammar") {
         let target_pct = summary.known_percentage;
         m.current = target_pct;
@@ -1390,6 +1409,62 @@ pub async fn forecasts(
     }
 }
 
+pub async fn post_manual_entry_direct(
+    http: &reqwest::Client,
+    config: &ShinchokuConfig,
+    req: CreateManualEntryRequest,
+) -> Result<ManualEntryResponse> {
+    let metric = req.metric.trim();
+    let unit = match metric {
+        "watch_time" | "listen_time" | "read_time" | "speak_time" | "write_time" | "study_time" => {
+            "hours"
+        }
+        "vocabulary" | "kanji" => "count",
+        "grammar" => "percentage",
+        _ => bail!("Choose a supported Shinchoku metric."),
+    };
+    if !req.amount.is_finite() {
+        bail!("Enter a valid number.");
+    }
+    if unit == "percentage" && !(0.0..=100.0).contains(&req.amount) {
+        bail!("Percentage amounts must be between 0 and 100.");
+    }
+    let connection = Connection::new(http, config).await?;
+    let mut metadata = serde_json::Map::new();
+    if req.checkpoint && unit != "percentage" {
+        metadata.insert("checkpoint".into(), Value::Bool(true));
+    }
+    if let Some(note) = req.note.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        metadata.insert("note".into(), Value::String(note.to_string()));
+    }
+    let amount_value = if unit == "count" {
+        json!(req.amount.round() as i64)
+    } else {
+        json!(round_dp_2(req.amount))
+    };
+    let mut body = serde_json::Map::new();
+    body.insert("metric".into(), Value::String(metric.to_string()));
+    body.insert("amount".into(), amount_value);
+    body.insert("source".into(), Value::String("manual".to_string()));
+    body.insert("language".into(), Value::String("ja".to_string()));
+    body.insert("metadata".into(), Value::Object(metadata));
+    if let Some(at) = req
+        .occurred_at
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        body.insert("occurred_at".into(), Value::String(at.to_owned()));
+    }
+    match connection
+        .post_json::<ManualEntryResponse, _>("logs", &Value::Object(body))
+        .await?
+    {
+        Ok(entry) => Ok(entry),
+        Err((_, msg)) => bail!("{msg}"),
+    }
+}
+
 pub async fn create_manual_entry(
     State(state): State<AppState>,
     Json(req): Json<CreateManualEntryRequest>,
@@ -1787,7 +1862,7 @@ pub async fn deliver(
             refresh_cached_statistics(db.clone(), http.clone(), stats_cache.clone());
         }
         if !wait.is_zero() {
-            if wait == POLL_INTERVAL {
+            if matches!(wait, POLL_INTERVAL | IDLE_POLL_INTERVAL | SYNC_DEBOUNCE) {
                 tokio::select! {
                     _ = tokio::time::sleep(wait) => {}
                     _ = wake.notified() => {}
@@ -1800,6 +1875,232 @@ pub async fn deliver(
 }
 
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
+const IDLE_POLL_INTERVAL: Duration = Duration::from_secs(30);
+const SYNC_DEBOUNCE: Duration = Duration::from_secs(3);
+
+static SYNC_LOCK: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+#[derive(Deserialize)]
+struct RemoteCategorySnapshot {
+    revision: i64,
+    #[allow(dead_code)]
+    updated_at: String,
+    payload: Value,
+}
+
+#[derive(Deserialize)]
+struct RemotePullResponse {
+    #[allow(dead_code)]
+    latest_revision: i64,
+    #[serde(default)]
+    categories: BTreeMap<String, RemoteCategorySnapshot>,
+}
+
+#[derive(Deserialize)]
+struct RemotePushResponse {
+    revision: i64,
+    updated_at: String,
+}
+
+pub async fn sync_client_state(
+    db: &Database,
+    http: &reqwest::Client,
+    config: &ShinchokuConfig,
+    force_pull: bool,
+) -> Result<ShinchokuSyncStatus> {
+    if !config.is_configured() || !config.sync.any_enabled() {
+        return db.get_sync_status(config, false);
+    }
+    let _guard = SYNC_LOCK.lock().await;
+    let destination = config.destination();
+
+    let enabled_categories: Vec<&'static str> = ["library", "mining", "study"]
+        .into_iter()
+        .filter(|cat| config.sync.category_enabled(cat))
+        .collect();
+
+    let mut min_rev = i64::MAX;
+    let mut dirty_cats = BTreeMap::<&'static str, bool>::new();
+    let mut rev_map = BTreeMap::<&'static str, i64>::new();
+    for &cat in &enabled_categories {
+        let (rev, dirty, _, _) = db.sync_category_meta(&destination, cat)?;
+        min_rev = min_rev.min(rev);
+        dirty_cats.insert(cat, dirty);
+        rev_map.insert(cat, rev);
+    }
+    let any_dirty = dirty_cats.values().any(|&d| d);
+    if !force_pull && !any_dirty {
+        return db.get_sync_status(config, false);
+    }
+    let since = if min_rev == i64::MAX { 0 } else { min_rev };
+
+    let connection = match Connection::new(http, config).await {
+        Ok(c) => c,
+        Err(err) => {
+            let msg = err.to_string();
+            for &cat in &enabled_categories {
+                if dirty_cats.get(cat).copied().unwrap_or(false) || force_pull {
+                    let _ = db.record_sync_error(&destination, cat, &msg);
+                }
+            }
+            return Err(err);
+        }
+    };
+
+    let since_str = since.to_string();
+    let pull_resp = match connection
+        .get::<RemotePullResponse>("sync/miiru", &[("since", since_str.as_str())])
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            let msg = err.to_string();
+            for &cat in &enabled_categories {
+                if dirty_cats.get(cat).copied().unwrap_or(false) || force_pull {
+                    let _ = db.record_sync_error(&destination, cat, &msg);
+                }
+            }
+            return Err(err);
+        }
+    };
+
+    let now_str = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+    for &cat in &enabled_categories {
+        let local_rev = rev_map.get(cat).copied().unwrap_or(0);
+        let is_dirty = dirty_cats.get(cat).copied().unwrap_or(false);
+        let remote_snap = pull_resp.categories.get(cat);
+        let has_remote_update = remote_snap.is_some_and(|s| s.revision > local_rev);
+        if !is_dirty && !has_remote_update && local_rev > 0 {
+            continue;
+        }
+
+        let push_payload: Option<Value> = match cat {
+            "library" => {
+                let local = db.export_library_sync()?;
+                let remote: Option<LibrarySyncPayload> = remote_snap
+                    .and_then(|s| serde_json::from_value(s.payload.clone()).ok());
+                let merged = match &remote {
+                    Some(r) => merge_library_sync(&local, r),
+                    None => local.clone(),
+                };
+                if merged != local {
+                    db.apply_library_sync(&merged)?;
+                }
+                let need_push = is_dirty || remote.as_ref().is_none_or(|r| *r != merged);
+                if need_push {
+                    Some(serde_json::to_value(&merged)?)
+                } else {
+                    None
+                }
+            }
+            "mining" => {
+                let local = db.export_mining_sync()?;
+                let remote: Option<MiningSyncPayload> = remote_snap
+                    .and_then(|s| serde_json::from_value(s.payload.clone()).ok());
+                let merged = match &remote {
+                    Some(r) => merge_mining_sync(&local, r),
+                    None => local.clone(),
+                };
+                if merged != local {
+                    db.apply_mining_sync(&merged)?;
+                }
+                let need_push = is_dirty || remote.as_ref().is_none_or(|r| *r != merged);
+                if need_push {
+                    Some(serde_json::to_value(&merged)?)
+                } else {
+                    None
+                }
+            }
+            "study" => {
+                let local = db.export_study_sync()?;
+                let remote: Option<StudySyncPayload> = remote_snap
+                    .and_then(|s| serde_json::from_value(s.payload.clone()).ok());
+                let merged = match &remote {
+                    Some(r) => merge_study_sync(&local, r),
+                    None => local.clone(),
+                };
+                if merged.grammar != local.grammar || merged.kana != local.kana {
+                    db.apply_study_sync(&merged)?;
+                }
+                let need_push = is_dirty
+                    || remote
+                        .as_ref()
+                        .is_none_or(|r| r.grammar != merged.grammar || r.kana != merged.kana);
+                if need_push {
+                    Some(serde_json::to_value(&merged)?)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+
+        if let Some(payload) = push_payload {
+            let endpoint = format!("sync/miiru/{cat}");
+            let resp = connection
+                .request(reqwest::Method::PUT, &endpoint, &[])
+                .json(&json!({ "payload": payload }))
+                .send()
+                .await;
+            match resp {
+                Ok(r) if r.status().is_success() => {
+                    let pushed: RemotePushResponse = r.json().await?;
+                    db.record_sync_ok(&destination, cat, pushed.revision, &pushed.updated_at)?;
+                }
+                Ok(r) => {
+                    let status = r.status();
+                    let msg = format!("Shinchoku sync rejected ({status}).");
+                    let _ = db.record_sync_error(&destination, cat, &msg);
+                    bail!("{msg}");
+                }
+                Err(err) => {
+                    let msg = format!("Could not reach Shinchoku: {err}");
+                    let _ = db.record_sync_error(&destination, cat, &msg);
+                    return Err(err.into());
+                }
+            }
+        } else if let Some(snap) = remote_snap {
+            db.record_sync_ok(&destination, cat, snap.revision, &now_str)?;
+        }
+    }
+
+    db.get_sync_status(config, false)
+}
+
+pub async fn get_sync_status(State(state): State<AppState>) -> Response {
+    let settings = match state.db.get_settings(None) {
+        Ok(s) => s,
+        Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, error),
+    };
+    let syncing = SYNC_LOCK.try_lock().is_err();
+    match state.db.get_sync_status(&settings.shinchoku, syncing) {
+        Ok(status) => Json(status).into_response(),
+        Err(error) => json_error(StatusCode::INTERNAL_SERVER_ERROR, error),
+    }
+}
+
+pub async fn trigger_sync_now(State(state): State<AppState>) -> Response {
+    let settings = match state.db.get_settings(None) {
+        Ok(s) => s,
+        Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, error),
+    };
+    if !settings.shinchoku.is_configured() || !settings.shinchoku.sync.any_enabled() {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "Enable Shinchoku cross-device sync first.",
+        );
+    }
+    match sync_client_state(&state.db, &state.shinchoku_http, &settings.shinchoku, true).await {
+        Ok(status) => Json(status).into_response(),
+        Err(error) => json_error(StatusCode::BAD_GATEWAY, error),
+    }
+}
+
+pub fn notify_sync_dirty(state: &AppState, category: &str) {
+    if state.db.mark_sync_dirty(category).unwrap_or(false) {
+        state.shinchoku_wake.notify_one();
+    }
+}
 
 #[derive(Deserialize)]
 struct IngestResult {
@@ -1813,14 +2114,27 @@ async fn deliver_next(
     legacy_destination: &mut Option<String>,
 ) -> Result<(Duration, bool)> {
     let config = db.get_settings(None)?.shinchoku;
-    if !config.is_configured() || !(config.send_telemetry || config.send_watch_time) {
-        return Ok((POLL_INTERVAL, false));
+    let uploads_enabled = config.send_telemetry || config.send_watch_time;
+    let sync_enabled = config.sync.any_enabled();
+    if !config.is_configured() || (!uploads_enabled && !sync_enabled) {
+        return Ok((IDLE_POLL_INTERVAL, false));
     }
     let destination = config.destination();
     if blocked_credentials.as_ref().is_some_and(|blocked| {
         blocked.destination() == destination && blocked.password == config.password
     }) {
-        return Ok((POLL_INTERVAL, false));
+        return Ok((IDLE_POLL_INTERVAL, false));
+    }
+    if sync_enabled {
+        let status = db.get_sync_status(&config, false)?;
+        if !status.pending_categories.is_empty() {
+            if let Err(err) = sync_client_state(db, http, &config, false).await {
+                tracing::debug!("Shinchoku cross-device sync deferred: {err}");
+            }
+        }
+    }
+    if !uploads_enabled {
+        return Ok((SYNC_DEBOUNCE, false));
     }
     let legacy = legacy_destination.as_deref() == Some(&destination);
     let entries = db.shinchoku_batch(&config, if legacy { 1 } else { 16 })?;
@@ -2176,10 +2490,12 @@ mod tests {
                 percentage: 2.1,
                 preset: "viiset".into(),
                 stage: miiru_shared::shinchoku::ProgressStage { stage: 1, title: "Stage 1".into() },
-                metrics: BTreeMap::from([(
-                    "grammar".into(),
-                    ProgressMetric { current: 42.0, target: 100, weight: 5, unit: "percentage".into() },
-                )]),
+                metrics: BTreeMap::from([
+                    ("vocabulary".into(), ProgressMetric { current: 5000.0, target: 10000, weight: 45, unit: "count".into() }),
+                    ("immersion".into(), ProgressMetric { current: 750.0, target: 1500, weight: 40, unit: "hours".into() }),
+                    ("output".into(), ProgressMetric { current: 50.0, target: 100, weight: 10, unit: "hours".into() }),
+                    ("grammar".into(), ProgressMetric { current: 42.0, target: 100, weight: 5, unit: "percentage".into() }),
+                ]),
             },
             history: vec![MetricPoint { date: "2026-12-05".into(), value: Some(42.0) }],
             histories: BTreeMap::from([(
@@ -2194,12 +2510,26 @@ mod tests {
         assert!(!config.use_grammar_trainer_stats);
         assert!(!config.include_grammar_in_forecasts);
 
-        // When OFF: manual 42% is untouched
+        // When OFF: manual 42% is untouched and viiset Grammar weight stays 5%
         let mut stats_off = make_manual_stats();
         if config.use_grammar_trainer_stats {
             apply_grammar_trainer_stats(&db, &mut stats_off, "grammar", 7);
         }
         assert_eq!(stats_off.progress.metrics["grammar"].current, 42.0);
+        assert_eq!(stats_off.progress.metrics["grammar"].weight, 5);
+        assert_eq!(stats_off.progress.metrics["vocabulary"].weight, 45);
+        assert_eq!(stats_off.progress.metrics["immersion"].weight, 40);
+        assert_eq!(stats_off.progress.metrics["output"].weight, 10);
+
+        // When ON: viiset Grammar weight increases to 10% and total weight stays 100%
+        let mut stats_on_weights = make_manual_stats();
+        apply_grammar_trainer_stats(&db, &mut stats_on_weights, "grammar", 7);
+        assert_eq!(stats_on_weights.progress.metrics["grammar"].weight, 10);
+        assert_eq!(stats_on_weights.progress.metrics["vocabulary"].weight, 42);
+        assert_eq!(stats_on_weights.progress.metrics["immersion"].weight, 38);
+        assert_eq!(stats_on_weights.progress.metrics["output"].weight, 10);
+        let total_w: u8 = stats_on_weights.progress.metrics.values().map(|m| m.weight).sum();
+        assert_eq!(total_w, 100);
         assert_eq!(stats_off.histories["grammar"][0].value, Some(42.0));
 
         // When ON: Grammar Trainer 1/526 = 0.19% replaces displayed Grammar %
@@ -2711,5 +3041,315 @@ mod tests {
         assert!(!restarted_cache.has_cached_key(&key));
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn cross_device_sync_is_disabled_by_default_and_makes_zero_outbound_calls() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+        let app = axum::Router::new().fallback(move || {
+            let hits = hits_clone.clone();
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                StatusCode::OK
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let db = Database::open_in_memory().unwrap();
+        let mut settings = db.get_settings(None).unwrap();
+        assert!(!settings.shinchoku.sync.enabled);
+        assert!(!settings.shinchoku.sync.library);
+        assert!(!settings.shinchoku.sync.mining);
+        assert!(!settings.shinchoku.sync.study);
+
+        // Even with Shinchoku URL/credentials configured, sync stays completely inert when OFF.
+        settings.shinchoku.url = format!("http://{addr}");
+        settings.shinchoku.username = "alice".into();
+        settings.shinchoku.password = "secret123456".into();
+        db.save_settings(None, settings.clone(), None, None).unwrap();
+
+        assert!(!db.mark_sync_dirty("library").unwrap());
+        assert!(!db.mark_sync_dirty("mining").unwrap());
+        assert!(!db.mark_sync_dirty("study").unwrap());
+
+        let http = client().unwrap();
+        let status = sync_client_state(&db, &http, &settings.shinchoku, true)
+            .await
+            .unwrap();
+        assert!(!status.enabled);
+        assert!(status.pending_categories.is_empty());
+
+        let mut blocked = None;
+        let mut legacy = None;
+        let (wait, ack) = deliver_next(&db, &http, &mut blocked, &mut legacy)
+            .await
+            .unwrap();
+        assert_eq!(wait, IDLE_POLL_INTERVAL);
+        assert!(!ack);
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn cross_device_sync_reconciles_two_clients_respects_categories_and_recovers_offline_queue() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use parking_lot::Mutex as SyncMutex;
+
+        #[derive(Default)]
+        struct MockSyncStore {
+            categories: SyncMutex<BTreeMap<String, (i64, Value)>>,
+            pull_hits: AtomicUsize,
+            push_hits: AtomicUsize,
+            last_library_payload_bytes: AtomicUsize,
+            pushed_categories: SyncMutex<Vec<String>>,
+        }
+
+        let store = Arc::new(MockSyncStore::default());
+        let s_pull = store.clone();
+        let s_push = store.clone();
+        let app = axum::Router::new()
+            .route(
+                "/api/v1/credentials",
+                axum::routing::get(|| async { StatusCode::NOT_FOUND }),
+            )
+            .route(
+                "/api/v1/me",
+                axum::routing::get(|| async {
+                    Json(json!({
+                        "username": "alice",
+                        "must_change_password": false,
+                        "private_logs_enabled": false
+                    }))
+                }),
+            )
+            .route(
+                "/api/v1/sync/miiru",
+                axum::routing::get(move |Query(q): Query<BTreeMap<String, String>>| {
+                    let st = s_pull.clone();
+                    async move {
+                        st.pull_hits.fetch_add(1, Ordering::SeqCst);
+                        let since: i64 = q.get("since").and_then(|s| s.parse().ok()).unwrap_or(0);
+                        let map = st.categories.lock();
+                        let mut latest = 0_i64;
+                        let mut out = serde_json::Map::new();
+                        for (k, (rev, val)) in map.iter() {
+                            latest = latest.max(*rev);
+                            if *rev > since {
+                                out.insert(
+                                    k.clone(),
+                                    json!({
+                                        "revision": rev,
+                                        "updated_at": "2026-12-06T00:00:00Z",
+                                        "payload": val,
+                                    }),
+                                );
+                            }
+                        }
+                        Json(json!({ "latest_revision": latest, "categories": out }))
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/sync/miiru/{category}",
+                axum::routing::put(
+                    move |axum::extract::Path(category): axum::extract::Path<String>,
+                          Json(body): Json<Value>| {
+                        let st = s_push.clone();
+                        async move {
+                            st.push_hits.fetch_add(1, Ordering::SeqCst);
+                            let payload = body["payload"].clone();
+                            if category == "library" {
+                                let bytes = serde_json::to_vec(&payload).unwrap().len();
+                                st.last_library_payload_bytes.store(bytes, Ordering::SeqCst);
+                            }
+                            st.pushed_categories.lock().push(category.clone());
+                            let mut map = st.categories.lock();
+                            let next_rev = map.get(&category).map_or(1, |(r, _)| r + 1);
+                            map.insert(category.clone(), (next_rev, payload));
+                            Json(json!({
+                                "category": category,
+                                "revision": next_rev,
+                                "updated_at": "2026-12-06T00:00:00Z",
+                            }))
+                        }
+                    },
+                ),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let http = client().unwrap();
+
+        // Client A: opt into library + study ONLY (mining OFF)
+        let db_a = Database::open_in_memory().unwrap();
+        let mut set_a = db_a.get_settings(None).unwrap();
+        set_a.shinchoku.url = format!("http://{addr}");
+        set_a.shinchoku.username = "alice".into();
+        set_a.shinchoku.password = "secret123456".into();
+        set_a.shinchoku.sync.enabled = true;
+        set_a.shinchoku.sync.library = true;
+        set_a.shinchoku.sync.mining = false;
+        set_a.shinchoku.sync.study = true;
+        db_a.save_settings(None, set_a.clone(), None, None).unwrap();
+
+        // Insert a watch session WITH a large 40KB subtitle blob on Client A
+        let big_cues: Vec<miiru_shared::subtitles::SubtitleCue> = (0..400)
+            .map(|i| miiru_shared::subtitles::SubtitleCue {
+                index: i,
+                start_ms: (i as u64) * 2000,
+                end_ms: (i as u64) * 2000 + 1800,
+                text: format!("これはテストの字幕行です。番号は{i}かもしれません。"),
+                speaker: None,
+            })
+            .collect();
+        let track = miiru_shared::subtitles::SubtitleTrack {
+            id: "sub-big".into(),
+            label: "Japanese".into(),
+            language: Some("ja".into()),
+            format: miiru_shared::subtitles::SubtitleFormat::Ass,
+            cues: big_cues,
+            segments: Vec::new(),
+        };
+        let hb_a = miiru_shared::PlaybackHeartbeat {
+            user_id: None,
+            torrent_id: 0,
+            info_hash: "a".repeat(40),
+            torrent_title: "[Sub] Frieren - 01.mkv".into(),
+            file_id: 0,
+            file_name: "Frieren - 01.mkv".into(),
+            magnet_or_url: "magnet:?xt=urn:btih:aaa".into(),
+            position_sec: 420.5,
+            duration_sec: 1420.0,
+            playback_rate: 1.0,
+            is_playing: false,
+            subtitle_track: Some("ep1.ass".into()),
+            subtitle_track_data: Some(track),
+            subtitle_offset_ms: -150,
+            secondary_subtitle_track: None,
+            secondary_subtitle_track_data: None,
+            secondary_subtitle_offset_ms: 0,
+        };
+        db_a.upsert_playback_heartbeat(&hb_a).unwrap();
+        assert!(db_a.mark_sync_dirty("library").unwrap());
+        assert!(!db_a.mark_sync_dirty("mining").unwrap());
+
+        let mut gram_a = db_a.get_grammar_trainer().unwrap();
+        gram_a.trainer.points.insert(
+            "desu".into(),
+            miiru_shared::grammar::GrammarPointState {
+                status: miiru_shared::grammar::GrammarStatus::Known,
+                note: "from client A".into(),
+                last_reviewed_ms: Some(1000),
+                review_count: 2,
+                ..Default::default()
+            },
+        );
+        gram_a
+            .trainer
+            .chapters
+            .insert("sakubi-being".into(), miiru_shared::grammar::ChapterStatus::Done);
+        db_a.save_grammar_trainer(gram_a).unwrap();
+        assert!(db_a.mark_sync_dirty("study").unwrap());
+
+        // Sync Client A -> pushes library + study, NEVER mining, and library payload omits subtitle blobs!
+        let st_a = sync_client_state(&db_a, &http, &set_a.shinchoku, false)
+            .await
+            .unwrap();
+        assert!(st_a.pending_categories.is_empty());
+        assert!(st_a.last_synced_at.is_some());
+        let pushed_a = store.pushed_categories.lock().clone();
+        assert!(pushed_a.contains(&"library".to_string()));
+        assert!(pushed_a.contains(&"study".to_string()));
+        assert!(!pushed_a.contains(&"mining".to_string()));
+        let lib_bytes = store.last_library_payload_bytes.load(Ordering::SeqCst);
+        assert!(
+            lib_bytes > 50 && lib_bytes < 2048,
+            "Expected compact library sync payload without raw subtitle blob, got {lib_bytes} bytes"
+        );
+
+        // Client B: starts offline (unreachable port), queues local changes, then recovers when reachable.
+        let db_b = Database::open_in_memory().unwrap();
+        let mut set_b = db_b.get_settings(None).unwrap();
+        set_b.shinchoku.url = "http://127.0.0.1:1".into();
+        set_b.shinchoku.username = "alice".into();
+        set_b.shinchoku.password = "secret123456".into();
+        set_b.shinchoku.sync.enabled = true;
+        set_b.shinchoku.sync.library = true;
+        set_b.shinchoku.sync.mining = true;
+        set_b.shinchoku.sync.study = true;
+        db_b.save_settings(None, set_b.clone(), None, None).unwrap();
+
+        let mut gram_b = db_b.get_grammar_trainer().unwrap();
+        gram_b.trainer.points.insert(
+            "wa".into(),
+            miiru_shared::grammar::GrammarPointState {
+                status: miiru_shared::grammar::GrammarStatus::Known,
+                ..Default::default()
+            },
+        );
+        db_b.save_grammar_trainer(gram_b).unwrap();
+        assert!(db_b.mark_sync_dirty("study").unwrap());
+
+        // Offline sync attempt fails cleanly and preserves dirty queue + records error
+        assert!(sync_client_state(&db_b, &http, &set_b.shinchoku, false).await.is_err());
+        let offline_status = db_b.get_sync_status(&set_b.shinchoku, false).unwrap();
+        assert!(offline_status.pending_categories.contains(&"study".to_string()));
+        assert!(offline_status.last_error.is_some());
+
+        // Client B comes online -> reconciles with Client A!
+        set_b.shinchoku.url = format!("http://{addr}");
+        db_b.save_settings(None, set_b.clone(), None, None).unwrap();
+        let st_b = sync_client_state(&db_b, &http, &set_b.shinchoku, true)
+            .await
+            .unwrap();
+        assert!(st_b.pending_categories.is_empty());
+        assert!(st_b.last_error.is_none());
+
+        // Client B now has Client A's watch session + BOTH Known grammar points + Sakubi chapter Done!
+        let ep_b = db_b
+            .get_watch_session(None, &"a".repeat(40), 0)
+            .unwrap()
+            .expect("synced session");
+        assert_eq!(ep_b.position_sec, 420.5);
+        assert_eq!(ep_b.subtitle_offset_ms, -150);
+        let merged_b = db_b.get_grammar_trainer().unwrap();
+        assert_eq!(
+            merged_b.trainer.point_status("desu"),
+            miiru_shared::grammar::GrammarStatus::Known
+        );
+        assert_eq!(
+            merged_b.trainer.point_status("wa"),
+            miiru_shared::grammar::GrammarStatus::Known
+        );
+        assert_eq!(
+            merged_b.trainer.chapter_status("sakubi-being"),
+            miiru_shared::grammar::ChapterStatus::Done
+        );
+
+        // Client A pulls back Client B's `wa` point while keeping its own local raw subtitle track intact!
+        sync_client_state(&db_a, &http, &set_a.shinchoku, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            db_a.get_grammar_trainer().unwrap().trainer.point_status("wa"),
+            miiru_shared::grammar::GrammarStatus::Known
+        );
+        let ep_a = db_a
+            .get_watch_session(None, &"a".repeat(40), 0)
+            .unwrap()
+            .unwrap();
+        assert!(
+            ep_a.subtitle_track_data.is_some(),
+            "Local subtitle track must never be wiped by cross-device sync"
+        );
     }
 }

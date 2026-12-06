@@ -561,10 +561,20 @@ fn OverviewDashboard(
                         options=Signal::derive(move || progress_opts)
                     />
                     <div class="miiru-kpi-grid">
-                        {overview_defs.iter().copied().map(|(key, label, hint, default_target, _weight)| {
+                        {overview_defs.iter().copied().map(|(key, label, hint, default_target, default_weight)| {
                             let entry = progress_metrics.get(key);
                             let current = entry.map_or(0.0, |m| m.current);
                             let target = f64::from(entry.map_or(default_target, |m| m.target));
+                            let weight = entry.map_or(default_weight, |m| m.weight);
+                            let display_hint = if !is_tenset {
+                                match key {
+                                    "immersion" => format!("Watch + listen + read · {weight}%"),
+                                    "output" => format!("Speak + write · {weight}%"),
+                                    _ => format!("{weight}% weight"),
+                                }
+                            } else {
+                                hint.to_string()
+                            };
                             let value_text = match key {
                                 "immersion" | "output" => {
                                     format!("{} / {}", format_hours(current), format_hours(target))
@@ -578,7 +588,7 @@ fn OverviewDashboard(
                                 <div class="miiru-kpi-card">
                                     <span class="miiru-kpi-label">{label}</span>
                                     <strong class="miiru-kpi-value" style="font-size: 1.05rem;">{value_text}</strong>
-                                    <span class="miiru-muted-note">{hint}</span>
+                                    <span class="miiru-muted-note">{display_hint}</span>
                                 </div>
                             }
                         }).collect_view()}

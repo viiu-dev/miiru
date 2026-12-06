@@ -75,10 +75,12 @@ pub(super) fn KanaTrainer(active: Signal<bool>) -> impl IntoView {
     let saved = RwSignal::new(SavedTrainer::default());
     let prefs = Memo::new(move |_| saved.with(|s| s.trainer.preferences.clone()));
     let loaded = RwSignal::new(false);
+    let show_spinner = RwSignal::new(false);
     let dirty = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
     let load_request = RwSignal::new(0_u64);
     let load_generation = StoredValue::new(0_u64);
+    let last_loaded = StoredValue::new(None::<(u64, u64)>);
     let session = RwSignal::new(Session::default());
     let streaks = StoredValue::new(BTreeMap::<&'static str, u64>::new());
     let deck = StoredValue::new(Deck::default());
@@ -129,27 +131,39 @@ pub(super) fn KanaTrainer(active: Signal<bool>) -> impl IntoView {
     };
 
     Effect::new(move |_| {
-        let _ = sync.restored.get();
-        let _ = load_request.get();
-        if !active.get() || sync.restoring.get() {
+        let restored = sync.restored.get();
+        let req = load_request.get();
+        if !active.get() || sync.restoring.get() || sync.saving.get_untracked() {
             return;
         }
-        if sync.saving.get_untracked() {
+        if loaded.get_untracked() && last_loaded.get_value() == Some((restored, req)) {
             return;
         }
-        loaded.set(false);
         error.set(None);
+        show_spinner.set(false);
         load_generation.update_value(|generation| *generation += 1);
         let generation = load_generation.get_value();
+        if !loaded.get_untracked() {
+            leptos::task::spawn_local(async move {
+                gloo_timers::future::TimeoutFuture::new(180).await;
+                if load_generation.try_get_value() == Some(generation)
+                    && loaded.try_get_untracked() == Some(false)
+                {
+                    show_spinner.try_set(true);
+                }
+            });
+        }
         leptos::task::spawn_local(async move {
             let result = api::fetch_kana_trainer().await;
-            if load_generation.get_value() != generation {
+            if load_generation.try_get_value() != Some(generation) {
                 return;
             }
+            show_spinner.try_set(false);
             match result {
                 Ok(trainer) => {
                     saved.set(trainer);
                     dirty.set(false);
+                    last_loaded.set_value(Some((restored, req)));
                     restart();
                     loaded.set(true);
                 }
@@ -308,7 +322,7 @@ pub(super) fn KanaTrainer(active: Signal<bool>) -> impl IntoView {
                         </div>
                     </Notice>
                 </Show>
-                <Show when=move || !loaded.get() && error.with(Option::is_none)>
+                <Show when=move || !loaded.get() && show_spinner.get() && error.with(Option::is_none)>
                     <LoadingSpinner label="Loading Kana trainer" />
                 </Show>
                 <Show when=move || loaded.get()>
@@ -367,6 +381,7 @@ pub(super) fn KanaTrainer(active: Signal<bool>) -> impl IntoView {
                                     } else { "" }
                                 }}
                             </p>
+                            <p class="kana-controls-hint">"Type romaji · Space hint · Enter check"</p>
                         </div>
                     </Show>
 

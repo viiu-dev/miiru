@@ -893,6 +893,91 @@ pub async fn test_shinchoku(config: &miiru_shared::shinchoku::ShinchokuConfig) -
     Ok(parse_json_response::<ConnectedAccount>(response).await?.username)
 }
 
+pub async fn fetch_shinchoku_sync_status() -> Result<miiru_shared::shinchoku::ShinchokuSyncStatus, String> {
+    let response = Request::get("/api/shinchoku/sync/status")
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    parse_json_response(response).await
+}
+
+pub async fn trigger_shinchoku_sync() -> Result<miiru_shared::shinchoku::ShinchokuSyncStatus, String> {
+    let response = Request::post("/api/shinchoku/sync")
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    parse_json_response(response).await
+}
+
+pub async fn fetch_conjugation_trainer() -> Result<miiru_shared::conjugation::SavedConjugationTrainer, String> {
+    let response = Request::get("/api/study/conjugation")
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    parse_json_response(response).await
+}
+
+pub async fn save_conjugation_trainer(
+    saved: &miiru_shared::conjugation::SavedConjugationTrainer,
+) -> Result<u64, String> {
+    let response = Request::put("/api/study/conjugation")
+        .json(saved)
+        .map_err(|error| error.to_string())?
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    parse_json_response(response).await
+}
+
+pub async fn reset_conjugation_stats() -> Result<u64, String> {
+    let response = Request::post("/api/study/conjugation/reset")
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    parse_json_response(response).await
+}
+
+pub async fn fetch_conjugation_pool() -> Result<miiru_shared::conjugation::ConjugationPoolResponse, String> {
+    let response = Request::get("/api/study/conjugation/pool")
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    parse_json_response(response).await
+}
+
+pub async fn sync_anki_conjugation_words() -> Result<miiru_shared::conjugation::ConjugationPoolResponse, String> {
+    let response = Request::post("/api/study/conjugation/sync-anki")
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    parse_json_response(response).await
+}
+
+pub async fn generate_mcp_token() -> Result<(String, String), String> {
+    #[derive(Deserialize)]
+    struct TokenResp {
+        token: String,
+        token_prefix: String,
+    }
+    let response = Request::post("/api/mcp/token/generate")
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    let resp: TokenResp = parse_json_response(response).await?;
+    Ok((resp.token, resp.token_prefix))
+}
+
+pub async fn revoke_mcp_token() -> Result<(), String> {
+    let response = Request::post("/api/mcp/token/revoke")
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    if !(200..300).contains(&response.status()) {
+        return Err(format!("Failed revoking token (HTTP {})", response.status()));
+    }
+    Ok(())
+}
+
 pub async fn sync_mining_statistics(action: &str) -> Result<usize, String> {
     #[derive(serde::Deserialize)]
     struct SyncResult {

@@ -1,4 +1,5 @@
 pub mod binds;
+pub mod conjugation;
 pub mod episode;
 
 pub mod mining;
@@ -476,6 +477,57 @@ pub struct DiscordStatusResponse {
     pub current_state: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpAccessMode {
+    #[default]
+    ReadOnly,
+    ReadWrite,
+}
+
+impl McpAccessMode {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read_only",
+            Self::ReadWrite => "read_write",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Self {
+        match key {
+            "read_write" => Self::ReadWrite,
+            _ => Self::ReadOnly,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpSettings {
+    pub enabled: bool,
+    pub access_mode: McpAccessMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_prefix: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum PlayerRemoteCommand {
+    OpenEpisode {
+        magnet_or_url: String,
+        torrent_title: String,
+        file_id: usize,
+        timestamp_ms: u64,
+    },
+    Play,
+    Pause,
+    Seek {
+        position_sec: f64,
+    },
+}
+
 /// Full persisted application settings (scoped per user when accounts are added).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -497,6 +549,8 @@ pub struct AppSettings {
     pub shinchoku: shinchoku::ShinchokuConfig,
     #[serde(default)]
     pub study: grammar::StudySettings,
+    #[serde(default)]
+    pub mcp: McpSettings,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -507,6 +561,8 @@ pub struct SettingsBackup {
     pub kana_trainer: Option<kana::Trainer>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grammar_trainer: Option<grammar::GrammarTrainerState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conjugation_trainer: Option<conjugation::ConjugationTrainer>,
 }
 
 impl Default for AppSettings {
@@ -523,6 +579,7 @@ impl Default for AppSettings {
             discord: DiscordRpcConfig::default(),
             shinchoku: shinchoku::ShinchokuConfig::default(),
             study: grammar::StudySettings::default(),
+            mcp: McpSettings::default(),
         }
     }
 }

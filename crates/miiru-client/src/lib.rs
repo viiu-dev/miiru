@@ -333,6 +333,94 @@ fn App() -> impl IntoView {
         replace_url_hash("#player");
     });
 
+    // Subscribe to server-pushed MCP player commands only when MCP is enabled.
+    let remote_es = StoredValue::new_local(None::<web_sys::EventSource>);
+    Effect::new(move |_| {
+        let enabled = saved_settings.with(|s| s.mcp.enabled);
+        if let Some(prev) = remote_es.get_value() {
+            prev.close();
+            remote_es.set_value(None);
+        }
+        if !enabled {
+            return;
+        }
+        let Ok(es) = web_sys::EventSource::new("/api/player/remote") else {
+            return;
+        };
+        let on_cmd = wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::MessageEvent)>::new(
+            move |ev: web_sys::MessageEvent| {
+                let Some(text) = ev.data().as_string() else {
+                    return;
+                };
+                let Ok(cmd) = serde_json::from_str::<miiru_shared::PlayerRemoteCommand>(&text)
+                else {
+                    return;
+                };
+                match cmd {
+                    miiru_shared::PlayerRemoteCommand::OpenEpisode {
+                        magnet_or_url,
+                        torrent_title,
+                        file_id,
+                        timestamp_ms,
+                    } => {
+                        leptos::task::spawn_local(async move {
+                            let req = miiru_shared::StartStreamRequest {
+                                magnet_or_url: magnet_or_url.clone(),
+                                title: Some(torrent_title),
+                                tracker_id: None,
+                                page_url: None,
+                                preferred_file_id: Some(file_id),
+                            };
+                            if let Ok(stream) = api::start_stream(&req).await {
+                                on_open_player.run(PlayerLaunchState {
+                                    stream,
+                                    magnet_or_url,
+                                    initial_seek_sec: Some(timestamp_ms as f64 / 1000.0),
+                                    subtitle_track: None,
+                                    subtitle_offset_ms: 0,
+                                    secondary_subtitle_track: None,
+                                    secondary_subtitle_offset_ms: 0,
+                                    watch_together_room_id: None,
+                                    watch_together_latest_event_id: 0,
+                                });
+                            }
+                        });
+                    }
+                    miiru_shared::PlayerRemoteCommand::Play => {
+                        if let Some(video) = web_sys::window()
+                            .and_then(|w| w.document())
+                            .and_then(|d| d.query_selector("video").ok().flatten())
+                            .and_then(|el| el.dyn_into::<web_sys::HtmlVideoElement>().ok())
+                        {
+                            let _ = video.play();
+                        }
+                    }
+                    miiru_shared::PlayerRemoteCommand::Pause => {
+                        if let Some(video) = web_sys::window()
+                            .and_then(|w| w.document())
+                            .and_then(|d| d.query_selector("video").ok().flatten())
+                            .and_then(|el| el.dyn_into::<web_sys::HtmlVideoElement>().ok())
+                        {
+                            let _ = video.pause();
+                        }
+                    }
+                    miiru_shared::PlayerRemoteCommand::Seek { position_sec } => {
+                        if let Some(video) = web_sys::window()
+                            .and_then(|w| w.document())
+                            .and_then(|d| d.query_selector("video").ok().flatten())
+                            .and_then(|el| el.dyn_into::<web_sys::HtmlVideoElement>().ok())
+                        {
+                            video.set_current_time(position_sec.max(0.0));
+                        }
+                    }
+                }
+            },
+        );
+        let _ = es.add_event_listener_with_callback("command", on_cmd.as_ref().unchecked_ref());
+        on_cmd.forget();
+        remote_es.set_value(Some(es));
+    });
+
     let on_back_home = Callback::new(move |_| {
         let dest = last_home_route.get_untracked();
         commit_route(dest, None);
