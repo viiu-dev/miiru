@@ -197,6 +197,13 @@ do_install() {
     cp -R "$SRC_ASSETS/fonts" "$STAGE_ASSETS/fonts"
     cp "$SRC_ASSETS/pkg/miiru_client.js" "$STAGE_ASSETS/pkg/miiru_client.js"
     cp "$SRC_ASSETS/pkg/miiru_client_bg.wasm" "$STAGE_ASSETS/pkg/miiru_client_bg.wasm"
+    if [ -d "$SRC_ASSETS/pkg/snippets" ]; then
+        cp -R "$SRC_ASSETS/pkg/snippets" "$STAGE_ASSETS/pkg/"
+    fi
+    if [ -f "$SRC_ASSETS/airplane/bridge.js" ]; then
+        mkdir -p "$STAGE_ASSETS/airplane"
+        cp "$SRC_ASSETS/airplane/bridge.js" "$STAGE_ASSETS/airplane/"
+    fi
     if [ -d "$ASSETS_DIR" ]; then
         mv "$ASSETS_DIR" "$OLD_ASSETS"
     fi

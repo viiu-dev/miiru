@@ -186,6 +186,10 @@ fn App() -> impl IntoView {
     });
     let settings = RwSignal::new(AppSettings::default());
     let saved_settings = RwSignal::new(AppSettings::default());
+    let plugins = RwSignal::new(Vec::<miiru_shared::plugins::InstalledPlugin>::new());
+    let airplane_available = Signal::derive(move || plugins.with(|items| {
+        items.iter().any(|plugin| plugin.id == miiru_shared::plugins::AIRPLANE_ID && plugin.configured)
+    }));
     let sessions = RwSignal::new(Vec::<WatchSessionRecord>::new());
     let favourites = RwSignal::new(Vec::<FavouriteRecord>::new());
     let mined_words = RwSignal::new(Vec::<MinedWordRecord>::new());
@@ -255,6 +259,14 @@ fn App() -> impl IntoView {
             settings.set(loaded);
         }
         refresh_library();
+    });
+
+    leptos::task::spawn_local(async move {
+        if let Ok(installed) = api::fetch_plugins().await {
+            plugins.update(|items| {
+                if items.is_empty() { *items = installed; }
+            });
+        }
     });
 
     // Keep document root & body synchronized with active aikyatchi theme key.
@@ -431,6 +443,12 @@ fn App() -> impl IntoView {
     let is_player_stage =
         Signal::derive(move || route.get() == ActiveRoute::Player && launch_state.get().is_some());
 
+    let is_airplane_stage = Signal::derive(move || {
+        is_player_stage.get()
+            && airplane_available.get()
+            && saved_settings.with(|s| s.general.player_kind == miiru_shared::PlayerKind::Airplane)
+    });
+
     Effect::new(move |_| {
         if is_player_stage.get() {
             window().scroll_to_with_x_and_y(0.0, 0.0);
@@ -458,7 +476,7 @@ fn App() -> impl IntoView {
             theme=ak_theme
             class="miiru-app"
         >
-            <div class="miiru-shell" class:is-player-stage=move || is_player_stage.get()>
+            <div class="miiru-shell" class:is-player-stage=move || is_player_stage.get() class:is-airplane-stage=move || is_airplane_stage.get()>
                 <header class="miiru-topbar">
                     <div class="miiru-topbar-inner">
                         <a
@@ -570,6 +588,7 @@ fn App() -> impl IntoView {
                                         study_sync.open_grammar_point.set(Some(point_id));
                                         navigate_to(ActiveRoute::Study);
                                     })
+                                    airplane_requested=is_airplane_stage
                                     shortcuts_enabled=Signal::derive(move || !matches!(route.get(), ActiveRoute::Statistics | ActiveRoute::Study))
                                 />
                             </div>
@@ -620,6 +639,8 @@ fn App() -> impl IntoView {
                             saved_settings=saved_settings
                             is_active=Signal::derive(move || route.get() == ActiveRoute::Settings)
                             active_tab=settings_tab
+                            plugins=plugins
+                            airplane_available=airplane_available
                         />
                     </div>
                 </main>

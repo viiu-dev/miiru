@@ -8,6 +8,7 @@ mod jimaku;
 mod mcp;
 mod mining;
 mod paths;
+mod plugins;
 mod releases;
 mod shinchoku;
 mod shinchoku_episode;
@@ -39,7 +40,7 @@ use miiru_shared::{
 use serde::{Deserialize, Serialize};
 use stream::StreamManager;
 use tokio::io::AsyncWriteExt;
-use tower_http::{cors::CorsLayer, services::ServeDir, trace::TraceLayer};
+use tower_http::{cors::CorsLayer, services::{ServeDir, ServeFile}, trace::TraceLayer};
 use trackers::flaresolverr::{FlareSolverrClient, FlareSolverrProcessManager};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
@@ -56,6 +57,7 @@ struct AppState {
     streams: Arc<StreamManager>,
     discord: DiscordRpc,
     data_dir: PathBuf,
+    plugin_write: Arc<tokio::sync::Mutex<()>>,
     mining_job: Arc<tokio::sync::Mutex<()>>,
     assets_dir: PathBuf,
     releases: Arc<
@@ -161,6 +163,7 @@ async fn main() -> anyhow::Result<()> {
         streams,
         discord,
         data_dir,
+        plugin_write: Default::default(),
         mining_job: Arc::new(tokio::sync::Mutex::new(())),
         assets_dir: assets_dir.clone(),
         releases: Default::default(),
@@ -187,6 +190,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/assets/aikyatchi.js", get(serve_aikyatchi_js))
         .nest_service("/assets/fonts", ServeDir::new(assets_dir.join("fonts")))
         .nest_service("/pkg", ServeDir::new(pkg_dir))
+        .route_service("/assets/airplane/bridge.js", ServeFile::new(assets_dir.join("airplane/bridge.js")))
         // Tracker search & FlareSolverr
         .route("/api/search", get(search_torrents))
         .route("/api/flaresolverr/test", post(test_flaresolverr))
@@ -364,6 +368,7 @@ async fn main() -> anyhow::Result<()> {
                 .route("/api/watch-together/rooms/{room_id}", delete(watch_together::leave_room))
                 .route_layer(middleware::from_fn(local_origin)),
         )
+        .merge(plugins::routes())
         .layer(TraceLayer::new_for_http())
         .with_state(state);
 

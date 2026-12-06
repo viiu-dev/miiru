@@ -38,6 +38,31 @@ async fn parse_json_response<T: DeserializeOwned>(
     serde_json::from_str::<T>(&text).map_err(|e| format!("Failed decoding JSON: {e}"))
 }
 
+pub async fn fetch_plugins() -> Result<Vec<miiru_shared::plugins::InstalledPlugin>, String> {
+    let response = Request::get("/api/plugins").send().await.map_err(|err| err.to_string())?;
+    parse_json_response(response).await
+}
+
+pub async fn install_github_plugin(repository: &str) -> Result<miiru_shared::plugins::InstalledPlugin, String> {
+    let response = Request::post("/api/plugins/github")
+        .json(&serde_json::json!({ "repository": repository }))
+        .map_err(|err| err.to_string())?
+        .send().await.map_err(|err| err.to_string())?;
+    parse_json_response(response).await
+}
+
+pub async fn upload_plugin(file: web_sys::File, model: bool) -> Result<miiru_shared::plugins::InstalledPlugin, String> {
+    let (request, content_type) = if model {
+        (Request::put("/api/plugins/airplane-player/model"), "model/gltf-binary")
+    } else {
+        (Request::post("/api/plugins/package"), "application/zip")
+    };
+    let response = request.header("Content-Type", content_type)
+        .body(wasm_bindgen::JsValue::from(file)).map_err(|err| err.to_string())?
+        .send().await.map_err(|err| err.to_string())?;
+    parse_json_response(response).await
+}
+
 pub async fn fetch_settings() -> Result<AppSettings, String> {
     let resp = Request::get("/api/settings")
         .send()

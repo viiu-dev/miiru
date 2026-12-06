@@ -2908,3 +2908,43 @@ body {
     grid-template-columns: 1fr;
   }
 }
+.miiru-shell:has(.airplane-mode) > .miiru-topbar { display: none; }
+body:has(.airplane-mode) { overflow: hidden; }
+.airplane-mode > :not(.miiru-airplane-stage, .airplane-subtitle-tools) {
+  position: fixed;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  visibility: hidden;
+  pointer-events: none;
+}
+.miiru-airplane-stage {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  background: #050910;
+  color-scheme: dark;
+}
+.miiru-airplane-stage[hidden], .airplane-subtitle-tools[hidden] { display: none; }
+.airplane-mode .airplane-subtitle-tools:not([hidden]) {
+  position: fixed;
+  z-index: 91;
+  inset: 1rem 1rem 1rem auto;
+  box-sizing: border-box;
+  width: min(49rem, calc(100% - 2rem));
+  overflow: auto;
+  padding: 1rem;
+  border-radius: 10px;
+  background: #171c28;
+  color: #f6e7cf;
+  box-shadow: 0 12px 80px #000a;
+}
+.airplane-subtitle-close {
+  display: block;
+  margin: 0 0 .6rem auto;
+  padding: .5rem .8rem;
+  color: inherit;
+  background: #36322e;
+  border: 1px solid #9c8266;
+  cursor: pointer;
+}

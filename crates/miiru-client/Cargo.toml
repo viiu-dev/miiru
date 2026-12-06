@@ -48,6 +48,7 @@ features = [
     "HtmlInputElement",
     "HtmlSelectElement",
     "Event",
+    "CustomEvent",
     "FocusEvent",
     "FocusOptions",
     "KeyboardEvent",
