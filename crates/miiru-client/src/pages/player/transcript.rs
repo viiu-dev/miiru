@@ -3,6 +3,7 @@ use std::{collections::BTreeMap, sync::Arc};
 use aikyatchi::{ButtonSize, PickerItem, SegmentedPicker, format_player_time};
 use leptos::{html, prelude::*};
 use miiru_shared::{
+    EpisodeReadiness,
     grammar::{
         EpisodeGrammarHit, GrammarCatalog, GrammarStatus, SavedGrammarTrainer,
         extract_episode_grammar,
@@ -10,7 +11,7 @@ use miiru_shared::{
     subtitles::{SubtitleCue, SubtitleTrack},
 };
 use wasm_bindgen::{JsCast, closure::Closure};
-use web_sys::{Element, FocusOptions, HtmlElement, ResizeObserver};
+use web_sys::{Element, FocusOptions, HtmlElement, HtmlInputElement, ResizeObserver};
 
 use crate::{
     api,
@@ -55,6 +56,110 @@ fn visible_rows(scroll: usize, height: usize, total: usize, focused: Option<usiz
     rows
 }
 
+fn secondary_matches_at(
+    secondary: &[SubtitleCue],
+    media_start_ms: u64,
+    media_end_ms: u64,
+    secondary_offset_ms: i64,
+    needle: &str,
+) -> bool {
+    if secondary.is_empty() {
+        return false;
+    }
+    let idx = secondary.partition_point(|c| {
+        super::cue_media_time(c.end_ms, secondary_offset_ms) < media_start_ms
+    });
+    for c in secondary.iter().skip(idx) {
+        let s_start = super::cue_media_time(c.start_ms, secondary_offset_ms);
+        if s_start > media_end_ms {
+            break;
+        }
+        if c.text.to_lowercase().contains(needle) {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn search_transcript_cues(
+    cues: &[SubtitleCue],
+    secondary: Option<&[SubtitleCue]>,
+    offset_ms: i64,
+    secondary_offset_ms: i64,
+    query: &str,
+) -> Vec<usize> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (idx, cue) in cues.iter().enumerate() {
+        let matched_primary = cue.text.to_lowercase().contains(&needle)
+            || cue
+                .speaker
+                .as_deref()
+                .is_some_and(|s| s.to_lowercase().contains(&needle));
+        if matched_primary {
+            out.push(idx);
+            continue;
+        }
+        let media_start = super::cue_media_time(cue.start_ms, offset_ms);
+        let ts = format_player_time(media_start as f64 / 1000.0);
+        if ts.contains(&needle) {
+            out.push(idx);
+            continue;
+        }
+        if let Some(sec) = secondary {
+            let media_end = super::cue_media_time(cue.end_ms, offset_ms);
+            if secondary_matches_at(sec, media_start, media_end, secondary_offset_ms, &needle) {
+                out.push(idx);
+            }
+        }
+    }
+    out
+}
+
+fn highlight_query_segments(text: &str, query: &str) -> Vec<(String, bool)> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return vec![(text.to_owned(), false)];
+    }
+    let lower = text.to_lowercase();
+    if lower.len() != text.len() {
+        // Fallback when Unicode case-folding changes byte length: exact substring only.
+        if let Some(pos) = text.find(query.trim()) {
+            let end = pos + query.trim().len();
+            let mut out = Vec::new();
+            if pos > 0 {
+                out.push((text[..pos].to_owned(), false));
+            }
+            out.push((text[pos..end].to_owned(), true));
+            if end < text.len() {
+                out.push((text[end..].to_owned(), false));
+            }
+            return out;
+        }
+        return vec![(text.to_owned(), false)];
+    }
+    let mut out = Vec::new();
+    let mut cursor = 0;
+    while cursor < text.len() {
+        if let Some(rel) = lower[cursor..].find(&needle) {
+            let start = cursor + rel;
+            let end = start + needle.len();
+            if start > cursor {
+                out.push((text[cursor..start].to_owned(), false));
+            }
+            out.push((text[start..end].to_owned(), true));
+            cursor = end;
+        } else {
+            out.push((text[cursor..].to_owned(), false));
+            break;
+        }
+    }
+    out
+}
+
 struct ViewportObserver {
     observer: ResizeObserver,
     _callback: Closure<dyn FnMut()>,
@@ -71,6 +176,9 @@ pub fn Transcript(
     open: RwSignal<bool>,
     track: RwSignal<Option<SubtitleTrack>>,
     offset: RwSignal<i64>,
+    #[prop(optional)] secondary_track: Option<RwSignal<Option<SubtitleTrack>>>,
+    #[prop(optional)] secondary_offset: Option<RwSignal<i64>>,
+    #[prop(optional, into)] readiness: Signal<Option<EpisodeReadiness>>,
     active_position: Memo<Option<usize>>,
     seek: Callback<f64>,
     on_open_grammar: Callback<String>,
@@ -78,6 +186,9 @@ pub fn Transcript(
 ) -> impl IntoView {
     let study_sync = expect_context::<StudySync>();
     let sidebar_tab = RwSignal::new(SidebarTab::Transcript);
+    let search_query = RwSignal::new(String::new());
+    let match_cursor = RwSignal::new(0_usize);
+    let search_input = NodeRef::<html::Input>::new();
     let grammar_filter = RwSignal::new(EpisodeGrammarFilter::All);
     let grammar_catalog = RwSignal::new(None::<Arc<GrammarCatalog>>);
     let grammar_saved = RwSignal::new(SavedGrammarTrainer::default());
@@ -132,6 +243,40 @@ pub fn Transcript(
     let viewport = RwSignal::new((0, ROW_HEIGHT * 6));
     let focused = RwSignal::new(None);
     let count = Memo::new(move |_| track.with(|t| t.as_ref().map_or(0, |t| t.cues.len())));
+    let search_matches = Memo::new(move |_| {
+        let q = search_query.get();
+        if q.trim().is_empty() {
+            return Vec::new();
+        }
+        let off = offset.get();
+        let sec_off = secondary_offset.map_or(0, |s| s.get());
+        track.with(|t| {
+            let Some(t) = t.as_ref() else {
+                return Vec::new();
+            };
+            if let Some(sec_sig) = secondary_track {
+                sec_sig.with(|sec| {
+                    search_transcript_cues(
+                        &t.cues,
+                        sec.as_ref().map(|s| s.cues.as_slice()),
+                        off,
+                        sec_off,
+                        &q,
+                    )
+                })
+            } else {
+                search_transcript_cues(&t.cues, None, off, sec_off, &q)
+            }
+        })
+    });
+    let active_match_row = Memo::new(move |_| {
+        let matches = search_matches.get();
+        if matches.is_empty() {
+            None
+        } else {
+            Some(matches[match_cursor.get() % matches.len()])
+        }
+    });
     let update_viewport = move || {
         if let Some(list) = list.get_untracked() {
             let next = (
@@ -181,15 +326,30 @@ pub fn Transcript(
     };
     Effect::new(move |_| {
         let position = active_position.get();
-        if !open.get() || focused.get().is_some() {
+        if !open.get() || focused.get().is_some() || !search_query.with(|q| q.trim().is_empty()) {
             return;
         }
         if let Some(position) = position {
             request_animation_frame(move || {
                 if open.try_get_untracked() == Some(true)
                     && focused.try_get_untracked().flatten().is_none()
+                    && search_query.try_with_untracked(|q| q.trim().is_empty()) == Some(true)
                 {
                     center(position);
+                }
+            });
+        }
+    });
+
+    Effect::new(move |_| {
+        let row = active_match_row.get();
+        if !open.get() {
+            return;
+        }
+        if let Some(row) = row {
+            request_animation_frame(move || {
+                if open.try_get_untracked() == Some(true) {
+                    center(row);
                 }
             });
         }
@@ -200,8 +360,32 @@ pub fn Transcript(
             return Vec::new();
         }
         let (scroll, height) = viewport.get();
-        visible_rows(scroll, height, count.get(), focused.get())
+        let pinned = focused.get().or_else(|| active_match_row.get());
+        visible_rows(scroll, height, count.get(), pinned)
     });
+    let step_match = move |delta: isize| {
+        let total = search_matches.with_untracked(Vec::len);
+        if total == 0 {
+            return;
+        }
+        let cur = match_cursor.get_untracked() % total;
+        let next = if delta >= 0 {
+            (cur + delta as usize) % total
+        } else {
+            (cur + total - ((-delta) as usize % total)) % total
+        };
+        match_cursor.set(next);
+        if let Some(row) = search_matches.with_untracked(|m| m.get(next).copied()) {
+            center(row);
+        }
+    };
+    let focus_search = move || {
+        sidebar_tab.set(SidebarTab::Transcript);
+        if let Some(input) = search_input.get_untracked() {
+            let _ = input.focus();
+            input.select();
+        }
+    };
     let close = move || {
         open.set(false);
         focused.set(None);
@@ -212,9 +396,34 @@ pub fn Transcript(
         }
     };
     let navigate = move |event: web_sys::KeyboardEvent| {
+        let in_search = event
+            .target()
+            .and_then(|t| t.dyn_into::<HtmlInputElement>().ok())
+            .is_some();
+        if (event.ctrl_key() || event.meta_key()) && event.key().eq_ignore_ascii_case("f") {
+            event.prevent_default();
+            event.stop_propagation();
+            focus_search();
+            return;
+        }
+        if !in_search && event.key() == "/" && !event.ctrl_key() && !event.alt_key() && !event.meta_key() {
+            event.prevent_default();
+            event.stop_propagation();
+            focus_search();
+            return;
+        }
         if event.key() == "Escape" {
+            if in_search && !search_query.with_untracked(|q| q.is_empty()) {
+                event.prevent_default();
+                search_query.set(String::new());
+                match_cursor.set(0);
+                return;
+            }
             event.prevent_default();
             close();
+            return;
+        }
+        if in_search {
             return;
         }
         let Some(button) = event
@@ -307,6 +516,83 @@ pub fn Transcript(
                     tabindex=move || if open.get() { "0" } else { "-1" }
                     on:click=move |_| close()>"×"</button>
             </header>
+            {move || readiness.get().and_then(|r| {
+                if r.total_words == 0 && r.learning_grammar_count == 0 {
+                    return None;
+                }
+                Some(view! {
+                    <div class="miiru-transcript-readiness">
+                        <span>{format!("{}% known", r.known_pct)}</span>
+                        {(r.learning_grammar_count > 0).then(|| view! {
+                            <span>{format!(" · {} learning grammar", r.learning_grammar_count)}</span>
+                        })}
+                    </div>
+                })
+            })}
+            <Show when=move || sidebar_tab.get() == SidebarTab::Transcript>
+                <div class="miiru-transcript-search">
+                    <input
+                        node_ref=search_input
+                        type="search"
+                        class="ak-input miiru-transcript-search-input"
+                        placeholder="Search transcript…"
+                        aria-label="Search transcript"
+                        prop:value=move || search_query.get()
+                        on:input=move |ev| {
+                            search_query.set(event_target_value(&ev));
+                            match_cursor.set(0);
+                        }
+                        on:keydown=move |ev: web_sys::KeyboardEvent| {
+                            if ev.key() == "Enter" {
+                                ev.prevent_default();
+                                ev.stop_propagation();
+                                step_match(if ev.shift_key() { -1 } else { 1 });
+                            }
+                        }
+                    />
+                    <Show when=move || !search_query.with(|q| q.trim().is_empty())>
+                        <div class="miiru-transcript-search-controls">
+                            <span class="miiru-transcript-search-count" aria-live="polite">
+                                {move || {
+                                    let total = search_matches.with(Vec::len);
+                                    if total == 0 {
+                                        "0 / 0".to_owned()
+                                    } else {
+                                        format!("{} / {}", (match_cursor.get() % total) + 1, total)
+                                    }
+                                }}
+                            </span>
+                            <button
+                                type="button"
+                                class="miiru-transcript-search-nav"
+                                aria-label="Previous match"
+                                on:click=move |_| step_match(-1)
+                            >
+                                "↑"
+                            </button>
+                            <button
+                                type="button"
+                                class="miiru-transcript-search-nav"
+                                aria-label="Next match"
+                                on:click=move |_| step_match(1)
+                            >
+                                "↓"
+                            </button>
+                            <button
+                                type="button"
+                                class="miiru-transcript-search-nav"
+                                aria-label="Clear search"
+                                on:click=move |_| {
+                                    search_query.set(String::new());
+                                    match_cursor.set(0);
+                                }
+                            >
+                                "×"
+                            </button>
+                        </div>
+                    </Show>
+                </div>
+            </Show>
             <div node_ref=list class="ak-player-sidebar-list miiru-transcript-list"
                 style:display=move || if sidebar_tab.get() == SidebarTab::Transcript { "block" } else { "none" }
                 on:scroll=move |_| update_viewport()
@@ -344,6 +630,7 @@ pub fn Transcript(
                                 data-transcript-position=position
                                 data-ak-cue-row=move || cue.with(|c| c.as_ref().map(|c| c.index))
                                 data-active=move || (active_position.get() == Some(position)).then_some("")
+                                data-search-active=move || (active_match_row.get() == Some(position)).then_some("")
                                 style:top=format!("{}px", position * ROW_HEIGHT)
                                 style:height=format!("{ROW_HEIGHT}px")
                                 on:focusin=move |_| focused.set(Some(position))>
@@ -352,7 +639,25 @@ pub fn Transcript(
                                     on:click=move |_| seek.run(start())>
                                     <span class="ak-player-cue-time">{move || format_player_time(start())}</span>
                                     <span class="ak-player-cue-content">
-                                        <span class="ak-player-cue-text">{move || cue.with(|c| c.as_ref().map(|c| c.text.clone()))}</span>
+                                        <span class="ak-player-cue-text">{move || {
+                                            let text = cue.with(|c| c.as_ref().map(|c| c.text.clone()).unwrap_or_default());
+                                            let q = search_query.get();
+                                            if q.trim().is_empty() {
+                                                text.into_any()
+                                            } else {
+                                                highlight_query_segments(&text, &q)
+                                                    .into_iter()
+                                                    .map(|(part, hit)| {
+                                                        if hit {
+                                                            view! { <mark class="miiru-transcript-hit">{part}</mark> }.into_any()
+                                                        } else {
+                                                            part.into_any()
+                                                        }
+                                                    })
+                                                    .collect_view()
+                                                    .into_any()
+                                            }
+                                        }}</span>
                                         {move || cue.with(|c| c.as_ref()?.speaker.as_ref()
                                             .filter(|s| !s.trim().is_empty())
                                             .map(|s| view! { <small class="ak-player-cue-sub">{s.clone()}</small> }))}
@@ -515,5 +820,39 @@ mod tests {
             [2, 1794, 1795, 1796, 1797, 1798, 1799]
         );
         assert!(visible_rows(usize::MAX, ROW_HEIGHT, 0, Some(3)).is_empty());
+    }
+
+    #[test]
+    fn transcript_search_finds_offscreen_primary_secondary_and_timestamps() {
+        let cues: Vec<SubtitleCue> = (0..1200)
+            .map(|i| SubtitleCue {
+                index: i + 1,
+                start_ms: (i as u64) * 2000,
+                end_ms: (i as u64) * 2000 + 1800,
+                text: if i == 980 {
+                    "これは特別なセリフです".into()
+                } else {
+                    format!("普通の行 {i}")
+                },
+                speaker: None,
+            })
+            .collect();
+        let sec = vec![SubtitleCue {
+            index: 1,
+            start_ms: 400 * 2000,
+            end_ms: 400 * 2000 + 1800,
+            text: "Secret English line".into(),
+            speaker: None,
+        }];
+        assert_eq!(
+            search_transcript_cues(&cues, Some(&sec), 0, 0, "特別なセリフ"),
+            vec![980]
+        );
+        assert_eq!(
+            search_transcript_cues(&cues, Some(&sec), 0, 0, "secret english"),
+            vec![400]
+        );
+        // Timestamp at cue 600 = 1200s = 20:00
+        assert!(search_transcript_cues(&cues, None, 0, 0, "20:00").contains(&600));
     }
 }

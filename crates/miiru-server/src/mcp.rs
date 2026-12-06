@@ -864,7 +864,6 @@ mod tests {
                     .await
                     .unwrap(),
             ),
-            discord: crate::discord::DiscordRpc::start(Default::default(), 0, None),
             data_dir: data_dir.clone(),
             plugin_write: Default::default(),
             mining_job: std::sync::Arc::new(tokio::sync::Mutex::new(())),

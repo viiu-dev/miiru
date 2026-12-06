@@ -259,6 +259,20 @@ impl Database {
                 counts_json TEXT NOT NULL,
                 PRIMARY KEY (user_id, info_hash, file_id)
             );
+
+            CREATE TABLE IF NOT EXISTS episode_readiness_cache (
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                info_hash TEXT NOT NULL,
+                file_id INTEGER NOT NULL,
+                subtitle_fingerprint TEXT NOT NULL,
+                vocab_sig TEXT NOT NULL,
+                grammar_sig TEXT NOT NULL,
+                total_words INTEGER NOT NULL,
+                known_words INTEGER NOT NULL,
+                known_pct INTEGER NOT NULL,
+                learning_grammar_count INTEGER NOT NULL,
+                PRIMARY KEY (user_id, info_hash, file_id)
+            );
             "#,
         )?;
 
@@ -588,6 +602,93 @@ impl Database {
         )
         .optional()
         .map_err(Into::into)
+    }
+
+    pub fn load_episode_readiness_cache(
+        &self,
+    ) -> Result<
+        std::collections::HashMap<
+            (String, usize),
+            (String, String, String, miiru_shared::EpisodeReadiness),
+        >,
+    > {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT info_hash, file_id, subtitle_fingerprint, vocab_sig, grammar_sig,
+                    total_words, known_words, known_pct, learning_grammar_count
+             FROM episode_readiness_cache
+             WHERE user_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![DEFAULT_USER_ID], |row| {
+            let info_hash: String = row.get(0)?;
+            let file_id = row.get::<_, i64>(1)?.max(0) as usize;
+            let fp: String = row.get(2)?;
+            let vocab_sig: String = row.get(3)?;
+            let grammar_sig: String = row.get(4)?;
+            let total_words = row.get::<_, i64>(5)?.max(0) as u32;
+            let known_words = row.get::<_, i64>(6)?.max(0) as u32;
+            let known_pct = row.get::<_, i64>(7)?.clamp(0, 100) as u8;
+            let learning_grammar_count = row.get::<_, i64>(8)?.max(0) as u32;
+            Ok((
+                (info_hash.clone(), file_id),
+                (
+                    fp,
+                    vocab_sig,
+                    grammar_sig,
+                    miiru_shared::EpisodeReadiness {
+                        info_hash,
+                        file_id,
+                        total_words,
+                        known_words,
+                        known_pct,
+                        learning_grammar_count,
+                    },
+                ),
+            ))
+        })?;
+        let mut out = std::collections::HashMap::new();
+        for row in rows {
+            let (k, v) = row?;
+            out.insert(k, v);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_episode_readiness_cache(
+        &self,
+        subtitle_fingerprint: &str,
+        vocab_sig: &str,
+        grammar_sig: &str,
+        item: &miiru_shared::EpisodeReadiness,
+    ) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO episode_readiness_cache (
+                user_id, info_hash, file_id, subtitle_fingerprint, vocab_sig, grammar_sig,
+                total_words, known_words, known_pct, learning_grammar_count
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(user_id, info_hash, file_id) DO UPDATE SET
+                subtitle_fingerprint = excluded.subtitle_fingerprint,
+                vocab_sig = excluded.vocab_sig,
+                grammar_sig = excluded.grammar_sig,
+                total_words = excluded.total_words,
+                known_words = excluded.known_words,
+                known_pct = excluded.known_pct,
+                learning_grammar_count = excluded.learning_grammar_count",
+            params![
+                DEFAULT_USER_ID,
+                item.info_hash,
+                item.file_id as i64,
+                subtitle_fingerprint,
+                vocab_sig,
+                grammar_sig,
+                i64::from(item.total_words),
+                i64::from(item.known_words),
+                i64::from(item.known_pct),
+                i64::from(item.learning_grammar_count),
+            ],
+        )?;
+        Ok(())
     }
 
     pub fn load_subtitle_grammar_index(
@@ -1702,16 +1803,6 @@ impl Database {
         Ok(())
     }
 
-    pub fn mined_summary(&self) -> Result<(usize, Option<String>)> {
-        let (count, latest) = self.conn.lock().query_row(
-            "SELECT count(*), (SELECT word FROM mined_words WHERE user_id = ?1 ORDER BY id DESC LIMIT 1)
-             FROM mined_words WHERE user_id = ?1",
-            [DEFAULT_USER_ID],
-            |row| Ok((row.get::<_, i64>(0)?, row.get(1)?)),
-        )?;
-        Ok((usize::try_from(count)?, latest))
-    }
-
     pub fn list_mined_words(
         &self,
         user_id: Option<&str>,
@@ -2179,9 +2270,6 @@ fn recover_settings_from_raw(raw: &str) -> AppSettings {
     {
         out.watch_together = v;
     }
-    if let Some(v) = val.get("discord").and_then(|v| serde_json::from_value(v.clone()).ok()) {
-        out.discord = v;
-    }
     if let Some(v) = val.get("shinchoku").and_then(|v| serde_json::from_value(v.clone()).ok()) {
         out.shinchoku = v;
     }
@@ -2190,6 +2278,9 @@ fn recover_settings_from_raw(raw: &str) -> AppSettings {
     }
     if let Some(v) = val.get("mcp").and_then(|v| serde_json::from_value(v.clone()).ok()) {
         out.mcp = v;
+    }
+    if let Some(v) = val.get("ui").and_then(|v| serde_json::from_value(v.clone()).ok()) {
+        out.ui = v;
     }
     out
 }
@@ -2375,6 +2466,48 @@ mod tests {
         dest_conj.trainer = restored_conj;
         dest.save_conjugation_trainer(dest_conj).unwrap();
         assert!(!dest.get_conjugation_trainer().unwrap().trainer.preferences.show_translation);
+
+        // Verify UiPreferences (nav customization, landing fallback, font scale, welcome guide) & show_pitch_accent.
+        use miiru_shared::{NavSection, UiDensity, UiFontScale};
+        let mut ui_settings = db.get_settings(None).unwrap();
+        assert!(!ui_settings.subtitles.show_pitch_accent);
+        assert!(!ui_settings.ui.welcome_completed);
+        assert!(ui_settings.ui.show_episode_difficulty);
+        assert_eq!(ui_settings.ui.font_scale, UiFontScale::Default);
+        ui_settings.subtitles.show_pitch_accent = true;
+        ui_settings.ui.nav.search = false;
+        ui_settings.ui.nav.statistics = false;
+        ui_settings.ui.default_landing = NavSection::Search;
+        assert_eq!(ui_settings.ui.resolved_landing(), NavSection::Library);
+        ui_settings.ui.density = UiDensity::Compact;
+        ui_settings.ui.font_scale = UiFontScale::Large;
+        ui_settings.ui.show_episode_difficulty = false;
+        ui_settings.ui.welcome_completed = true;
+        db.save_settings(None, ui_settings.clone(), None, None).unwrap();
+
+        let ui_backup = SettingsBackup {
+            settings: db.get_settings(None).unwrap(),
+            kana_trainer: None,
+            grammar_trainer: None,
+            conjugation_trainer: None,
+        };
+        let ui_json = serde_json::to_string(&ui_backup).unwrap();
+        let ui_imported: SettingsBackup = serde_json::from_str(&ui_json).unwrap();
+        assert!(ui_imported.settings.subtitles.show_pitch_accent);
+        assert!(!ui_imported.settings.ui.nav.search);
+        assert!(!ui_imported.settings.ui.nav.statistics);
+        assert_eq!(ui_imported.settings.ui.resolved_landing(), NavSection::Library);
+        assert_eq!(ui_imported.settings.ui.density, UiDensity::Compact);
+        assert_eq!(ui_imported.settings.ui.font_scale, UiFontScale::Large);
+        assert!(!ui_imported.settings.ui.show_episode_difficulty);
+        assert!(ui_imported.settings.ui.welcome_completed);
+
+        // Legacy JSON containing removed `discord` field still deserializes cleanly.
+        let legacy: AppSettings = serde_json::from_str(
+            r#"{"theme":"catppuccin-mocha","discord":{"enabled":true,"client_id":"123"}}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.theme, ThemeId::CatppuccinMocha);
     }
 
     #[test]
@@ -2674,7 +2807,6 @@ mod tests {
     #[test]
     fn records_lists_and_deletes_mined_words() {
         let db = Database::open_in_memory().unwrap();
-        assert_eq!(db.mined_summary().unwrap(), (0, None));
         let rec1 = db
             .record_mined_word(
                 None,
@@ -2709,7 +2841,6 @@ mod tests {
                 None,
             )
             .unwrap();
-        assert_eq!(db.mined_summary().unwrap(), (2, Some("緊張".into())));
         assert!(db.list_mined_words(None, Some("missing"), Some("hash1"), Some(0)).unwrap().is_empty());
         assert!(db.list_mined_words(Some("other"), None, None, None).unwrap().is_empty());
         assert_eq!(db.list_mined_words(None, None, None, Some(1)).unwrap()[0].id, rec2.id);

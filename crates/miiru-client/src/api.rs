@@ -6,7 +6,7 @@ use miiru_shared::mining::{
 use miiru_shared::{
     subtitles::SubtitleTrack, ActiveStreamInfo, AppSettings, WatchTogetherConfig, WatchTogetherRoomSummary,
     WatchTogetherTestResponse, BookmarkedCueRecord, CreateWatchTogetherRoomRequest,
-    CreateWatchTogetherRoomResponse, CreateBookmarkRequest, DiscordStatusResponse,
+    CreateWatchTogetherRoomResponse, CreateBookmarkRequest,
     EmbeddedSubtitlesResponse, FavouriteRecord, FlareSolverrConfig, FlareSolverrManageStatus,
     FlareSolverrTestResponse, JimakuEntry, JimakuFile, JimakuTestResponse,
     JoinWatchTogetherRoomRequest, JoinWatchTogetherRoomResponse, MinedWordRecord, PlaybackHeartbeatRequest,
@@ -41,6 +41,18 @@ async fn parse_json_response<T: DeserializeOwned>(
 pub async fn fetch_plugins() -> Result<Vec<miiru_shared::plugins::InstalledPlugin>, String> {
     let response = Request::get("/api/plugins").send().await.map_err(|err| err.to_string())?;
     parse_json_response(response).await
+}
+
+pub async fn uninstall_plugin(id: &str) -> Result<(), String> {
+    let response = Request::delete(&format!("/api/plugins/{id}"))
+        .send()
+        .await
+        .map_err(|err| err.to_string())?;
+    if response.ok() {
+        Ok(())
+    } else {
+        Err(format!("Failed to uninstall plugin (HTTP {})", response.status()))
+    }
 }
 
 pub async fn install_github_plugin(repository: &str) -> Result<miiru_shared::plugins::InstalledPlugin, String> {
@@ -887,22 +899,6 @@ pub fn effective_watch_together_client_id(configured: &str) -> String {
         .unwrap_or_else(|| "miiru-client".to_string())
 }
 
-pub async fn fetch_discord_status() -> Result<DiscordStatusResponse, String> {
-    let resp = Request::get("/api/discord/status")
-        .send()
-        .await
-        .map_err(|e| format!("Network error: {e}"))?;
-    parse_json_response(resp).await
-}
-
-pub async fn test_discord_connection() -> Result<DiscordStatusResponse, String> {
-    let resp = Request::post("/api/discord/test")
-        .send()
-        .await
-        .map_err(|e| format!("Network error: {e}"))?;
-    parse_json_response(resp).await
-}
-
 pub async fn test_shinchoku(config: &miiru_shared::shinchoku::ShinchokuConfig) -> Result<String, String> {
     #[derive(Deserialize)]
     struct ConnectedAccount {
@@ -932,6 +928,23 @@ pub async fn trigger_shinchoku_sync() -> Result<miiru_shared::shinchoku::Shincho
         .await
         .map_err(|error| error.to_string())?;
     parse_json_response(response).await
+}
+
+pub async fn fetch_episode_readiness() -> Result<Vec<miiru_shared::EpisodeReadiness>, String> {
+    get_json("/api/episodes/readiness").await
+}
+
+pub async fn lookup_pitch_accents(
+    words: Vec<String>,
+) -> Result<std::collections::BTreeMap<String, miiru_shared::pitch::PitchEntry>, String> {
+    let req = miiru_shared::pitch::PitchLookupRequest { words };
+    let resp = Request::post("/api/pitch/lookup")
+        .json(&req)
+        .map_err(|e| format!("Failed to encode pitch lookup: {e}"))?
+        .send()
+        .await
+        .map_err(|e| format!("Network error: {e}"))?;
+    parse_json_response(resp).await
 }
 
 pub async fn fetch_conjugation_trainer() -> Result<miiru_shared::conjugation::SavedConjugationTrainer, String> {

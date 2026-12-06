@@ -11,7 +11,7 @@ use axum::{
     extract::{DefaultBodyLimit, Path, State},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{get, post, put},
+    routing::{delete, get, post, put},
 };
 use miiru_shared::plugins::{AIRPLANE_ID, InstalledPlugin};
 use serde::Deserialize;
@@ -33,6 +33,7 @@ const MODEL: &str = "cockpit.glb";
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/plugins", get(list))
+        .route("/api/plugins/{id}", delete(uninstall))
         .route("/api/plugins/github", post(install_github))
         .route(
             "/api/plugins/package",
@@ -118,6 +119,26 @@ async fn list(State(state): State<AppState>) -> Response {
         Ok(plugin) => Json(vec![plugin]).into_response(),
         Err(err) => storage_error(err),
     }
+}
+
+async fn uninstall(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    if id != AIRPLANE_ID {
+        return json_error(StatusCode::NOT_FOUND, "Unknown plugin.");
+    }
+    let _guard = state.plugin_write.lock().await;
+    let dir = installed_package(&state);
+    if let Err(err) = tokio::fs::remove_dir_all(&dir).await
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        return storage_error(err);
+    }
+    if let Ok(mut settings) = state.db.get_settings(None)
+        && settings.general.player_kind == miiru_shared::PlayerKind::Airplane
+    {
+        settings.general.player_kind = miiru_shared::PlayerKind::Aikyatchi;
+        let _ = state.db.save_settings(None, settings, None, None);
+    }
+    StatusCode::NO_CONTENT.into_response()
 }
 
 fn storage_error(err: impl std::fmt::Display) -> Response {

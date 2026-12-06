@@ -80,6 +80,7 @@ impl StudyTab {
 pub fn StudyPage(
     active: Signal<bool>,
     study_settings: Signal<StudySettings>,
+    #[prop(into)] show_pitch_accent: Signal<bool>,
     on_open_player: Callback<PlayerLaunchState>,
 ) -> impl IntoView {
     let sync = expect_context::<StudySync>();
@@ -143,7 +144,10 @@ pub fn StudyPage(
             </Show>
             <Show when=move || conjugation_visited.get()>
                 <div class="miiru-study-tab-panel" hidden=move || tab.get() != StudyTab::Conjugation>
-                    <conjugation::ConjugationTrainerView active=is_conjugation />
+                    <conjugation::ConjugationTrainerView
+                        active=is_conjugation
+                        show_pitch_accent=show_pitch_accent
+                    />
                 </div>
             </Show>
         </div>

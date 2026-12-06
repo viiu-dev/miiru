@@ -13,7 +13,7 @@ use miiru_shared::conjugation::{
 use wasm_bindgen::JsCast;
 use web_sys::HtmlInputElement;
 
-use crate::api;
+use crate::{api, pitch::PitchTag};
 
 use super::StudySync;
 
@@ -109,9 +109,13 @@ fn resolve_active_words(
 }
 
 #[component]
-pub(super) fn ConjugationTrainerView(active: Signal<bool>) -> impl IntoView {
+pub(super) fn ConjugationTrainerView(
+    active: Signal<bool>,
+    #[prop(into)] show_pitch_accent: Signal<bool>,
+) -> impl IntoView {
     let sync = expect_context::<StudySync>();
     let saved = RwSignal::new(SavedConjugationTrainer::default());
+    let pitch_cache = RwSignal::new(BTreeMap::<String, Option<miiru_shared::pitch::PitchEntry>>::new());
     let pool = RwSignal::new(ConjugationPoolResponse {
         core_count: CORE_WORDS.len(),
         ..Default::default()
@@ -224,6 +228,33 @@ pub(super) fn ConjugationTrainerView(active: Signal<bool>) -> impl IntoView {
             started.set_value(now());
             focus();
         }
+    });
+
+    // Lazy-load Kanjium pitch accent for the current prompt word ONLY when enabled.
+    Effect::new(move |_| {
+        if !active.get() || !show_pitch_accent.get() {
+            return;
+        }
+        let Some(p) = prompt.get() else {
+            return;
+        };
+        let key = p.card.word.kanji.clone();
+        if pitch_cache.with_untracked(|m| m.contains_key(&key)) {
+            return;
+        }
+        let reading = p.card.word.reading.clone();
+        leptos::task::spawn_local(async move {
+            let mut query = vec![key.clone()];
+            if reading != key {
+                query.push(reading.clone());
+            }
+            if let Ok(found) = api::lookup_pitch_accents(query).await {
+                let entry = found.get(&key).or_else(|| found.get(&reading)).cloned();
+                pitch_cache.try_update(|m| {
+                    m.insert(key, entry);
+                });
+            }
+        });
     });
 
     let save = move || {
@@ -401,6 +432,7 @@ pub(super) fn ConjugationTrainerView(active: Signal<bool>) -> impl IntoView {
                                         let form = shown.card.form;
                                         let has_kanji = word.kanji != word.reading;
                                         let kanji = word.kanji.clone();
+                                        let pitch_key = word.kanji.clone();
                                         let reading = word.reading.clone();
                                         let meaning = word.meaning.clone();
                                         view! {
@@ -456,6 +488,13 @@ pub(super) fn ConjugationTrainerView(active: Signal<bool>) -> impl IntoView {
                                                     <span class="conj-meaning">{format!(" · {meaning}")}</span>
                                                 })}
                                             </div>
+                                            {move || {
+                                                if !show_pitch_accent.get() {
+                                                    return None;
+                                                }
+                                                let entry = pitch_cache.with(|m| m.get(&pitch_key).cloned().flatten())?;
+                                                Some(view! { <PitchTag entry=entry show_line=true /> })
+                                            }}
                                         }
                                     }
                                 />

@@ -82,6 +82,13 @@ pub(super) fn StudySettings(
                                 settings.update(|s| s.subtitles.highlight_learning_grammar = checked);
                             })
                         />
+                        <Checkbox
+                            label="Show pitch accent (Kanjium)"
+                            checked=Signal::derive(move || settings.get().subtitles.show_pitch_accent)
+                            on_change=Callback::new(move |checked| {
+                                settings.update(|s| s.subtitles.show_pitch_accent = checked);
+                            })
+                        />
                     </div>
                     <SegmentedPicker
                         name="study-grammar-list-order"

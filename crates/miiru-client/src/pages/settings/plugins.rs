@@ -1,4 +1,4 @@
-use aikyatchi::{Button, ButtonType, Section};
+use aikyatchi::{Button, ButtonSize, ButtonType, ButtonVariant, Section};
 use leptos::{html, prelude::*};
 use miiru_shared::plugins::{AIRPLANE_ID, InstalledPlugin};
 
@@ -14,6 +14,7 @@ enum Upload {
 pub(super) fn PluginsPanel(plugins: RwSignal<Vec<InstalledPlugin>>) -> impl IntoView {
     let repository = NodeRef::<html::Input>::new();
     let busy = RwSignal::new(false);
+    let confirm_uninstall = RwSignal::new(false);
     let message = RwSignal::new(None::<String>);
     let airplane =
         move || plugins.with(|items| items.iter().find(|item| item.id == AIRPLANE_ID).cloned());
@@ -89,6 +90,55 @@ pub(super) fn PluginsPanel(plugins: RwSignal<Vec<InstalledPlugin>>) -> impl Into
                             <PluginUpload kind=Upload::Model busy=busy on_upload=Callback::new(move |file: web_sys::File| {
                                 run(Box::pin(async move { api::upload_plugin(file, true).await }));
                             }) />
+                            <div class="ak-cluster">
+                                <Show
+                                    when=move || confirm_uninstall.get()
+                                    fallback=move || view! {
+                                        <Button
+                                            variant=ButtonVariant::Ghost
+                                            size=ButtonSize::Small
+                                            disabled=busy
+                                            on_press=Callback::new(move |_| confirm_uninstall.set(true))
+                                        >
+                                            "Uninstall"
+                                        </Button>
+                                    }
+                                >
+                                    <Button
+                                        variant=ButtonVariant::Danger
+                                        size=ButtonSize::Small
+                                        disabled=busy
+                                        on_press=Callback::new(move |_| {
+                                            if busy.get_untracked() {
+                                                return;
+                                            }
+                                            busy.set(true);
+                                            message.set(Some("Uninstalling…".to_string()));
+                                            leptos::task::spawn_local(async move {
+                                                match api::uninstall_plugin(AIRPLANE_ID).await {
+                                                    Ok(()) => {
+                                                        plugins.update(|items| items.retain(|item| item.id != AIRPLANE_ID));
+                                                        message.set(Some("Airplane Player uninstalled.".to_string()));
+                                                    }
+                                                    Err(err) => message.set(Some(err)),
+                                                }
+                                                confirm_uninstall.set(false);
+                                                busy.set(false);
+                                            });
+                                        })
+                                    >
+                                        "Confirm uninstall"
+                                    </Button>
+                                    <Button
+                                        variant=ButtonVariant::Ghost
+                                        size=ButtonSize::Small
+                                        disabled=busy
+                                        on_press=Callback::new(move |_| confirm_uninstall.set(false))
+                                    >
+                                        "Cancel"
+                                    </Button>
+                                </Show>
+                            </div>
                         </div>
                     }
                 }).map(IntoAny::into_any).unwrap_or_else(|| view! { <p>"Airplane Player can be installed above."</p> }.into_any())}
