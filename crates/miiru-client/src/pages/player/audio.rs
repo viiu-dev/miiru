@@ -1,11 +1,12 @@
 use leptos::{html, prelude::*};
-use web_sys::{AudioContext, DynamicsCompressorNode, MediaElementAudioSourceNode};
+use web_sys::{AudioContext, DynamicsCompressorNode, GainNode, MediaElementAudioSourceNode};
 
 struct Graph {
     context: AudioContext,
     source: MediaElementAudioSourceNode,
     compressor: DynamicsCompressorNode,
     normalized: bool,
+    stage_gain: GainNode,
 }
 
 impl Graph {
@@ -20,7 +21,9 @@ impl Graph {
         let makeup = context.create_gain()?;
         makeup.gain().set_value(1.35);
         compressor.connect_with_audio_node(&makeup)?;
-        makeup.connect_with_audio_node(&context.destination())?;
+        let stage_gain = context.create_gain()?;
+        makeup.connect_with_audio_node(&stage_gain)?;
+        stage_gain.connect_with_audio_node(&context.destination())?;
         let source = context.create_media_element_source(video)?;
         source.connect_with_audio_node(&compressor)?;
         Ok(Self {
@@ -28,16 +31,21 @@ impl Graph {
             source,
             compressor,
             normalized: true,
+            stage_gain,
         })
     }
 
-    fn update(&mut self, enabled: bool) {
+    fn update(&mut self, enabled: bool, focus_gain: f32) {
+        let _ = self.stage_gain.gain().set_target_at_time(
+            focus_gain,
+            self.context.current_time(),
+            0.12,
+        );
         if enabled != self.normalized && self.source.disconnect().is_ok() {
             let result = if enabled {
                 self.source.connect_with_audio_node(&self.compressor)
             } else {
-                self.source
-                    .connect_with_audio_node(&self.context.destination())
+                self.source.connect_with_audio_node(&self.stage_gain)
             };
             self.normalized = enabled && result.is_ok();
         }
@@ -53,7 +61,11 @@ pub(crate) fn supported() -> bool {
         .any(|part| part.starts_with("Gecko/"))
 }
 
-pub fn normalization(video: NodeRef<html::Video>, enabled: Memo<bool>) -> Callback<()> {
+pub fn normalization(
+    video: NodeRef<html::Video>,
+    enabled: Memo<bool>,
+    focus_gain: Signal<f32>,
+) -> Callback<()> {
     if !supported() {
         return Callback::new(|()| {});
     }
@@ -63,18 +75,20 @@ pub fn normalization(video: NodeRef<html::Video>, enabled: Memo<bool>) -> Callba
             return;
         };
         let enabled = enabled.get_untracked();
+        let focus_gain = focus_gain.get_untracked();
         graph.update_value(|graph| {
-            if graph.is_none() && enabled {
+            if graph.is_none() && (enabled || focus_gain != 1.0) {
                 *graph = Graph::new(&video).ok();
             }
             if let Some(graph) = graph {
-                graph.update(enabled);
+                graph.update(enabled, focus_gain);
                 let _ = graph.context.resume();
             }
         });
     });
     Effect::new(move |_| {
         enabled.track();
+        focus_gain.track();
         if graph.with_value(Option::is_some)
             || video.get_untracked().is_some_and(|video| !video.paused())
         {

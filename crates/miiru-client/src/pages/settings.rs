@@ -6,7 +6,7 @@ use aikyatchi::{
 use leptos::{html, prelude::*};
 use miiru_shared::{
     AppSettings, DiscordActivityType, DiscordStatusResponse, FlareSolverrManageStatus,
-    OpEdSpeedMode, TrackerConfig, TrackerKind, mining::AnkiHighlights,
+    OpEdSpeedMode, PlayerKind, TrackerConfig, TrackerKind, mining::AnkiHighlights,
 };
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
@@ -29,6 +29,7 @@ mod binds;
 use binds::BindSettings;
 mod mcp;
 use mcp::McpSettingsPanel;
+mod plugins;
 mod mining;
 use mining::MiningSettingsPanel;
 mod shinchoku;
@@ -42,6 +43,7 @@ pub enum SettingsTab {
     Trackers,
     Subtitles,
     Player,
+    Plugins,
     General,
     Mining,
     WatchTogether,
@@ -60,6 +62,7 @@ impl SettingsTab {
             SettingsTab::Trackers => "trackers",
             SettingsTab::Subtitles => "subtitles",
             SettingsTab::Player => "player",
+            SettingsTab::Plugins => "plugins",
             SettingsTab::General => "general",
             SettingsTab::Mining => "mining",
             SettingsTab::WatchTogether => "watch-together",
@@ -78,6 +81,7 @@ impl SettingsTab {
             "trackers" => Some(SettingsTab::Trackers),
             "subtitles" => Some(SettingsTab::Subtitles),
             "player" => Some(SettingsTab::Player),
+            "plugins" => Some(SettingsTab::Plugins),
             "general" => Some(SettingsTab::General),
             "mining" => Some(SettingsTab::Mining),
             "watch-together" => Some(SettingsTab::WatchTogether),
@@ -138,6 +142,8 @@ pub fn SettingsPage(
     saved_settings: RwSignal<AppSettings>,
     #[prop(into)] is_active: Signal<bool>,
     active_tab: RwSignal<SettingsTab>,
+    plugins: RwSignal<Vec<miiru_shared::plugins::InstalledPlugin>>,
+    airplane_available: Signal<bool>,
 ) -> impl IntoView {
     let saving = RwSignal::new(false);
     let save_banner = RwSignal::new(Option::<(bool, String)>::None);
@@ -371,6 +377,7 @@ pub fn SettingsPage(
             .with_icon(tab_icon_trackers),
         NavItem::new("subtitles", "Subtitles", "#settings/subtitles").with_icon(tab_icon_subtitles),
         NavItem::new("player", "Player", "#settings/player").with_icon(tab_icon_player),
+        NavItem::new("plugins", "Plugins", "#settings/plugins").with_icon(|| view! { <IconPlus size=15 /> }.into_any()),
         NavItem::new("general", "General", "#settings/general").with_icon(tab_icon_general),
         NavItem::new("mining", "Anki Mining", "#settings/mining").with_icon(tab_icon_mining),
         NavItem::new("watch-together", "Watch together", "#settings/watch-together").with_icon(tab_icon_watch_together),
@@ -1298,9 +1305,41 @@ pub fn SettingsPage(
                         </div>
                     </Show>
 
+                    <Show when=move || active_tab.get() == SettingsTab::Plugins>
+                        <plugins::PluginsPanel plugins=plugins />
+                    </Show>
+
                     // 3b. Player
                     <Show when=move || active_tab.get() == SettingsTab::Player>
                         <div class="ak-stack">
+                            <Section title="Video player">
+                                <Show
+                                    when=move || airplane_available.get()
+                                    fallback=move || view! {
+                                        <p>"Aikyatchi"</p>
+                                        <a href="#settings/plugins">"Manage player plugins"</a>
+                                    }
+                                >
+                                    <SegmentedPicker
+                                        name="video-player-kind"
+                                        label="Player"
+                                        show_label=true
+                                        size=ButtonSize::Small
+                                        items=vec![PickerItem::new("aikyatchi", "Aikyatchi"), PickerItem::new("airplane", "Airplane")]
+                                        selected=Signal::derive(move || match settings.get().general.player_kind {
+                                            PlayerKind::Aikyatchi => "aikyatchi".to_string(),
+                                            PlayerKind::Airplane => "airplane".to_string(),
+                                        })
+                                        on_change=Callback::new(move |choice: String| {
+                                            settings.update(|s| s.general.player_kind = if choice == "airplane" {
+                                                PlayerKind::Airplane
+                                            } else {
+                                                PlayerKind::Aikyatchi
+                                            });
+                                        })
+                                    />
+                                </Show>
+                            </Section>
                             <Section title="Player appearance">
                                 <aikyatchi::PanelGrid min_rem=13>
                                     <aikyatchi::PreferenceGroup label="Video and control bar">

@@ -5,6 +5,7 @@ pub mod episode;
 pub mod mining;
 pub mod grammar;
 pub mod kana;
+pub mod plugins;
 pub mod shinchoku;
 pub mod subtitles;
 pub mod theme;
@@ -241,10 +242,19 @@ pub struct PlayerBarLayoutConfig {
     pub hidden: Vec<String>,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlayerKind {
+    #[default]
+    Aikyatchi,
+    Airplane,
+}
+
 /// Playback and streaming cache preferences, plus mining media defaults.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GeneralPreferences {
+    pub player_kind: PlayerKind,
     pub stream_cache_mb: u64,
     pub default_playback_rate: f64,
     #[serde(default = "default_true")]
@@ -296,6 +306,7 @@ pub struct GeneralPreferences {
 impl Default for GeneralPreferences {
     fn default() -> Self {
         Self {
+            player_kind: PlayerKind::default(),
             stream_cache_mb: 256,
             default_playback_rate: 1.0,
             audio_normalization: true,

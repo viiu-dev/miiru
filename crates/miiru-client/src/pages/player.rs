@@ -1,3 +1,4 @@
+mod airplane;
 mod analysis;
 pub(crate) mod audio;
 pub mod controls_config;
@@ -335,9 +336,20 @@ pub fn PlayerPage(
     on_back_home: Callback<()>,
     on_open_grammar: Callback<String>,
     shortcuts_enabled: Signal<bool>,
+    airplane_requested: Signal<bool>,
 ) -> impl IntoView {
     let _stage_ref = NodeRef::<html::Div>::new();
     let video_ref = NodeRef::<html::Video>::new();
+    let airplane_host = NodeRef::<html::Div>::new();
+    let airplane_subtitle_close = NodeRef::<html::Button>::new();
+    let airplane_failed = RwSignal::new(false);
+    let airplane_tracks_open = RwSignal::new(false);
+    let airplane_focused = RwSignal::new(false);
+    let airplane_feedback = RwSignal::new(None::<(u64, bool, String)>);
+    let airplane_feedback_seq = RwSignal::new(0u64);
+    let airplane_active = Signal::derive(move || airplane_requested.get() && !airplane_failed.get());
+    airplane::bind(airplane_host, video_ref, airplane_active);
+
 
     let initial = launch.get_untracked();
     let stream_info = RwSignal::new(initial.as_ref().map(|l| l.stream.clone()));
@@ -842,7 +854,10 @@ pub fn PlayerPage(
         telemetry_anime,
     );
     let use_normalization = Memo::new(move |_| settings.with(|s| s.general.audio_normalization));
-    let normalize_audio = audio::normalization(video_ref, use_normalization);
+    let focus_gain = Signal::derive(move || {
+        if airplane_active.get() && !airplane_focused.get() { 0.67 } else { 1.0 }
+    });
+    let normalize_audio = audio::normalization(video_ref, use_normalization, focus_gain);
     let observed_episode = Memo::new(move |_| {
         let resource = telemetry_resource.get()?;
         let stream = stream_info.get()?;
@@ -1641,6 +1656,13 @@ pub fn PlayerPage(
                                     });
                                 }
                             }
+                            if airplane_active.try_get_untracked() == Some(true) {
+                                airplane_feedback_seq.try_update(|seq| *seq += 1);
+                                if let Some(seq) = airplane_feedback_seq.try_get_untracked() {
+                                    airplane_feedback.try_set(Some((seq, result.updated_fields > 0,
+                                        if result.updated_fields > 0 { "Anki updated".into() } else { "Anki unchanged".into() })));
+                                }
+                            }
                             if result.updated_fields == 0 {
                                 (true, "Anki unchanged".to_string())
                             } else if let Some(w) = word_label {
@@ -1649,7 +1671,15 @@ pub fn PlayerPage(
                                 (true, format!("Anki updated ({} fields)", result.updated_fields))
                             }
                         }
-                        Err(message) => (false, message),
+                        Err(message) => {
+                            if airplane_active.try_get_untracked() == Some(true) {
+                                airplane_feedback_seq.try_update(|seq| *seq += 1);
+                                if let Some(seq) = airplane_feedback_seq.try_get_untracked() {
+                                    airplane_feedback.try_set(Some((seq, false, message.clone())));
+                                }
+                            }
+                            (false, message)
+                        }
                     };
                     if mining_busy.is_disposed() {
                         return;
@@ -2108,13 +2138,12 @@ pub fn PlayerPage(
                 let _ = enforce_loop_and_silence_ff_cb.try_run(());
 
                 // Auto-hide controls is now managed natively by aikyatchi's MediaPlayer (`auto_hide_ms`).
-                if ticks % 16 == 0 {
+                if ticks % 16 == 1 {
                     let now_poll_ms = js_sys::Date::now() as u64;
                     let backoff_until = anki_backoff_until_ms.load(Ordering::Relaxed);
                     if now_poll_ms >= backoff_until
                         && anki_check_in_flight.try_get_untracked() == Some(false)
                         && stream_info.with_untracked(Option::is_some)
-                        && subtitle_track.with_untracked(Option::is_some)
                         && let Some((deck_snap, model_snap)) = settings.with_untracked(|s| {
                             let mining = &s.mining;
                             (mining.auto_update_new_notes && !mining.deck.is_empty()
@@ -2122,6 +2151,10 @@ pub fn PlayerPage(
                                 && mining.fields.values().any(|m| !m.field.is_empty()))
                                 .then(|| (mining.deck.clone(), mining.model.clone()))
                         })
+                        && (subtitle_track.with_untracked(Option::is_some)
+                            || (airplane_active.try_get_untracked() == Some(true)
+                                && anki_baseline_bg.lock().unwrap().as_ref()
+                                    .is_none_or(|(deck, _)| deck != &deck_snap)))
                     {
                         anki_check_in_flight.try_set(true);
                         let after_id = anki_baseline_bg
@@ -3149,6 +3182,145 @@ pub fn PlayerPage(
         let _ = switch_ep_cb.try_run((fid, None));
     };
 
+    Effect::new(move |_| {
+        let Some(host) = airplane_host.get() else { return; };
+        if !airplane_active.get() { return; }
+        let selected = selected_file_id.get();
+        let mut items = video_groups.get().into_iter().flat_map(|group| {
+            group.files.into_iter().map(move |file| serde_json::json!({
+                "id": file.file_id.to_string(),
+                "title": short_episode_label(&file.name, file.length),
+                "season": group.label,
+            }))
+        }).collect::<Vec<_>>();
+        if !items.iter().any(|item| item["id"] == selected.to_string()) {
+            items.push(serde_json::json!({ "id": selected.to_string(), "title": active_file_name.get() }));
+        }
+        airplane::sync(&host, "episodes", &serde_json::json!({ "items": items, "active": selected.to_string() }));
+    });
+    let cockpit_stream_stats = Memo::new(move |_| {
+        let selected = selected_file_id.get();
+        let seconds = duration.get();
+        stream_info.with(|info| info.as_ref().map(|info| {
+            let average = info.files.iter().find(|file| file.file_id == selected)
+                .filter(|file| seconds.is_finite() && seconds > 0.0 && file.length > 0)
+                .map(|file| format!("AVG {:.1} Mb/s", file.length as f64 * 8.0 / seconds / 1_000_000.0));
+            let offline = info.state_label.eq_ignore_ascii_case("offline");
+            let connection = if offline { "OFFLINE".into() } else {
+                format!("{} PEERS  ·  ↓ {}/s", info.connected_peers, format_bytes(info.download_speed_bps))
+            };
+            let mut details = Vec::new();
+            if let Some(average) = average { details.push(average); }
+            if !offline { details.push(format!("{} DL", format_bytes(info.downloaded_bytes))); }
+            (connection, details.join("  ·  "))
+        }))
+    });
+    Effect::new(move |_| {
+        let Some(host) = airplane_host.get() else { return; };
+        if !airplane_active.get() { return; }
+        let stats = cockpit_stream_stats.get().map(|(connection, details)| serde_json::json!({
+            "connection": connection, "details": details,
+        }));
+        airplane::sync(&host, "streamStats", &serde_json::json!(stats));
+    });
+    let cockpit_primary = Memo::new(move |_| subtitle_track.with(|track| track.as_ref().map(airplane::track)));
+    let cockpit_secondary = Memo::new(move |_| secondary_subtitle_track.with(|track| track.as_ref().map(airplane::track)));
+    Effect::new(move |_| {
+        let Some(host) = airplane_host.get() else { return; };
+        if !airplane_active.get() { return; }
+        let secondary = show_secondary_sub.get().then(|| cockpit_secondary.get()).flatten();
+        airplane::sync(&host, "tracks", &serde_json::json!({
+            "primary": cockpit_primary.get(),
+            "secondary": secondary,
+            "secondaryOffset": -(secondary_subtitle_offset_ms.get() as f64) / 1000.0,
+            "enabled": subtitles_enabled.get(),
+        }));
+    });
+    Effect::new(move |_| {
+        let Some(host) = airplane_host.get() else { return; };
+        if !airplane_active.get() { return; }
+        airplane::sync(&host, "offsets", &serde_json::json!(-(subtitle_offset_ms.get() as f64) / 1000.0));
+    });
+    Effect::new(move |_| {
+        if let Some((seq, updated, message)) = airplane_feedback.get()
+            && let Some(host) = airplane_host.get()
+        {
+            airplane::sync(&host, "feedback", &serde_json::json!({ "seq": seq, "updated": updated, "message": message }));
+        }
+    });
+    Effect::new(move |_| {
+        if !airplane_active.get() {
+            airplane_tracks_open.set(false);
+            airplane_focused.set(false);
+            return;
+        }
+        if airplane_tracks_open.get() && let Some(button) = airplane_subtitle_close.get() {
+            let _ = button.focus();
+        }
+    });
+    let close_airplane_tracks = move || {
+        airplane_tracks_open.set(false);
+        if let Some(host) = airplane_host.get_untracked() { airplane::focus_airplane(&host); }
+    };
+    let record_hovered_cue = {
+        let recent_cues = recent_cues.clone();
+        Callback::new(move |(cue, t_ms): (SubtitleCue, u64)| {
+            if let Ok(mut buf) = recent_cues.lock() {
+                record_recent_cue(&mut buf, cue, t_ms);
+            }
+        })
+    };
+    let cockpit_action = move |event| {
+        let Some(action) = airplane::action(event) else { return; };
+        match action["action"].as_str() {
+            Some("episode") => {
+                if let Some(id) = action["episodeId"].as_str().and_then(|id| id.parse::<usize>().ok()) {
+                    switch_episode(id);
+                }
+            }
+            Some("subtitle") => {
+                subtitles_enabled.set(action["trackId"].is_string());
+                if let Some(offset) = action["offset"].as_f64() {
+                    subtitle_offset_ms.set((-offset * 1000.0).round() as i64);
+                }
+                send_heartbeat_now();
+            }
+            Some("mine" | "cuehover") => {
+                let cue = action["cue"]["id"].as_u64().and_then(|id|
+                    subtitle_track.with_untracked(|track| track.as_ref()?.cues.iter().find(|cue| cue.index as u64 == id).cloned()));
+                if action["action"] == "cuehover" {
+                    if let Some(cue) = cue {
+                        let seconds = video_ref.get_untracked().map_or(0.0, |video| video.current_time());
+                        let _ = record_hovered_cue.try_run((cue.clone(), (seconds * 1000.0).round() as u64));
+                        last_hovered_cue.set(Some(cue));
+                    }
+                    if action["surface"] == "screen"
+                        && settings.with_untracked(|s| s.general.pause_on_subtitle_hover)
+                        && let Some(video) = video_ref.get_untracked()
+                    {
+                        let _ = video.pause();
+                    }
+                } else if let Some(cue) = cue {
+                    let position = action["position"].as_f64().map(|seconds| (seconds * 1000.0).round() as u64);
+                    mine_cue(cue, position, None, false);
+                }
+            }
+            Some("secondary") => secondary_pinned.update(|pinned| *pinned = !*pinned),
+            Some("focus") => airplane_focused.set(action["focused"].as_bool().unwrap_or(false)),
+            Some("browse") => airplane_tracks_open.set(true),
+            Some("exit") => {
+                if let Some(video) = video_ref.get_untracked() { let _ = video.pause(); }
+                send_heartbeat_now();
+                on_back_home.run(());
+            }
+            Some("error") => {
+                airplane_failed.set(true);
+                notices.show(notice::Notice { message: "Airplane could not open. Using Aikyatchi.".into(), action: None });
+            }
+            _ => {}
+        }
+    };
+
     let next_timer = Memo::new(move |_| {
         if episode_ended.get() && settings.with(|s| s.general.autoplay_next) {
             next_episode_fid.get()
@@ -3185,6 +3357,23 @@ pub fn PlayerPage(
             }
             if shortcuts_enabled.try_get_untracked() != Some(true) {
                 return;
+            }
+            if airplane_active.get_untracked() {
+                if airplane_tracks_open.get_untracked() {
+                    if ev.key() == "Escape" {
+                        ev.prevent_default();
+                        ev.stop_propagation();
+                        close_airplane_tracks();
+                    }
+                    return;
+                }
+                if matches!(ev.key().to_ascii_lowercase().as_str(),
+                    "escape" | "enter" | " " | "arrowleft" | "arrowright" | "arrowup" | "arrowdown"
+                    | "j" | "l" | "m" | "c" | "s" | "e" | "u" | "v" | "o")
+                    && !ev.ctrl_key() && !ev.alt_key() && !ev.meta_key()
+                {
+                    return;
+                }
             }
             if ev.is_composing() || download_open.get_untracked() || wt_modal_open.get_untracked() {
                 if ev.key() == "Escape" {
@@ -3608,14 +3797,6 @@ pub fn PlayerPage(
         });
     };
 
-    let record_hovered_cue = {
-        let recent_cues = recent_cues.clone();
-        Callback::new(move |(cue, t_ms): (SubtitleCue, u64)| {
-            if let Ok(mut buf) = recent_cues.lock() {
-                record_recent_cue(&mut buf, cue, t_ms);
-            }
-        })
-    };
     let mined_modal_all_anime = RwSignal::new(false);
     let bookmarks_modal_all_anime = RwSignal::new(false);
 
@@ -4118,7 +4299,7 @@ pub fn PlayerPage(
     };
 
     view! {
-        <div class="page-container player-page">
+        <div class="page-container player-page" class:airplane-mode=move || airplane_active.get()>
             <Show
                 when=move || stream_info.get().is_some()
                 fallback=move || view! {
@@ -4137,7 +4318,13 @@ pub fn PlayerPage(
                     </Section>
                 }
             >
-                <div class="player-stage">
+                <div class="miiru-airplane-stage"
+                    hidden=move || !airplane_active.get()
+                    node_ref=airplane_host
+                    inert=move || airplane_tracks_open.get()
+                    on:change=cockpit_action
+                ></div>
+                <div class="player-stage" inert=move || airplane_active.get()>
                         <header class="player-heading">
                             <div class="player-title-wrap">
                                 <div class="player-torrent-title">
@@ -5026,6 +5213,16 @@ pub fn PlayerPage(
                     seek=Callback::new(move |sec| { episode_ended.try_set(false); seek_to(sec); })
                 />
 
+                <div class="airplane-subtitle-tools"
+                    hidden=move || airplane_active.get() && !airplane_tracks_open.get()
+                    role=move || airplane_active.get().then_some("dialog")
+                    aria-modal=move || airplane_active.get().then_some("true")
+                    aria-label=move || airplane_active.get().then_some("Miiru subtitle sources")
+                >
+                <Show when=move || airplane_active.get()>
+                    <button type="button" class="airplane-subtitle-close" node_ref=airplane_subtitle_close
+                        on:click=move |_| close_airplane_tracks()>"Return to cockpit"</button>
+                </Show>
                 <Section
                     title="Subtitles"
                     class="subtitle-drawer"
@@ -5656,6 +5853,7 @@ pub fn PlayerPage(
                         </div>
                     </Show>
                 </Section>
+                </div>
 
                 <Show when=move || show_mined_modal.get()>
                     {move || {
