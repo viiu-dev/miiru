@@ -3,7 +3,10 @@ use aikyatchi::{
     SegmentedPicker, Tone,
 };
 use leptos::prelude::*;
-use miiru_shared::AppSettings;
+use miiru_shared::{
+    AppSettings,
+    shinchoku::{ShinchokuSyncStatus, viiset_weights},
+};
 
 use crate::{api, icons::IconCheck};
 
@@ -14,6 +17,21 @@ pub(super) fn ShinchokuSettings(
 ) -> impl IntoView {
     let testing = RwSignal::new(false);
     let result = RwSignal::new(None::<Result<String, String>>);
+    let sync_status = RwSignal::new(ShinchokuSyncStatus::default());
+    let syncing_now = RwSignal::new(false);
+    let sync_error = RwSignal::new(None::<String>);
+
+    Effect::new(move |_| {
+        let enabled = settings.with(|s| s.shinchoku.sync.any_enabled());
+        if !enabled {
+            return;
+        }
+        leptos::task::spawn_local(async move {
+            if let Ok(status) = api::fetch_shinchoku_sync_status().await {
+                sync_status.try_set(status);
+            }
+        });
+    });
 
     view! {
         <Section
@@ -86,9 +104,12 @@ pub(super) fn ShinchokuSettings(
                     <p class="miiru-muted-note">
                         {move || {
                             if settings.with(|s| s.shinchoku.normalized_preset() == "tenset") {
-                                "Tenset: Vocabulary (82%, 15,000), Kanji (11%, 2,136), Grammar (7%, 100%)."
+                                "Tenset: Vocabulary (82%, 15,000), Kanji (11%, 2,136), Grammar (7%, 100%).".to_string()
                             } else {
-                                "Viiset: Vocabulary (45%, 10,000), Immersion (40%, 1,500 h), Output (10%, 100 h), Grammar (5%, 100%)."
+                                let (v, i, o, g) = viiset_weights(
+                                    settings.with(|s| s.shinchoku.use_grammar_trainer_stats),
+                                );
+                                format!("Viiset: Vocabulary ({v}%, 10,000), Immersion ({i}%, 1,500 h), Output ({o}%, 100 h), Grammar ({g}%, 100%).")
                             }
                         }}
                     </p>
@@ -109,6 +130,99 @@ pub(super) fn ShinchokuSettings(
                             settings.update(|s| s.shinchoku.send_watch_time = checked);
                         })
                     />
+                </div>
+
+                <div class="ak-stack" style="gap: 8px; padding-block-start: 8px; border-block-start: 1px solid var(--ak-border);">
+                    <Checkbox
+                        label="Enable cross-device sync"
+                        checked=Signal::derive(move || settings.get().shinchoku.sync.enabled)
+                        on_change=Callback::new(move |checked| {
+                            settings.update(|s| {
+                                s.shinchoku.sync.enabled = checked;
+                                if checked
+                                    && !s.shinchoku.sync.library
+                                    && !s.shinchoku.sync.mining
+                                    && !s.shinchoku.sync.study
+                                {
+                                    s.shinchoku.sync.library = true;
+                                    s.shinchoku.sync.mining = true;
+                                    s.shinchoku.sync.study = true;
+                                }
+                            });
+                        })
+                    />
+                    <Show when=move || settings.get().shinchoku.sync.enabled>
+                        <div class="ak-stack" style="gap: 6px; padding-inline-start: 1.4rem;">
+                            <Checkbox
+                                label="Library & playback"
+                                checked=Signal::derive(move || settings.get().shinchoku.sync.library)
+                                on_change=Callback::new(move |checked| {
+                                    settings.update(|s| s.shinchoku.sync.library = checked);
+                                })
+                            />
+                            <Checkbox
+                                label="Mined words & bookmarks"
+                                checked=Signal::derive(move || settings.get().shinchoku.sync.mining)
+                                on_change=Callback::new(move |checked| {
+                                    settings.update(|s| s.shinchoku.sync.mining = checked);
+                                })
+                            />
+                            <Checkbox
+                                label="Study progress"
+                                checked=Signal::derive(move || settings.get().shinchoku.sync.study)
+                                on_change=Callback::new(move |checked| {
+                                    settings.update(|s| s.shinchoku.sync.study = checked);
+                                })
+                            />
+                            <div class="ak-cluster" style="gap: 10px; align-items: center; padding-block-start: 4px;">
+                                <Button
+                                    size=ButtonSize::Small
+                                    variant=ButtonVariant::Ghost
+                                    disabled=Signal::derive(move || {
+                                        syncing_now.get()
+                                            || !settings.with(|s| {
+                                                s.shinchoku.is_configured()
+                                                    && s.shinchoku.sync.any_enabled()
+                                            })
+                                    })
+                                    on_press=Callback::new(move |_| {
+                                        syncing_now.set(true);
+                                        sync_error.set(None);
+                                        leptos::task::spawn_local(async move {
+                                            match api::trigger_shinchoku_sync().await {
+                                                Ok(st) => {
+                                                    sync_status.try_set(st);
+                                                }
+                                                Err(err) => {
+                                                    sync_error.try_set(Some(err));
+                                                }
+                                            }
+                                            syncing_now.try_set(false);
+                                        });
+                                    })
+                                >
+                                    {move || if syncing_now.get() { "Syncing…" } else { "Sync now" }}
+                                </Button>
+                                <span class="miiru-muted-note">
+                                    {move || {
+                                        if let Some(err) = sync_error.get() {
+                                            return err;
+                                        }
+                                        let st = sync_status.get();
+                                        if let Some(err) = st.last_error {
+                                            err
+                                        } else if let Some(ts) = st.last_synced_at {
+                                            format!("Last synced {ts}")
+                                        } else if !st.pending_categories.is_empty() {
+                                            format!("Pending: {}", st.pending_categories.join(", "))
+                                        } else {
+                                            "Not synced yet".to_string()
+                                        }
+                                    }}
+                                </span>
+                            </div>
+                        </div>
+                    </Show>
                 </div>
 
                 <div class="ak-cluster">

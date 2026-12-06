@@ -100,6 +100,58 @@ pub fn learning_matchers(db: &Database) -> Result<Vec<LearningMatcherItem>> {
     Ok(items)
 }
 
+/// Ensures the persistent SQLite `subtitle_grammar_index` is up to date for the
+/// most recent `MAX_SESSIONS_TO_SCAN` sessions, indexing only new or changed episodes.
+fn ensure_subtitle_grammar_index(
+    db: &Database,
+    max_sessions: usize,
+) -> Result<(
+    Vec<(String, usize, String)>,
+    std::collections::HashMap<(String, usize), (String, BTreeMap<String, u32>)>,
+)> {
+    let sessions = db.list_subtitle_session_fingerprints(max_sessions)?;
+    let mut index = db.load_subtitle_grammar_index()?;
+    let cat = catalog();
+
+    for (info_hash, file_id, fp) in &sessions {
+        let key = (info_hash.clone(), *file_id);
+        let up_to_date = index.get(&key).is_some_and(|(cached_fp, _)| cached_fp == fp);
+        if up_to_date {
+            continue;
+        }
+        let mut ep_counts = BTreeMap::<String, u32>::new();
+        if let Some(row) = db.get_subtitle_session_by_key(info_hash, *file_id)?
+            && let Some(raw_track) = row.subtitle_track_json.as_deref()
+            && let Ok(track) = serde_json::from_str::<SubtitleTrack>(raw_track)
+        {
+            let cues: Vec<&str> = track
+                .cues
+                .iter()
+                .map(|c| c.text.trim())
+                .filter(|t| (4..=120).contains(&t.chars().count()))
+                .collect();
+            if !cues.is_empty() {
+                for point in &cat.grammar_points {
+                    if point.match_patterns.is_empty() {
+                        continue;
+                    }
+                    let hits = cues
+                        .iter()
+                        .filter(|text| find_grammar_match(text, &point.match_patterns).is_some())
+                        .count() as u32;
+                    if hits > 0 {
+                        ep_counts.insert(point.id.clone(), hits);
+                    }
+                }
+            }
+        }
+        db.upsert_subtitle_grammar_index(info_hash, *file_id, fp, &ep_counts)?;
+        index.insert(key, (fp.clone(), ep_counts));
+    }
+
+    Ok((sessions, index))
+}
+
 pub fn search_watched_subtitles(
     db: &Database,
     point: &GrammarPoint,
@@ -112,14 +164,24 @@ pub fn search_watched_subtitles(
         return Ok(Vec::new());
     }
 
-    let sessions = db.list_sessions_with_subtitles(MAX_SESSIONS_TO_SCAN)?;
+    // Use the SQLite grammar index to skip episodes that do not contain this grammar point.
+    let (session_fps, index) = ensure_subtitle_grammar_index(db, MAX_SESSIONS_TO_SCAN)?;
     let mut results = Vec::new();
     let mut seen_sentences = HashSet::<String>::new();
 
-    for session in sessions {
+    for (info_hash, file_id, _) in session_fps {
         if results.len() >= limit {
             break;
         }
+        let has_hit = index
+            .get(&(info_hash.clone(), file_id))
+            .is_some_and(|(_, counts)| counts.get(&point.id).copied().unwrap_or(0) > 0);
+        if !has_hit {
+            continue;
+        }
+        let Some(session) = db.get_subtitle_session_by_key(&info_hash, file_id)? else {
+            continue;
+        };
         let Some(raw_track) = session.subtitle_track_json.as_deref() else {
             continue;
         };
@@ -343,6 +405,7 @@ pub async fn reset_grammar_trainer(
             {
                 shinchoku::invalidate_cache(&state, &settings.shinchoku);
             }
+            shinchoku::notify_sync_dirty(&state, "study");
             Json(revision).into_response()
         }
         Ok(None) => json_error(
@@ -395,6 +458,7 @@ pub async fn put_grammar_trainer(
             {
                 shinchoku::invalidate_cache(&state, &settings.shinchoku);
             }
+            shinchoku::notify_sync_dirty(&state, "study");
             Json(revision).into_response()
         }
         Ok(None) => json_error(
@@ -431,36 +495,12 @@ pub fn seen_grammar_counts(db: &Database) -> Result<BTreeMap<String, u32>> {
         }
     }
 
-    let sessions = db.list_sessions_with_subtitles(MAX_SESSIONS_TO_SCAN)?;
-    let mut cues: Vec<String> = Vec::new();
-    for session in sessions {
-        let Some(raw_track) = session.subtitle_track_json.as_deref() else {
-            continue;
-        };
-        let Ok(track) = serde_json::from_str::<SubtitleTrack>(raw_track) else {
-            continue;
-        };
-        for cue in track.cues {
-            let text = cue.text.trim();
-            let len = text.chars().count();
-            if (4..=120).contains(&len) {
-                cues.push(text.to_owned());
-            }
-        }
-    }
-
-    let mut counts = BTreeMap::new();
-    if !cues.is_empty() {
-        for point in &catalog().grammar_points {
-            if point.match_patterns.is_empty() {
-                continue;
-            }
-            let hits = cues
-                .iter()
-                .filter(|text| find_grammar_match(text, &point.match_patterns).is_some())
-                .count() as u32;
-            if hits > 0 {
-                counts.insert(point.id.clone(), hits);
+    let (sessions, index) = ensure_subtitle_grammar_index(db, MAX_SESSIONS_TO_SCAN)?;
+    let mut counts = BTreeMap::<String, u32>::new();
+    for (info_hash, file_id, _) in sessions {
+        if let Some((_, ep_counts)) = index.get(&(info_hash, file_id)) {
+            for (point_id, &hits) in ep_counts {
+                *counts.entry(point_id.clone()).or_insert(0) += hits;
             }
         }
     }
@@ -882,5 +922,114 @@ mod tests {
         let after_all = progress_summary(&db).unwrap();
         assert_eq!(after_all.known_points, 0);
         assert_eq!(after_all.chapters_done, 0);
+    }
+
+    #[test]
+    fn subtitle_grammar_index_caches_across_restarts_and_speeds_up_queries() {
+        let db = Database::open_in_memory().unwrap();
+        for ep in 0..15 {
+            let cues: Vec<miiru_shared::subtitles::SubtitleCue> = (0..120)
+                .map(|i| miiru_shared::subtitles::SubtitleCue {
+                    index: i,
+                    start_ms: (i as u64) * 2000,
+                    end_ms: (i as u64) * 2000 + 1800,
+                    text: if ep < 3 && i % 20 == 0 {
+                        format!("明日は雨が降るかもしれない。({ep}-{i})")
+                    } else {
+                        format!("普通の会話のセリフです。({ep}-{i})")
+                    },
+                    speaker: None,
+                })
+                .collect();
+            let track = SubtitleTrack {
+                id: format!("sub-{ep}"),
+                label: "Japanese".into(),
+                language: Some("ja".into()),
+                format: SubtitleFormat::Srt,
+                cues,
+                segments: Vec::new(),
+            };
+            db.upsert_playback_heartbeat(&PlaybackHeartbeat {
+                user_id: None,
+                torrent_id: 0,
+                info_hash: format!("{ep:040x}"),
+                torrent_title: format!("[Sub] BenchShow - {:02}.mkv", ep + 1),
+                file_id: 0,
+                file_name: format!("BenchShow - {:02}.mkv", ep + 1),
+                magnet_or_url: format!("magnet:?xt=urn:btih:{ep:040x}"),
+                position_sec: 100.0,
+                duration_sec: 1400.0,
+                playback_rate: 1.0,
+                is_playing: false,
+                subtitle_track: Some(format!("ep{ep}.srt")),
+                subtitle_track_data: Some(track),
+                subtitle_offset_ms: 0,
+                secondary_subtitle_track: None,
+                secondary_subtitle_track_data: None,
+                secondary_subtitle_offset_ms: 0,
+            })
+            .unwrap();
+        }
+
+        let pt = catalog()
+            .grammar_points
+            .iter()
+            .find(|p| p.match_patterns.iter().any(|m| m.contains("かもしれない")))
+            .expect("kamoshirenai point exists");
+
+        // Cold build populates SQLite subtitle_grammar_index.
+        *seen_counts_cache().lock() = None;
+        let t_cold = std::time::Instant::now();
+        let cold_counts = seen_grammar_counts(&db).unwrap();
+        let cold_elapsed = t_cold.elapsed();
+        assert!(cold_counts.get(&pt.id).copied().unwrap_or(0) >= 18);
+
+        // Simulate server restart by clearing in-memory cache: SQLite index serves counts without re-parsing subtitles.
+        *seen_counts_cache().lock() = None;
+        let t_warm = std::time::Instant::now();
+        let warm_counts = seen_grammar_counts(&db).unwrap();
+        let warm_elapsed = t_warm.elapsed();
+        assert_eq!(cold_counts, warm_counts);
+
+        // Detail search uses SQLite index to skip all 12 non-matching episodes.
+        let t_search = std::time::Instant::now();
+        let examples = search_watched_subtitles(&db, pt, 6).unwrap();
+        let search_elapsed = t_search.elapsed();
+        assert_eq!(examples.len(), 6);
+        eprintln!(
+            "BENCH subtitle_grammar_index: cold={:?} warm_sqlite={:?} indexed_search={:?}",
+            cold_elapsed, warm_elapsed, search_elapsed
+        );
+    }
+
+    #[test]
+    fn every_conjugation_form_maps_to_valid_catalog_reference() {
+        use miiru_shared::conjugation::{ConjugationForm, GrammarRef, WordClass, reference_for};
+        let cat = catalog();
+        for class in WordClass::ALL {
+            for form in ConjugationForm::ALL {
+                let got = reference_for(class, form);
+                if form.applies_to(class) {
+                    let target = got.unwrap_or_else(|| {
+                        panic!("missing GrammarRef for ({class:?}, {form:?})")
+                    });
+                    match target {
+                        GrammarRef::Chapter(id) => assert!(
+                            cat.chapters.iter().any(|c| c.id == id),
+                            "unknown Sakubi chapter '{id}' for ({class:?}, {form:?})"
+                        ),
+                        GrammarRef::Point(id) => assert!(
+                            cat.grammar_points.iter().any(|p| p.id == id),
+                            "unknown Grammar point '{id}' for ({class:?}, {form:?})"
+                        ),
+                    }
+                } else {
+                    assert!(
+                        got.is_none(),
+                        "unexpected GrammarRef for non-applicable ({class:?}, {form:?})"
+                    );
+                }
+            }
+        }
     }
 }

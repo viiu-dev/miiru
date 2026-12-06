@@ -18,6 +18,8 @@ struct CliArgs {
     no_browser: bool,
     show_help: bool,
     show_version: bool,
+    mcp_stdio: bool,
+    mcp_token: Option<String>,
 }
 
 fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs> {
@@ -26,11 +28,14 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs> {
         no_browser: false,
         show_help: false,
         show_version: false,
+        mcp_stdio: false,
+        mcp_token: None,
     };
 
     let mut iter = args.into_iter().skip(1);
     while let Some(arg) = iter.next() {
         match arg.as_str() {
+            "mcp" => parsed.mcp_stdio = true,
             "--no-browser" | "--background" => parsed.no_browser = true,
             "-h" | "--help" => parsed.show_help = true,
             "-V" | "--version" => parsed.show_version = true,
@@ -43,12 +48,21 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs> {
                         .map_err(|_| anyhow::anyhow!("invalid port: {raw}"))?,
                 );
             }
+            "--token" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--token requires a value"))?;
+                parsed.mcp_token = Some(raw);
+            }
             _ if arg.starts_with("--port=") => {
                 let raw = &arg["--port=".len()..];
                 parsed.port = Some(
                     raw.parse::<u16>()
                         .map_err(|_| anyhow::anyhow!("invalid port: {raw}"))?,
                 );
+            }
+            _ if arg.starts_with("--token=") => {
+                parsed.mcp_token = Some(arg["--token=".len()..].to_string());
             }
             other => bail!("unknown argument: {other} (try --help)"),
         }
@@ -62,14 +76,73 @@ fn print_help() {
 
 USAGE:
     miiru [OPTIONS]
+    miiru mcp [--port <PORT>] [--token <TOKEN>]
 
 OPTIONS:
     --no-browser, --background   Start Miiru in the system tray without opening a browser tab
     --port <PORT>                Override the local HTTP port (default: 3000 or MIIRU_PORT)
+    --token <TOKEN>              Bearer token for `miiru mcp` (or MIIRU_MCP_TOKEN)
     -V, --version                Print version information
     -h, --help                   Print help information",
         env!("CARGO_PKG_VERSION")
     );
+}
+
+async fn run_mcp_stdio_bridge(port: u16, token: Option<String>) -> Result<()> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpStream;
+
+    let token = token.or_else(|| std::env::var("MIIRU_MCP_TOKEN").ok());
+    let mut stdin = BufReader::new(tokio::io::stdin()).lines();
+    let mut stdout = tokio::io::stdout();
+
+    while let Some(line) = stdin.next_line().await? {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let body = trimmed.as_bytes();
+        let auth_header = token
+            .as_deref()
+            .filter(|t| !t.is_empty())
+            .map(|t| format!("Authorization: Bearer {t}\r\n"))
+            .unwrap_or_default();
+        let req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\n{auth_header}Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let mut stream = match TcpStream::connect(("127.0.0.1", port)).await {
+            Ok(s) => s,
+            Err(err) => {
+                let err_resp = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": serde_json::Value::Null,
+                    "error": { "code": -32000, "message": format!("Miiru server unavailable on 127.0.0.1:{port}: {err}") }
+                });
+                stdout.write_all(err_resp.to_string().as_bytes()).await?;
+                stdout.write_all(b"\n").await?;
+                stdout.flush().await?;
+                continue;
+            }
+        };
+        stream.write_all(req.as_bytes()).await?;
+        stream.write_all(body).await?;
+        stream.flush().await?;
+
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await?;
+        if let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            let payload = &raw[split + 4..];
+            if !payload.is_empty() {
+                stdout.write_all(payload).await?;
+                if !payload.ends_with(b"\n") {
+                    stdout.write_all(b"\n").await?;
+                }
+                stdout.flush().await?;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -85,6 +158,9 @@ async fn main() -> Result<()> {
     }
 
     let paths = paths::resolve_all(cli.port, cli.no_browser);
+    if cli.mcp_stdio {
+        return run_mcp_stdio_bridge(paths.port, cli.mcp_token).await;
+    }
 
     let mut lock = match InstanceLock::try_acquire(&paths.lock_file)? {
         AcquireOutcome::Acquired(lock) => lock,

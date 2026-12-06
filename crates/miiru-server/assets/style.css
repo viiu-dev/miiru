@@ -1532,6 +1532,14 @@ body {
   padding-block-start: clamp(1.25rem, 2.6vw, 2rem);
 }
 
+.miiru-study-tab-panel {
+  display: contents;
+}
+
+.miiru-study-tab-panel[hidden] {
+  display: none;
+}
+
 .kana-trainer {
   grid-area: 1 / 1;
   display: grid;
@@ -1645,6 +1653,102 @@ body {
   min-block-size: 1.5em;
   color: var(--ak-accent);
   text-align: center;
+}
+
+.kana-controls-hint {
+  margin: 0;
+  color: var(--ak-muted);
+  font-size: .76rem;
+  opacity: .72;
+  letter-spacing: .01em;
+  text-align: center;
+}
+
+.conj-prompt {
+  align-items: center;
+  justify-items: center;
+  text-align: center;
+  gap: .35rem;
+}
+
+.conj-word {
+  font-size: clamp(2.6rem, 7vw, 4.4rem);
+  font-weight: 500;
+  line-height: 1.25;
+  color: var(--ak-text);
+}
+
+.conj-word ruby rt {
+  font-size: .36em;
+  color: var(--ak-muted);
+}
+
+.conj-target {
+  font-size: .95rem;
+  color: var(--ak-accent);
+  font-weight: 500;
+}
+
+.conj-form-link {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+
+.conj-form-link:hover,
+.conj-form-link:focus-visible {
+  text-decoration: underline;
+  text-underline-offset: .2em;
+}
+
+.conj-form-link:focus-visible {
+  outline: 2px solid var(--ak-focus, var(--ak-accent));
+  outline-offset: 2px;
+  border-radius: 3px;
+}
+
+.conj-meaning {
+  color: var(--ak-muted);
+  font-weight: 400;
+}
+
+.conj-options {
+  inline-size: min(100%, 42rem);
+  margin-inline: auto;
+  justify-items: stretch;
+  gap: calc(var(--ak-space) * .9);
+}
+
+.conj-source-row {
+  align-items: flex-end;
+  justify-content: center;
+  gap: calc(var(--ak-space) * .6) var(--ak-space);
+}
+
+.conj-forms-section {
+  inline-size: 100%;
+  gap: calc(var(--ak-space) * .5);
+}
+
+.conj-forms-header {
+  justify-content: space-between;
+  align-items: center;
+}
+
+.conj-forms-grid {
+  inline-size: 100%;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: .45rem .85rem;
+}
+
+@media (max-width: 640px) {
+  .conj-forms-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 
 .kana-stats,
@@ -1771,7 +1875,8 @@ body {
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  .kana-glyph {
+  .kana-glyph,
+  .conj-word {
     animation: kana-appear 160ms ease-out both;
   }
 }

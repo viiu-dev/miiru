@@ -22,7 +22,7 @@ use crate::{
     pages::home::{PlayerLaunchState, format_duration_sec},
 };
 
-use super::{StudySync, grammar_practice::GrammarPractice};
+use super::{StudySync, StudyTab, grammar_practice::GrammarPractice};
 
 #[derive(Clone, PartialEq, Eq)]
 enum GrammarView {
@@ -250,7 +250,12 @@ pub(super) fn GrammarTrainer(
 
     let return_to_list = move || {
         view_mode.set(GrammarView::List);
-        restore_scroll_y(saved_list_scroll_y.get_value());
+        if sync.return_to_conjugation.get_untracked() {
+            sync.return_to_conjugation.set(false);
+            sync.active_tab.set(StudyTab::Conjugation);
+        } else {
+            restore_scroll_y(saved_list_scroll_y.get_value());
+        }
     };
 
     let popstate = window_event_listener(leptos::ev::popstate, move |_| {
@@ -287,6 +292,13 @@ pub(super) fn GrammarTrainer(
         if let Some(point_id) = sync.open_grammar_point.get() {
             sync.open_grammar_point.set(None);
             enter_subview(GrammarView::Point(point_id));
+        }
+    });
+
+    Effect::new(move |_| {
+        if let Some(chapter_id) = sync.open_grammar_chapter.get() {
+            sync.open_grammar_chapter.set(None);
+            enter_subview(GrammarView::Chapter(chapter_id));
         }
     });
 
@@ -619,6 +631,43 @@ fn GrammarListView(
     let cat_for_list = catalog.clone();
     let cat_for_footer = catalog.clone();
 
+    // Pre-compute lowercased search haystacks and formatted display patterns once per catalog load
+    // so typing in search or switching tabs avoids redundant per-item String allocations.
+    let chapter_haystacks: Arc<BTreeMap<String, String>> = Arc::new(
+        catalog
+            .chapters
+            .iter()
+            .map(|ch| {
+                let haystack = format!(
+                    "lesson {} {} {} {}",
+                    ch.number, ch.title, ch.part, ch.summary
+                )
+                .to_lowercase();
+                (ch.id.clone(), haystack)
+            })
+            .collect(),
+    );
+    let point_index: Arc<BTreeMap<String, (String, String, Option<String>)>> = Arc::new(
+        catalog
+            .grammar_points
+            .iter()
+            .map(|pt| {
+                let (clean_pat, qual) = format_display_pattern(&pt.pattern);
+                let haystack = format!(
+                    "{} {} {} {} {} {}",
+                    clean_pat,
+                    qual.as_deref().unwrap_or(""),
+                    pt.pattern,
+                    pt.meaning,
+                    pt.romaji,
+                    pt.reading.as_deref().unwrap_or(""),
+                )
+                .to_lowercase();
+                (pt.id.clone(), (haystack, clean_pat, qual))
+            })
+            .collect(),
+    );
+
     let path_items = vec![
         PickerItem::new("sakubi", "Sakubi"),
         PickerItem::new("n5", "N5"),
@@ -835,10 +884,9 @@ fn GrammarListView(
                             if query.is_empty() {
                                 return true;
                             }
-                            ch.title.to_lowercase().contains(&query)
-                                || ch.part.to_lowercase().contains(&query)
-                                || ch.summary.to_lowercase().contains(&query)
-                                || format!("lesson {}", ch.number).contains(&query)
+                            chapter_haystacks
+                                .get(&ch.id)
+                                .is_some_and(|hay| hay.contains(&query))
                         })
                         .collect();
 
@@ -866,13 +914,13 @@ fn GrammarListView(
                         .enumerate()
                         .map(|(idx, ch)| {
                             let id = ch.id.clone();
-                            let id_completed = id.clone();
-                            let id_status = id.clone();
-                            let id_cycle = id.clone();
+                            let cid = id.clone();
                             let number = ch.number;
                             let title = ch.title.clone();
                             let summary = ch.summary.clone();
                             let show_divider = divider_idx == Some(idx);
+                            let st = saved.with(|s| s.trainer.chapter_status(&ch.id));
+                            let is_done = st == ChapterStatus::Done;
                             view! {
                                 {show_divider.then(|| view! {
                                     <li class="grammar-list-divider" role="presentation" aria-hidden="true">
@@ -881,7 +929,7 @@ fn GrammarListView(
                                 })}
                                 <li
                                     class="grammar-row"
-                                    class:is-completed=move || saved.with(|s| s.trainer.chapter_status(&id_completed) == ChapterStatus::Done)
+                                    class:is-completed=is_done
                                 >
                                     <button
                                         type="button"
@@ -894,26 +942,20 @@ fn GrammarListView(
                                             <span class="grammar-row-meaning">{summary}</span>
                                         </span>
                                     </button>
-                                    {move || {
-                                        let st = saved.with(|s| s.trainer.chapter_status(&id_status));
-                                        let cid = id_cycle.clone();
-                                        view! {
-                                            <button
-                                                type="button"
-                                                class="grammar-status-btn"
-                                                data-status=st.key()
-                                                aria-label=format!("Cycle status (currently {})", st.label())
-                                                on:click=move |ev: web_sys::MouseEvent| {
-                                                    ev.stop_propagation();
-                                                    let y = current_scroll_y();
-                                                    on_chapter_status.run((cid.clone(), st.next()));
-                                                    restore_scroll_y(y);
-                                                }
-                                            >
-                                                {st.label()}
-                                            </button>
+                                    <button
+                                        type="button"
+                                        class="grammar-status-btn"
+                                        data-status=st.key()
+                                        aria-label=format!("Cycle status (currently {})", st.label())
+                                        on:click=move |ev: web_sys::MouseEvent| {
+                                            ev.stop_propagation();
+                                            let y = current_scroll_y();
+                                            on_chapter_status.run((cid.clone(), st.next()));
+                                            restore_scroll_y(y);
                                         }
-                                    }}
+                                    >
+                                        {st.label()}
+                                    </button>
                                 </li>
                             }
                         })
@@ -966,16 +1008,9 @@ fn GrammarListView(
                             if query.is_empty() {
                                 return true;
                             }
-                            let (clean_pat, qual) = format_display_pattern(&pt.pattern);
-                            clean_pat.to_lowercase().contains(&query)
-                                || qual.as_deref().is_some_and(|q| q.to_lowercase().contains(&query))
-                                || pt.pattern.to_lowercase().contains(&query)
-                                || pt.meaning.to_lowercase().contains(&query)
-                                || pt.romaji.to_lowercase().contains(&query)
-                                || pt
-                                    .reading
-                                    .as_deref()
-                                    .is_some_and(|r| r.to_lowercase().contains(&query))
+                            point_index
+                                .get(&pt.id)
+                                .is_some_and(|(hay, _, _)| hay.contains(&query))
                         })
                         .collect();
 
@@ -1011,10 +1046,11 @@ fn GrammarListView(
                         .enumerate()
                         .map(|(idx, pt)| {
                             let id = pt.id.clone();
-                            let id_completed = id.clone();
-                            let id_status = id.clone();
-                            let id_cycle = id.clone();
-                            let (display_pat, qualifier) = format_display_pattern(&pt.pattern);
+                            let pid = id.clone();
+                            let (display_pat, qualifier) = point_index
+                                .get(&pt.id)
+                                .map(|(_, p, q)| (p.clone(), q.clone()))
+                                .unwrap_or_else(|| format_display_pattern(&pt.pattern));
                             let meaning = pt.meaning.clone();
                             let level_str = pt.level.as_str();
                             let hit_count = counts_map
@@ -1023,6 +1059,8 @@ fn GrammarListView(
                                 .copied()
                                 .unwrap_or(0);
                             let show_divider = divider_idx == Some(idx);
+                            let st = saved.with(|s| s.trainer.point_status(&pt.id));
+                            let is_known = st == GrammarStatus::Known;
                             view! {
                                 {show_divider.then(|| view! {
                                     <li class="grammar-list-divider" role="presentation" aria-hidden="true">
@@ -1031,7 +1069,7 @@ fn GrammarListView(
                                 })}
                                 <li
                                     class="grammar-row"
-                                    class:is-completed=move || saved.with(|s| s.trainer.point_status(&id_completed) == GrammarStatus::Known)
+                                    class:is-completed=is_known
                                 >
                                     <button
                                         type="button"
@@ -1053,26 +1091,20 @@ fn GrammarListView(
                                         {show_level_tag.then(|| view! {
                                             <span class="grammar-row-level">{level_str}</span>
                                         })}
-                                        {move || {
-                                            let st = saved.with(|s| s.trainer.point_status(&id_status));
-                                            let pid = id_cycle.clone();
-                                            view! {
-                                                <button
-                                                    type="button"
-                                                    class="grammar-status-btn"
-                                                    data-status=st.key()
-                                                    aria-label=format!("Cycle status (currently {})", st.label())
-                                                    on:click=move |ev: web_sys::MouseEvent| {
-                                                        ev.stop_propagation();
-                                                        let y = current_scroll_y();
-                                                        on_point_status.run((pid.clone(), st.next()));
-                                                        restore_scroll_y(y);
-                                                    }
-                                                >
-                                                    {st.label()}
-                                                </button>
+                                        <button
+                                            type="button"
+                                            class="grammar-status-btn"
+                                            data-status=st.key()
+                                            aria-label=format!("Cycle status (currently {})", st.label())
+                                            on:click=move |ev: web_sys::MouseEvent| {
+                                                ev.stop_propagation();
+                                                let y = current_scroll_y();
+                                                on_point_status.run((pid.clone(), st.next()));
+                                                restore_scroll_y(y);
                                             }
-                                        }}
+                                        >
+                                            {st.label()}
+                                        </button>
                                     </span>
                                 </li>
                             }

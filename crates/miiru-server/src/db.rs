@@ -5,7 +5,10 @@ use miiru_shared::{
     clean_anime_title, default_trackers, normalize_anime_group_key, subtitles::SubtitleTrack,
     AppSettings, BookmarkedCueRecord, CreateBookmarkRequest, FavouriteRecord, MinedWordRecord,
     PlaybackHeartbeat, PlaybackSubtitleSync, TrackerConfig, UpsertFavouriteRequest, WatchSessionRecord,
-    shinchoku::ShinchokuConfig,
+    shinchoku::{
+        LibrarySyncPayload, MiningSyncPayload, ShinchokuConfig, ShinchokuSyncStatus,
+        StudySyncPayload, SyncedFavourite, SyncedWatchSession,
+    },
 };
 use parking_lot::Mutex;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -88,6 +91,18 @@ impl Database {
                 user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
                 revision INTEGER NOT NULL,
                 trainer_json TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS conjugation_trainer (
+                user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+                revision INTEGER NOT NULL,
+                trainer_json TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS conjugation_anki_cache (
+                user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+                words_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
             );
 
             CREATE TABLE IF NOT EXISTS watch_sessions (
@@ -225,6 +240,25 @@ impl Database {
                 UNIQUE(user_id, info_hash, file_id, start_ms, sentence)
             );
             CREATE INDEX IF NOT EXISTS idx_bookmarked_cues_anime ON bookmarked_cues (user_id, anime_key);
+
+            CREATE TABLE IF NOT EXISTS shinchoku_sync_state (
+                destination TEXT NOT NULL,
+                category TEXT NOT NULL,
+                remote_revision INTEGER NOT NULL DEFAULT 0,
+                dirty INTEGER NOT NULL DEFAULT 0,
+                last_synced_at TEXT,
+                last_error TEXT,
+                PRIMARY KEY (destination, category)
+            );
+
+            CREATE TABLE IF NOT EXISTS subtitle_grammar_index (
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                info_hash TEXT NOT NULL,
+                file_id INTEGER NOT NULL,
+                subtitle_fingerprint TEXT NOT NULL,
+                counts_json TEXT NOT NULL,
+                PRIMARY KEY (user_id, info_hash, file_id)
+            );
             "#,
         )?;
 
@@ -386,28 +420,104 @@ impl Database {
         Ok(revision.map(u64::try_from).transpose()?)
     }
 
-    pub fn list_sessions_with_subtitles(&self, limit: usize) -> Result<Vec<SubtitleSessionRow>> {
+    pub fn get_conjugation_trainer(
+        &self,
+    ) -> Result<miiru_shared::conjugation::SavedConjugationTrainer> {
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
-            "SELECT info_hash, torrent_title, file_id, file_name, magnet_or_url,
-                    subtitle_track_json, subtitle_offset_ms
-             FROM watch_sessions
-             WHERE user_id = ?1 AND subtitle_track_json IS NOT NULL
-             ORDER BY updated_at DESC, id DESC
-             LIMIT ?2",
+        let saved = conn
+            .query_row(
+                "SELECT revision, trainer_json FROM conjugation_trainer WHERE user_id = ?1",
+                [DEFAULT_USER_ID],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        match saved {
+            Some((revision, raw)) => {
+                let mut trainer: miiru_shared::conjugation::ConjugationTrainer =
+                    serde_json::from_str(&raw)?;
+                trainer.normalize();
+                Ok(miiru_shared::conjugation::SavedConjugationTrainer {
+                    revision: u64::try_from(revision)?,
+                    trainer,
+                })
+            }
+            None => Ok(miiru_shared::conjugation::SavedConjugationTrainer::default()),
+        }
+    }
+
+    pub fn save_conjugation_trainer(
+        &self,
+        mut saved: miiru_shared::conjugation::SavedConjugationTrainer,
+    ) -> Result<Option<u64>> {
+        saved.trainer.normalize();
+        let raw = serde_json::to_string(&saved.trainer)?;
+        let conn = self.conn.lock();
+        let revision: Option<i64> = conn
+            .query_row(
+                "INSERT INTO conjugation_trainer (user_id, revision, trainer_json)
+                 SELECT ?1, 1, ?2 WHERE ?3 = 0 OR EXISTS (
+                     SELECT 1 FROM conjugation_trainer WHERE user_id = ?1 AND revision = ?3
+                 )
+                 ON CONFLICT(user_id) DO UPDATE SET
+                     revision = conjugation_trainer.revision + 1, trainer_json = excluded.trainer_json
+                 WHERE conjugation_trainer.revision = ?3 RETURNING revision",
+                params![DEFAULT_USER_ID, raw, i64::try_from(saved.revision)?],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(revision.map(u64::try_from).transpose()?)
+    }
+
+    pub fn restore_conjugation_trainer(
+        &self,
+        mut trainer: miiru_shared::conjugation::ConjugationTrainer,
+    ) -> Result<()> {
+        trainer.normalize();
+        let raw = serde_json::to_string(&trainer)?;
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO conjugation_trainer (user_id, revision, trainer_json)
+             VALUES (?1, 1, ?2)
+             ON CONFLICT(user_id) DO UPDATE SET
+                 revision = conjugation_trainer.revision + 1,
+                 trainer_json = excluded.trainer_json",
+            params![DEFAULT_USER_ID, raw],
         )?;
-        let rows = stmt.query_map(params![DEFAULT_USER_ID, limit as i64], |row| {
-            Ok(SubtitleSessionRow {
-                info_hash: row.get(0)?,
-                torrent_title: row.get(1)?,
-                file_id: row.get::<_, i64>(2)?.max(0) as usize,
-                file_name: row.get(3)?,
-                magnet_or_url: row.get(4)?,
-                subtitle_track_json: row.get(5)?,
-                subtitle_offset_ms: row.get(6)?,
-            })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        Ok(())
+    }
+
+    pub fn get_conjugation_anki_cache(
+        &self,
+    ) -> Result<Vec<miiru_shared::conjugation::ConjugationWord>> {
+        let conn = self.conn.lock();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT words_json FROM conjugation_anki_cache WHERE user_id = ?1",
+                [DEFAULT_USER_ID],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(s) => Ok(serde_json::from_str(&s).unwrap_or_default()),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    pub fn save_conjugation_anki_cache(
+        &self,
+        words: &[miiru_shared::conjugation::ConjugationWord],
+    ) -> Result<()> {
+        let raw = serde_json::to_string(words)?;
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO conjugation_anki_cache (user_id, words_json, updated_at)
+             VALUES (?1, ?2, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+             ON CONFLICT(user_id) DO UPDATE SET
+                 words_json = excluded.words_json,
+                 updated_at = excluded.updated_at",
+            params![DEFAULT_USER_ID, raw],
+        )?;
+        Ok(())
     }
 
     pub fn subtitle_sessions_fingerprint(&self) -> Result<(i64, String)> {
@@ -420,6 +530,457 @@ impl Database {
             |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
         )?;
         Ok(fp)
+    }
+
+    pub fn list_subtitle_session_fingerprints(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<(String, usize, String)>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT info_hash, file_id,
+                    COALESCE(subtitle_revision, '') || ':' || LENGTH(subtitle_track_json) || ':' || updated_at
+             FROM watch_sessions
+             WHERE user_id = ?1 AND subtitle_track_json IS NOT NULL AND subtitle_track_json != ''
+             ORDER BY updated_at DESC, id DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![DEFAULT_USER_ID, limit as i64], |row| {
+            let file_id: i64 = row.get(1)?;
+            Ok((
+                row.get::<_, String>(0)?,
+                file_id.max(0) as usize,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_subtitle_session_by_key(
+        &self,
+        info_hash: &str,
+        file_id: usize,
+    ) -> Result<Option<SubtitleSessionRow>> {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT info_hash, torrent_title, file_id, file_name, magnet_or_url,
+                    subtitle_track_json, subtitle_offset_ms
+             FROM watch_sessions
+             WHERE user_id = ?1 AND info_hash = ?2 AND file_id = ?3
+               AND subtitle_track_json IS NOT NULL AND subtitle_track_json != ''",
+            params![DEFAULT_USER_ID, info_hash, file_id as i64],
+            |row| {
+                let fid: i64 = row.get(2)?;
+                Ok(SubtitleSessionRow {
+                    info_hash: row.get(0)?,
+                    torrent_title: row.get(1)?,
+                    file_id: fid.max(0) as usize,
+                    file_name: row.get(3)?,
+                    magnet_or_url: row.get(4)?,
+                    subtitle_track_json: row.get(5)?,
+                    subtitle_offset_ms: row.get(6)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn load_subtitle_grammar_index(
+        &self,
+    ) -> Result<
+        std::collections::HashMap<(String, usize), (String, std::collections::BTreeMap<String, u32>)>,
+    > {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT info_hash, file_id, subtitle_fingerprint, counts_json
+             FROM subtitle_grammar_index
+             WHERE user_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![DEFAULT_USER_ID], |row| {
+            let info_hash: String = row.get(0)?;
+            let file_id: i64 = row.get(1)?;
+            let fp: String = row.get(2)?;
+            let raw: String = row.get(3)?;
+            Ok((info_hash, file_id.max(0) as usize, fp, raw))
+        })?;
+        let mut out = std::collections::HashMap::new();
+        for row in rows {
+            let (info_hash, file_id, fp, raw) = row?;
+            if let Ok(counts) =
+                serde_json::from_str::<std::collections::BTreeMap<String, u32>>(&raw)
+            {
+                out.insert((info_hash, file_id), (fp, counts));
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_subtitle_grammar_index(
+        &self,
+        info_hash: &str,
+        file_id: usize,
+        fingerprint: &str,
+        counts: &std::collections::BTreeMap<String, u32>,
+    ) -> Result<()> {
+        let raw = serde_json::to_string(counts)?;
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO subtitle_grammar_index (user_id, info_hash, file_id, subtitle_fingerprint, counts_json)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(user_id, info_hash, file_id) DO UPDATE SET
+               subtitle_fingerprint = excluded.subtitle_fingerprint,
+               counts_json = excluded.counts_json",
+            params![DEFAULT_USER_ID, info_hash, file_id as i64, fingerprint, raw],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_sync_dirty(&self, category: &str) -> Result<bool> {
+        let config = self.get_settings(None)?.shinchoku;
+        if !config.is_configured() || !config.sync.category_enabled(category) {
+            return Ok(false);
+        }
+        let destination = config.destination();
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO shinchoku_sync_state (destination, category, remote_revision, dirty)
+             VALUES (?1, ?2, 0, 1)
+             ON CONFLICT(destination, category) DO UPDATE SET dirty = 1",
+            params![destination, category],
+        )?;
+        Ok(true)
+    }
+
+    pub fn sync_category_meta(
+        &self,
+        destination: &str,
+        category: &str,
+    ) -> Result<(i64, bool, Option<String>, Option<String>)> {
+        let conn = self.conn.lock();
+        let row = conn
+            .query_row(
+                "SELECT remote_revision, dirty, last_synced_at, last_error
+                 FROM shinchoku_sync_state
+                 WHERE destination = ?1 AND category = ?2",
+                params![destination, category],
+                |row| {
+                    let rev: i64 = row.get(0)?;
+                    let dirty: i64 = row.get(1)?;
+                    Ok((rev, dirty != 0, row.get(2)?, row.get(3)?))
+                },
+            )
+            .optional()?;
+        Ok(row.unwrap_or((0, false, None, None)))
+    }
+
+    pub fn record_sync_ok(
+        &self,
+        destination: &str,
+        category: &str,
+        remote_revision: i64,
+        synced_at: &str,
+    ) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO shinchoku_sync_state (destination, category, remote_revision, dirty, last_synced_at, last_error)
+             VALUES (?1, ?2, ?3, 0, ?4, NULL)
+             ON CONFLICT(destination, category) DO UPDATE SET
+               remote_revision = MAX(remote_revision, excluded.remote_revision),
+               dirty = 0,
+               last_synced_at = excluded.last_synced_at,
+               last_error = NULL",
+            params![destination, category, remote_revision, synced_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_sync_error(
+        &self,
+        destination: &str,
+        category: &str,
+        error: &str,
+    ) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO shinchoku_sync_state (destination, category, remote_revision, dirty, last_error)
+             VALUES (?1, ?2, 0, 1, ?3)
+             ON CONFLICT(destination, category) DO UPDATE SET
+               last_error = excluded.last_error",
+            params![destination, category, error],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_sync_status(
+        &self,
+        config: &ShinchokuConfig,
+        syncing: bool,
+    ) -> Result<ShinchokuSyncStatus> {
+        let enabled = config.is_configured() && config.sync.any_enabled();
+        if !config.is_configured() {
+            return Ok(ShinchokuSyncStatus {
+                enabled: false,
+                syncing: false,
+                pending_categories: Vec::new(),
+                last_synced_at: None,
+                last_error: None,
+            });
+        }
+        let destination = config.destination();
+        let mut pending_categories = Vec::new();
+        let mut last_synced_at: Option<String> = None;
+        let mut last_error: Option<String> = None;
+        for cat in ["library", "mining", "study"] {
+            if !config.sync.category_enabled(cat) {
+                continue;
+            }
+            let (_, dirty, synced, err) = self.sync_category_meta(&destination, cat)?;
+            if dirty {
+                pending_categories.push(cat.to_owned());
+            }
+            if let Some(ts) = synced
+                && last_synced_at.as_deref().is_none_or(|cur| ts.as_str() > cur)
+            {
+                last_synced_at = Some(ts);
+            }
+            if last_error.is_none() && err.is_some() {
+                last_error = err;
+            }
+        }
+        Ok(ShinchokuSyncStatus {
+            enabled,
+            syncing,
+            pending_categories,
+            last_synced_at,
+            last_error,
+        })
+    }
+
+    pub fn export_library_sync(&self) -> Result<LibrarySyncPayload> {
+        let conn = self.conn.lock();
+        let mut s_stmt = conn.prepare(
+            "SELECT info_hash, torrent_title, file_id, file_name, magnet_or_url,
+                    position_sec, duration_sec, playback_rate, is_playing,
+                    subtitle_offset_ms, secondary_subtitle_offset_ms, updated_at
+             FROM watch_sessions
+             WHERE user_id = ?1
+             ORDER BY updated_at DESC
+             LIMIT 200",
+        )?;
+        let sessions = s_stmt
+            .query_map(params![DEFAULT_USER_ID], |row| {
+                let fid: i64 = row.get(2)?;
+                let playing: i64 = row.get(8)?;
+                Ok(SyncedWatchSession {
+                    info_hash: row.get(0)?,
+                    torrent_title: row.get(1)?,
+                    file_id: fid.max(0) as usize,
+                    file_name: row.get(3)?,
+                    magnet_or_url: row.get(4)?,
+                    position_sec: row.get(5)?,
+                    duration_sec: row.get(6)?,
+                    playback_rate: row.get(7)?,
+                    is_playing: playing != 0,
+                    subtitle_offset_ms: row.get(9)?,
+                    secondary_subtitle_offset_ms: row.get(10)?,
+                    updated_at: row.get(11)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        let mut f_stmt = conn.prepare(
+            "SELECT anime_key, anime_title, torrent_title, magnet_or_url, tracker_id,
+                    page_url, size_formatted, cover_url, created_at
+             FROM favourites
+             WHERE user_id = ?1
+             ORDER BY created_at DESC",
+        )?;
+        let favourites = f_stmt
+            .query_map(params![DEFAULT_USER_ID], |row| {
+                Ok(SyncedFavourite {
+                    anime_key: row.get(0)?,
+                    anime_title: row.get(1)?,
+                    torrent_title: row.get(2)?,
+                    magnet_or_url: row.get(3)?,
+                    tracker_id: row.get(4)?,
+                    page_url: row.get(5)?,
+                    size_formatted: row.get(6)?,
+                    cover_url: row.get(7)?,
+                    created_at: row.get(8)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        Ok(LibrarySyncPayload {
+            sessions,
+            favourites,
+        })
+    }
+
+    pub fn apply_library_sync(&self, payload: &LibrarySyncPayload) -> Result<()> {
+        let conn = self.conn.lock();
+        for s in &payload.sessions {
+            conn.execute(
+                "INSERT INTO watch_sessions (
+                    user_id, info_hash, torrent_title, file_id, file_name, magnet_or_url,
+                    position_sec, duration_sec, playback_rate, is_playing,
+                    subtitle_offset_ms, secondary_subtitle_offset_ms, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                 ON CONFLICT(user_id, info_hash, file_id) DO UPDATE SET
+                    torrent_title = excluded.torrent_title,
+                    file_name = excluded.file_name,
+                    magnet_or_url = excluded.magnet_or_url,
+                    position_sec = excluded.position_sec,
+                    duration_sec = excluded.duration_sec,
+                    playback_rate = excluded.playback_rate,
+                    is_playing = excluded.is_playing,
+                    subtitle_offset_ms = excluded.subtitle_offset_ms,
+                    secondary_subtitle_offset_ms = excluded.secondary_subtitle_offset_ms,
+                    updated_at = excluded.updated_at
+                 WHERE excluded.updated_at > watch_sessions.updated_at",
+                params![
+                    DEFAULT_USER_ID,
+                    s.info_hash,
+                    s.torrent_title,
+                    s.file_id as i64,
+                    s.file_name,
+                    s.magnet_or_url,
+                    s.position_sec,
+                    s.duration_sec,
+                    s.playback_rate,
+                    i64::from(s.is_playing),
+                    s.subtitle_offset_ms,
+                    s.secondary_subtitle_offset_ms,
+                    s.updated_at,
+                ],
+            )?;
+        }
+        for f in &payload.favourites {
+            conn.execute(
+                "INSERT INTO favourites (
+                    user_id, anime_key, anime_title, torrent_title, magnet_or_url,
+                    tracker_id, page_url, size_formatted, cover_url, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(user_id, anime_key) DO UPDATE SET
+                    anime_title = excluded.anime_title,
+                    torrent_title = excluded.torrent_title,
+                    magnet_or_url = excluded.magnet_or_url,
+                    tracker_id = excluded.tracker_id,
+                    page_url = excluded.page_url,
+                    size_formatted = excluded.size_formatted,
+                    cover_url = COALESCE(excluded.cover_url, favourites.cover_url),
+                    created_at = excluded.created_at
+                 WHERE excluded.created_at > favourites.created_at",
+                params![
+                    DEFAULT_USER_ID,
+                    f.anime_key,
+                    f.anime_title,
+                    f.torrent_title,
+                    f.magnet_or_url,
+                    f.tracker_id,
+                    f.page_url,
+                    f.size_formatted,
+                    f.cover_url,
+                    f.created_at,
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn export_mining_sync(&self) -> Result<MiningSyncPayload> {
+        let mined_words = self.list_mined_words(None, None, None, None)?;
+        let bookmarks = self.list_bookmarked_cues(None, None, None, None)?;
+        Ok(MiningSyncPayload {
+            mined_words,
+            bookmarks,
+        })
+    }
+
+    pub fn apply_mining_sync(&self, payload: &MiningSyncPayload) -> Result<()> {
+        let conn = self.conn.lock();
+        for w in &payload.mined_words {
+            conn.execute(
+                "INSERT INTO mined_words (
+                    user_id, anime_key, anime_title, info_hash, file_id, file_name,
+                    episode_number, note_id, word, reading, sentence, timestamp_ms, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                 ON CONFLICT(user_id, note_id) DO NOTHING",
+                params![
+                    DEFAULT_USER_ID,
+                    w.anime_key,
+                    w.anime_title,
+                    w.info_hash,
+                    w.file_id as i64,
+                    w.file_name,
+                    w.episode_number.map(i64::from),
+                    w.note_id as i64,
+                    w.word,
+                    w.reading,
+                    w.sentence,
+                    w.timestamp_ms as i64,
+                    w.created_at,
+                ],
+            )?;
+        }
+        for b in &payload.bookmarks {
+            conn.execute(
+                "INSERT INTO bookmarked_cues (
+                    user_id, anime_key, anime_title, info_hash, torrent_title, file_id, file_name,
+                    episode_number, start_ms, end_ms, timestamp_ms, sentence, secondary_text, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                 ON CONFLICT(user_id, info_hash, file_id, start_ms, sentence) DO NOTHING",
+                params![
+                    DEFAULT_USER_ID,
+                    b.anime_key,
+                    b.anime_title,
+                    b.info_hash,
+                    b.torrent_title,
+                    b.file_id as i64,
+                    b.file_name,
+                    b.episode_number.map(i64::from),
+                    b.start_ms as i64,
+                    b.end_ms as i64,
+                    b.timestamp_ms as i64,
+                    b.sentence,
+                    b.secondary_text,
+                    b.created_at,
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn export_study_sync(&self) -> Result<StudySyncPayload> {
+        let grammar = self.get_grammar_trainer()?.trainer;
+        let kana = self.get_kana_trainer()?.trainer;
+        let conjugation = self.get_conjugation_trainer()?.trainer;
+        Ok(StudySyncPayload {
+            grammar,
+            kana,
+            conjugation,
+            updated_at_ms: chrono::Utc::now().timestamp_millis(),
+        })
+    }
+
+    pub fn apply_study_sync(&self, payload: &StudySyncPayload) -> Result<()> {
+        let mut g_saved = self.get_grammar_trainer()?;
+        g_saved.trainer = payload.grammar.clone();
+        let _ = self.save_grammar_trainer(g_saved)?;
+
+        let mut k_saved = self.get_kana_trainer()?;
+        k_saved.trainer = payload.kana.clone();
+        let _ = self.save_kana_trainer(k_saved)?;
+
+        let mut c_saved = self.get_conjugation_trainer()?;
+        c_saved.trainer = payload.conjugation.clone();
+        let _ = self.save_conjugation_trainer(c_saved)?;
+        Ok(())
     }
 
     pub fn save_settings(
@@ -1627,6 +2188,9 @@ fn recover_settings_from_raw(raw: &str) -> AppSettings {
     if let Some(v) = val.get("study").and_then(|v| serde_json::from_value(v.clone()).ok()) {
         out.study = v;
     }
+    if let Some(v) = val.get("mcp").and_then(|v| serde_json::from_value(v.clone()).ok()) {
+        out.mcp = v;
+    }
     out
 }
 
@@ -1689,6 +2253,7 @@ mod tests {
             settings: db.get_settings(None).unwrap(),
             kana_trainer: Some(reloaded.trainer.clone()),
             grammar_trainer: None,
+            conjugation_trainer: None,
         };
         let json = serde_json::to_string_pretty(&exported).unwrap();
         let mut previous: serde_json::Value = serde_json::from_str(&json).unwrap();
@@ -1763,6 +2328,7 @@ mod tests {
             settings: db.get_settings(None).unwrap(),
             kana_trainer: None,
             grammar_trainer: Some(db.get_grammar_trainer().unwrap().trainer),
+            conjugation_trainer: Some(db.get_conjugation_trainer().unwrap().trainer),
         };
         let raw = serde_json::to_string_pretty(&exported).unwrap();
         let imported: SettingsBackup = serde_json::from_str(&raw).unwrap();
@@ -1786,6 +2352,29 @@ mod tests {
         assert_eq!(dest_settings.study.text_size, StudyTextSize::Large);
         assert_eq!(dest_settings.study.page_width, StudyPageWidth::Wide);
         assert_eq!(dest.get_grammar_trainer().unwrap().trainer, reloaded.trainer);
+
+        // Verify ConjugationPreferences.show_translation persists & round-trips via Backup & Restore.
+        let mut conj = db.get_conjugation_trainer().unwrap();
+        assert!(conj.trainer.preferences.show_translation);
+        conj.trainer.preferences.show_translation = false;
+        db.save_conjugation_trainer(conj.clone()).unwrap();
+        let conj_reloaded = db.get_conjugation_trainer().unwrap();
+        assert!(!conj_reloaded.trainer.preferences.show_translation);
+
+        let conj_backup = SettingsBackup {
+            settings: db.get_settings(None).unwrap(),
+            kana_trainer: None,
+            grammar_trainer: None,
+            conjugation_trainer: Some(conj_reloaded.trainer.clone()),
+        };
+        let conj_raw = serde_json::to_string(&conj_backup).unwrap();
+        let conj_imported: SettingsBackup = serde_json::from_str(&conj_raw).unwrap();
+        let restored_conj = conj_imported.conjugation_trainer.unwrap();
+        assert!(!restored_conj.preferences.show_translation);
+        let mut dest_conj = dest.get_conjugation_trainer().unwrap();
+        dest_conj.trainer = restored_conj;
+        dest.save_conjugation_trainer(dest_conj).unwrap();
+        assert!(!dest.get_conjugation_trainer().unwrap().trainer.preferences.show_translation);
     }
 
     #[test]

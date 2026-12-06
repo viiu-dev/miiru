@@ -27,6 +27,8 @@ use crate::{
 
 mod binds;
 use binds::BindSettings;
+mod mcp;
+use mcp::McpSettingsPanel;
 mod mining;
 use mining::MiningSettingsPanel;
 mod shinchoku;
@@ -46,6 +48,7 @@ pub enum SettingsTab {
     Discord,
     Shinchoku,
     Study,
+    Mcp,
     Binds,
     Backup,
 }
@@ -63,6 +66,7 @@ impl SettingsTab {
             SettingsTab::Discord => "discord",
             SettingsTab::Shinchoku => "shinchoku",
             SettingsTab::Study => "study",
+            SettingsTab::Mcp => "mcp",
             SettingsTab::Binds => "binds",
             SettingsTab::Backup => "backup",
         }
@@ -80,6 +84,7 @@ impl SettingsTab {
             "discord" => Some(SettingsTab::Discord),
             "shinchoku" => Some(SettingsTab::Shinchoku),
             "study" => Some(SettingsTab::Study),
+            "mcp" => Some(SettingsTab::Mcp),
             "binds" => Some(SettingsTab::Binds),
             "backup" => Some(SettingsTab::Backup),
             _ => None,
@@ -116,6 +121,9 @@ fn tab_icon_shinchoku() -> AnyView {
 }
 fn tab_icon_study() -> AnyView {
     view! { <IconBookOpen size=15 /> }.into_any()
+}
+fn tab_icon_mcp() -> AnyView {
+    view! { <IconSparkles size=15 /> }.into_any()
 }
 fn tab_icon_binds() -> AnyView {
     view! { <IconCheck size=15 /> }.into_any()
@@ -217,19 +225,21 @@ pub fn SettingsPage(
             match (
                 api::fetch_kana_trainer().await,
                 api::fetch_grammar_trainer().await,
+                api::fetch_conjugation_trainer().await,
             ) {
-                (Ok(kana), Ok(grammar)) => {
+                (Ok(kana), Ok(grammar), Ok(conjugation)) => {
                     let backup = miiru_shared::SettingsBackup {
                         settings: current,
                         kana_trainer: Some(kana.trainer),
                         grammar_trainer: Some(grammar.trainer),
+                        conjugation_trainer: Some(conjugation.trainer),
                     };
                     match serde_json::to_string_pretty(&backup) {
                         Ok(pretty) => download_settings_json(&pretty),
                         Err(error) => save_banner.set(Some((false, format!("Failed serializing settings. {error}")))),
                     }
                 }
-                (Err(error), _) | (_, Err(error)) => {
+                (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => {
                     save_banner.set(Some((false, format!("Could not export Study data. {error}"))));
                 }
             }
@@ -367,6 +377,7 @@ pub fn SettingsPage(
         NavItem::new("discord", "Discord RPC", "#settings/discord").with_icon(tab_icon_discord),
         NavItem::new("shinchoku", "Shinchoku", "#settings/shinchoku").with_icon(tab_icon_shinchoku),
         NavItem::new("study", "Study", "#settings/study").with_icon(tab_icon_study),
+        NavItem::new("mcp", "MCP", "#settings/mcp").with_icon(tab_icon_mcp),
         NavItem::new("binds", "Keybinds", "#settings/binds").with_icon(tab_icon_binds),
         NavItem::new("backup", "Backup & Restore", "#settings/backup").with_icon(tab_icon_backup),
     ];
@@ -1954,6 +1965,15 @@ pub fn SettingsPage(
                     // 9. Study
                     <Show when=move || active_tab.get() == SettingsTab::Study>
                         <StudySettings settings=settings on_save=save_current_action />
+                    </Show>
+
+                    // 10. MCP
+                    <Show when=move || active_tab.get() == SettingsTab::Mcp>
+                        <McpSettingsPanel
+                            settings=settings
+                            saved_settings=saved_settings
+                            on_save=save_current_action
+                        />
                     </Show>
 
                     // 9. Keybinds

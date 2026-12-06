@@ -1,9 +1,11 @@
 mod watch_together;
+mod conjugation;
 mod db;
 mod discord;
 mod episode;
 mod grammar;
 mod jimaku;
+mod mcp;
 mod mining;
 mod paths;
 mod releases;
@@ -61,6 +63,7 @@ struct AppState {
             std::collections::BTreeMap<String, miiru_shared::episode::EpisodeRelease>,
         >,
     >,
+    player_remote_tx: tokio::sync::broadcast::Sender<miiru_shared::PlayerRemoteCommand>,
 }
 
 #[derive(Serialize)]
@@ -161,6 +164,7 @@ async fn main() -> anyhow::Result<()> {
         mining_job: Arc::new(tokio::sync::Mutex::new(())),
         assets_dir: assets_dir.clone(),
         releases: Default::default(),
+        player_remote_tx: tokio::sync::broadcast::channel(32).0,
     };
 
     tokio::spawn(releases::monitor(state.clone()));
@@ -289,6 +293,27 @@ async fn main() -> anyhow::Result<()> {
                     "/api/study/grammar/examples/{id}",
                     get(grammar::get_grammar_examples),
                 )
+                .route(
+                    "/api/study/conjugation",
+                    get(conjugation::get_conjugation_trainer)
+                        .put(conjugation::put_conjugation_trainer),
+                )
+                .route(
+                    "/api/study/conjugation/reset",
+                    post(conjugation::reset_conjugation_stats),
+                )
+                .route(
+                    "/api/study/conjugation/pool",
+                    get(conjugation::get_conjugation_pool),
+                )
+                .route(
+                    "/api/study/conjugation/sync-anki",
+                    post(conjugation::sync_anki_conjugation_words),
+                )
+                .route("/mcp", post(mcp::handle_mcp_http))
+                .route("/api/mcp/token/generate", post(mcp::generate_token))
+                .route("/api/mcp/token/revoke", post(mcp::revoke_token))
+                .route("/api/player/remote", get(mcp::player_remote_sse))
                 .route("/api/shinchoku/test", post(shinchoku::test_connection))
                 .route("/api/shinchoku/playback", post(shinchoku::queue_playback))
                 .route(
@@ -309,6 +334,8 @@ async fn main() -> anyhow::Result<()> {
                     "/api/shinchoku/mined/{action}",
                     post(shinchoku::sync_mining),
                 )
+                .route("/api/shinchoku/sync/status", get(shinchoku::get_sync_status))
+                .route("/api/shinchoku/sync", post(shinchoku::trigger_sync_now))
                 .route("/api/mining/catalog", post(mining_catalog))
                 .route("/api/mining/latest", get(mining_latest_note))
                 .route("/api/mining/capture", post(mining_capture))
@@ -450,10 +477,16 @@ async fn put_settings(
         settings: payload,
         kana_trainer,
         grammar_trainer,
+        conjugation_trainer,
     }): Json<miiru_shared::SettingsBackup>,
 ) -> Response {
     if let Err(error) = shinchoku::validate_settings(&payload.shinchoku) {
         return json_error(StatusCode::BAD_REQUEST, error);
+    }
+    if let Some(conj) = conjugation_trainer {
+        if let Err(e) = state.db.restore_conjugation_trainer(conj) {
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, e);
+        }
     }
     let old_settings = state.db.get_settings(None).ok();
     state
@@ -500,7 +533,10 @@ async fn put_kana_trainer(
     Json(saved): Json<miiru_shared::kana::SavedTrainer>,
 ) -> Response {
     match state.db.save_kana_trainer(saved) {
-        Ok(Some(revision)) => Json(revision).into_response(),
+        Ok(Some(revision)) => {
+            shinchoku::notify_sync_dirty(&state, "study");
+            Json(revision).into_response()
+        }
         Ok(None) => json_error(StatusCode::CONFLICT, "Kana data changed. Reopen Study to load the saved version."),
         Err(error) => json_error(StatusCode::INTERNAL_SERVER_ERROR, error),
     }
@@ -513,7 +549,10 @@ async fn reset_kana_stats(State(state): State<AppState>) -> Response {
     };
     saved.trainer.stats.clear();
     match state.db.save_kana_trainer(saved) {
-        Ok(Some(revision)) => Json(revision).into_response(),
+        Ok(Some(revision)) => {
+            shinchoku::notify_sync_dirty(&state, "study");
+            Json(revision).into_response()
+        }
         Ok(None) => json_error(
             StatusCode::CONFLICT,
             "Kana data changed. Reopen Study and try again.",
@@ -918,6 +957,7 @@ async fn post_playback_heartbeat(
             state
                 .stats_cache
                 .mark_stale_if_fresh(stats_cache::NS_SHINCHOKU, None);
+            shinchoku::notify_sync_dirty(&state, "library");
             Json(rec).into_response()
         }
         Ok(None) => json_error(StatusCode::CONFLICT, "Subtitle sync required"),
@@ -1082,7 +1122,10 @@ async fn post_favourite(
         .db
         .upsert_favourite(None, &req, &anime_title, cover_url.as_deref())
     {
-        Ok(rec) => (StatusCode::OK, Json(rec)).into_response(),
+        Ok(rec) => {
+            shinchoku::notify_sync_dirty(&state, "library");
+            (StatusCode::OK, Json(rec)).into_response()
+        }
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
@@ -1092,7 +1135,10 @@ async fn delete_favourite(
     Path(id): Path<i64>,
 ) -> Response {
     match state.db.delete_favourite(None, id) {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(()) => {
+            shinchoku::notify_sync_dirty(&state, "library");
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
@@ -1323,6 +1369,7 @@ async fn mining_capture(
             invalidate_and_refresh_anki_words(&state, &settings);
             if result.mined_word.is_some() {
                 state.stats_cache.mark_stale(stats_cache::NS_SHINCHOKU, None);
+                shinchoku::notify_sync_dirty(&state, "mining");
                 state.shinchoku_wake.notify_one();
                 if let Ok((count, latest)) = state.db.mined_summary() {
                     state.discord.record_mined_word(count, latest);
@@ -1347,6 +1394,7 @@ async fn mining_steal(
         Ok(result) => {
             invalidate_and_refresh_anki_words(&state, &settings);
             state.stats_cache.mark_stale(stats_cache::NS_SHINCHOKU, None);
+            shinchoku::notify_sync_dirty(&state, "mining");
             state.shinchoku_wake.notify_one();
             if let Ok((count, latest)) = state.db.mined_summary() {
                 state.discord.record_mined_word(count, latest);
@@ -1530,14 +1578,20 @@ async fn post_bookmark(
         return json_error(StatusCode::BAD_REQUEST, "Cannot bookmark an empty cue.");
     }
     match state.db.upsert_bookmarked_cue(None, &req) {
-        Ok(rec) => (StatusCode::OK, Json(rec)).into_response(),
+        Ok(rec) => {
+            shinchoku::notify_sync_dirty(&state, "mining");
+            (StatusCode::OK, Json(rec)).into_response()
+        }
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
 
 async fn delete_bookmark(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
     match state.db.delete_bookmarked_cue(None, id) {
-        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Ok(_) => {
+            shinchoku::notify_sync_dirty(&state, "mining");
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
