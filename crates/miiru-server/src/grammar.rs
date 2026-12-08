@@ -606,7 +606,6 @@ pub async fn reset_grammar_trainer(
             record_today_known_count(&mut saved);
         }
     }
-    let prev_pct = saved.trainer.last_synced_shinchoku_pct.unwrap_or(0.0);
     let total_points = catalog().grammar_points.len() as u32;
     let known_points = catalog()
         .grammar_points
@@ -630,8 +629,8 @@ pub async fn reset_grammar_trainer(
                 shinchoku::enqueue_grammar_progress(
                     &state,
                     &settings.shinchoku,
-                    prev_pct,
                     new_pct,
+                    true,
                     revision,
                 );
                 shinchoku::invalidate_cache(&state, &settings.shinchoku);
@@ -682,7 +681,6 @@ pub async fn put_grammar_trainer(
     }
     record_today_known_count(&mut saved);
 
-    let prev_pct = saved.trainer.last_synced_shinchoku_pct.unwrap_or(0.0);
     let total_points = catalog().grammar_points.len() as u32;
     let known_points = catalog()
         .grammar_points
@@ -706,8 +704,8 @@ pub async fn put_grammar_trainer(
                 shinchoku::enqueue_grammar_progress(
                     &state,
                     &settings.shinchoku,
-                    prev_pct,
                     new_pct,
+                    true,
                     revision,
                 );
                 shinchoku::invalidate_cache(&state, &settings.shinchoku);
