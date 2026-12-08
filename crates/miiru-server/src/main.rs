@@ -500,6 +500,20 @@ async fn put_settings(
                 state
                     .stats_cache
                     .clear_namespace(stats_cache::NS_SHINCHOKU);
+                let was_grammar = old_settings
+                    .as_ref()
+                    .is_some_and(|old| old.shinchoku.use_grammar_trainer_stats);
+                let is_grammar = saved.shinchoku.use_grammar_trainer_stats;
+                if saved.shinchoku.is_configured() && (is_grammar || was_grammar != is_grammar) {
+                    let pct = if is_grammar {
+                        grammar::progress_summary(&state.db)
+                            .map(|s| s.known_percentage)
+                            .unwrap_or(0.0)
+                    } else {
+                        0.0
+                    };
+                    shinchoku::enqueue_grammar_progress(&state, &saved.shinchoku, pct, is_grammar, 0);
+                }
             }
             if old_settings.as_ref().is_none_or(|old| {
                 old.mining != saved.mining
