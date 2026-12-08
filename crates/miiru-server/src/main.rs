@@ -195,6 +195,7 @@ async fn main() -> anyhow::Result<()> {
             post(upload_local_stream).layer(DefaultBodyLimit::disable()),
         )
         .route("/api/stream/{torrent_id}/status", get(stream_status))
+        .route("/api/stream/{torrent_id}/reconnect", post(reconnect_stream))
         .route("/api/stream/{torrent_id}", delete(stop_stream))
         .route("/api/stream/{torrent_id}/{file_id}", get(stream_video))
         .route(
@@ -865,6 +866,16 @@ async fn stream_status(
     Path(torrent_id): Path<usize>,
 ) -> Response {
     match state.streams.get_status(torrent_id) {
+        Ok(info) => Json(info).into_response(),
+        Err(e) => json_error(StatusCode::NOT_FOUND, format!("{e:#}")),
+    }
+}
+
+async fn reconnect_stream(
+    State(state): State<AppState>,
+    Path(torrent_id): Path<usize>,
+) -> Response {
+    match state.streams.reconnect_stream(torrent_id).await {
         Ok(info) => Json(info).into_response(),
         Err(e) => json_error(StatusCode::NOT_FOUND, format!("{e:#}")),
     }
