@@ -808,6 +808,38 @@ async fn fetch_statistics_upstream(
     })
 }
 
+pub fn enqueue_grammar_progress(
+    state: &AppState,
+    config: &ShinchokuConfig,
+    prev_pct: f64,
+    new_pct: f64,
+    revision: u64,
+) {
+    if !config.is_configured() || !config.use_grammar_trainer_stats {
+        return;
+    }
+    let delta = ((new_pct - prev_pct) * 100.0).round() / 100.0;
+    if delta.abs() < 0.01 {
+        return;
+    }
+    let external_id = format!("miiru-grammar-{revision}");
+    let payload = json!({
+        "metric": "grammar",
+        "language": "ja",
+        "amount": delta,
+        "source": "miiru",
+        "external_id": external_id,
+        "occurred_at": Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+    });
+    if state
+        .db
+        .queue_shinchoku(config, &external_id, &[(false, payload)])
+        .is_ok()
+    {
+        state.shinchoku_wake.notify_one();
+    }
+}
+
 pub fn invalidate_cache(state: &AppState, config: &ShinchokuConfig) {
     state
         .stats_cache
@@ -2019,13 +2051,18 @@ pub async fn sync_client_state(
                     Some(r) => merge_study_sync(&local, r),
                     None => local.clone(),
                 };
-                if merged.grammar != local.grammar || merged.kana != local.kana {
+                if merged.grammar != local.grammar
+                    || merged.kana != local.kana
+                    || merged.conjugation != local.conjugation
+                {
                     db.apply_study_sync(&merged)?;
                 }
                 let need_push = is_dirty
-                    || remote
-                        .as_ref()
-                        .is_none_or(|r| r.grammar != merged.grammar || r.kana != merged.kana);
+                    || remote.as_ref().is_none_or(|r| {
+                        r.grammar != merged.grammar
+                            || r.kana != merged.kana
+                            || r.conjugation != merged.conjugation
+                    });
                 if need_push {
                     Some(serde_json::to_value(&merged)?)
                 } else {
@@ -2036,10 +2073,14 @@ pub async fn sync_client_state(
         };
 
         if let Some(payload) = push_payload {
+            let expected_revision = remote_snap.map(|s| s.revision).unwrap_or(local_rev);
             let endpoint = format!("sync/miiru/{cat}");
             let resp = connection
                 .request(reqwest::Method::PUT, &endpoint, &[])
-                .json(&json!({ "payload": payload }))
+                .json(&json!({
+                    "expected_revision": expected_revision,
+                    "payload": payload
+                }))
                 .send()
                 .await;
             match resp {
@@ -3163,6 +3204,10 @@ mod tests {
                         let st = s_push.clone();
                         async move {
                             st.push_hits.fetch_add(1, Ordering::SeqCst);
+                            let expected_rev = body
+                                .get("expected_revision")
+                                .and_then(Value::as_i64)
+                                .expect("sync push must include integer expected_revision");
                             let payload = body["payload"].clone();
                             if category == "library" {
                                 let bytes = serde_json::to_vec(&payload).unwrap().len();
@@ -3170,7 +3215,12 @@ mod tests {
                             }
                             st.pushed_categories.lock().push(category.clone());
                             let mut map = st.categories.lock();
-                            let next_rev = map.get(&category).map_or(1, |(r, _)| r + 1);
+                            let current_rev = map.get(&category).map_or(0, |(r, _)| *r);
+                            assert_eq!(
+                                expected_rev, current_rev,
+                                "expected_revision mismatch for {category}"
+                            );
+                            let next_rev = current_rev + 1;
                             map.insert(category.clone(), (next_rev, payload));
                             Json(json!({
                                 "category": category,

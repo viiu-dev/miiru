@@ -825,12 +825,97 @@ pub fn PlayerPage(
         });
     };
 
+    let stream_reconnect_nonce = RwSignal::new(0_u64);
+    let last_reconnect_ms = StoredValue::new(0.0_f64);
+    let stall_polls = StoredValue::new(0_u32);
+    let auto_error_retries = StoredValue::new(0_u32);
+
     let stream_url = Memo::new(move |_| {
+        let nonce = stream_reconnect_nonce.get();
         stream_info
             .get()
-            .map(|s| format!("/api/stream/{}/{}", s.torrent_id, selected_file_id.get()))
+            .map(|s| {
+                let base = format!("/api/stream/{}/{}", s.torrent_id, selected_file_id.get());
+                if nonce == 0 {
+                    base
+                } else {
+                    format!("{base}?r={nonce}")
+                }
+            })
             .unwrap_or_default()
     });
+
+    let trigger_reconnect = Callback::new(move |force: bool| {
+        let now_ms = js_sys::Date::now();
+        if !force && now_ms - last_reconnect_ms.get_value() < 15_000.0 {
+            return;
+        }
+        last_reconnect_ms.set_value(now_ms);
+        let cur_time = video_ref
+            .try_get_untracked()
+            .flatten()
+            .map(|v| v.current_time())
+            .filter(|t| t.is_finite() && *t > 0.5)
+            .or_else(|| current_time.try_get_untracked().filter(|t| *t > 0.5));
+        if let Some(t) = cur_time {
+            pending_seek.try_set(Some(t));
+        }
+        should_autoplay.try_set(true);
+        video_error.try_set(None);
+        is_buffering.try_set(true);
+
+        let info = stream_info.try_get_untracked().flatten();
+        let launch_snap = launch.try_get_untracked().flatten();
+        let fid = selected_file_id.try_get_untracked().unwrap_or(0);
+        leptos::task::spawn_local(async move {
+            let mut ok = false;
+            if let Some(info) = info {
+                if let Ok(updated) = api::reconnect_stream(info.torrent_id).await {
+                    let _ = stream_info.try_update(|slot| {
+                        if let Some(cur) = slot.as_mut() {
+                            cur.download_speed_bps = updated.download_speed_bps;
+                            cur.connected_peers = updated.connected_peers;
+                            cur.state_label = updated.state_label;
+                        }
+                    });
+                    ok = true;
+                }
+            }
+            // If the torrent session vanished from memory, re-open it transparently from magnet_or_url.
+            if !ok
+                && let Some(ls) = launch_snap
+                && !ls.magnet_or_url.trim().is_empty()
+            {
+                let req = miiru_shared::StartStreamRequest {
+                    magnet_or_url: ls.magnet_or_url.clone(),
+                    title: Some(ls.stream.name.clone()),
+                    tracker_id: None,
+                    page_url: None,
+                    preferred_file_id: Some(fid),
+                };
+                if let Ok(restarted) = api::start_stream(&req).await {
+                    let _ = stream_info.try_set(Some(restarted));
+                }
+            }
+            let _ = stream_reconnect_nonce.try_update(|n| *n = n.wrapping_add(1));
+        });
+    });
+
+    // Automatically recover stalled playback when browser network connectivity returns.
+    {
+        let on_online = window_event_listener(leptos::ev::online, move |_| {
+            let needs_recover = is_buffering.try_get_untracked() == Some(true)
+                || video_error.try_with_untracked(Option::is_some) == Some(true)
+                || stream_info
+                    .try_get_untracked()
+                    .flatten()
+                    .is_some_and(|s| s.connected_peers == 0 && s.download_speed_bps == 0);
+            if needs_recover {
+                trigger_reconnect.run(false);
+            }
+        });
+        on_cleanup(move || on_online.remove());
+    }
 
     let active_file_name = Memo::new(move |_| {
         let fid = selected_file_id.get();
@@ -2749,6 +2834,23 @@ pub fn PlayerPage(
                         if let Ok(updated) = api::fetch_stream_status(info.torrent_id).await {
                             if stream_info.is_disposed() {
                                 break;
+                            }
+                            let stalled = updated.connected_peers == 0
+                                && updated.download_speed_bps == 0
+                                && updated.state_label.eq_ignore_ascii_case("live")
+                                && (is_buffering.try_get_untracked() == Some(true)
+                                    || should_autoplay.try_get_untracked() == Some(true));
+                            if stalled {
+                                let count = stall_polls.try_update_value(|n| {
+                                    *n = n.saturating_add(1);
+                                    *n
+                                });
+                                // After ~12s of 0 peers + 0 B/s while buffering, kick the torrent session.
+                                if count == Some(6) || count == Some(18) {
+                                    trigger_reconnect.run(false);
+                                }
+                            } else {
+                                let _ = stall_polls.try_set_value(0);
                             }
                             stream_info.try_update(|slot| {
                                 if let Some(cur) = slot.as_mut() {
@@ -5011,8 +5113,14 @@ pub fn PlayerPage(
                             record_playback.run(PlaybackEvent::Waiting);
                             is_buffering.try_set(true);
                         }
+                        on:stalled=move |_| {
+                            is_buffering.try_set(true);
+                        }
                         on:canplay=move |_| {
                             is_buffering.try_set(false);
+                            video_error.try_set(None);
+                            let _ = auto_error_retries.try_set_value(0);
+                            let _ = stall_polls.try_set_value(0);
                             if let Some(Some(v)) = video_ref.try_get_untracked() {
                                 preview::sync_buffered_ranges(&v, buffered_ranges);
                                 if should_autoplay.try_get_untracked() == Some(true) && v.paused() {
@@ -5022,9 +5130,19 @@ pub fn PlayerPage(
                         }
                         on:error=move |_| {
                             is_buffering.try_set(false);
+                            let retries = auto_error_retries
+                                .try_update_value(|n| {
+                                    *n = n.saturating_add(1);
+                                    *n
+                                })
+                                .unwrap_or(99);
+                            if retries <= 1 {
+                                trigger_reconnect.run(true);
+                                return;
+                            }
                             record_playback.run(PlaybackEvent::Finished);
                             video_error.try_set(Some(
-                                "Browser could not decode this video container/codec directly (for example HEVC or non-MP4 audio in Firefox/Chrome), or the torrent stream timed out. Check codec compatibility or try another release.".to_string(),
+                                "Playback interrupted or codec unsupported. Use Reconnect stream to retry without restarting Miiru.".to_string(),
                             ));
                         }
                     />
@@ -5229,7 +5347,19 @@ pub fn PlayerPage(
 
                 <Show when=move || video_error.get().is_some()>
                     <AkNotice tone=Tone::Danger announce=true>
-                        {move || video_error.get().unwrap_or_default()}
+                        <div class="ak-cluster" style="justify-content: space-between; align-items: center;">
+                            <span>{move || video_error.get().unwrap_or_default()}</span>
+                            <Button
+                                variant=ButtonVariant::Secondary
+                                size=ButtonSize::Small
+                                on_press=Callback::new(move |_| {
+                                    let _ = auto_error_retries.try_set_value(0);
+                                    trigger_reconnect.run(true);
+                                })
+                            >
+                                "Reconnect stream"
+                            </Button>
+                        </div>
                     </AkNotice>
                 </Show>
 

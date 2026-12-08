@@ -126,6 +126,14 @@ pub async fn fetch_stream_status(torrent_id: usize) -> Result<ActiveStreamInfo, 
     parse_json_response(resp).await
 }
 
+pub async fn reconnect_stream(torrent_id: usize) -> Result<ActiveStreamInfo, String> {
+    let resp = Request::post(&format!("/api/stream/{torrent_id}/reconnect"))
+        .send()
+        .await
+        .map_err(|e| format!("Network error: {e}"))?;
+    parse_json_response(resp).await
+}
+
 pub async fn fetch_kana_trainer() -> Result<miiru_shared::kana::SavedTrainer, String> {
     let response = Request::get("/api/study/kana").send().await.map_err(|e| e.to_string())?;
     parse_json_response(response).await

@@ -378,6 +378,25 @@ impl StreamManager {
         build_stream_info(&self.torrent_handle(torrent_id)?, None)
     }
 
+    /// Forces a stalled torrent session to drop dead peers and immediately re-announce
+    /// to trackers & DHT (e.g. after a temporary internet drop).
+    pub async fn reconnect_stream(&self, torrent_id: usize) -> Result<ActiveStreamInfo> {
+        if self.local_streams.lock().contains_key(&torrent_id)
+            || self.remote_streams.lock().contains_key(&torrent_id)
+            || self.downloads.hash_for_id(torrent_id).is_some()
+        {
+            return self.get_status(torrent_id);
+        }
+        let handle = self.torrent_handle(torrent_id)?;
+        let _ = self.session.pause(&handle).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        self.session
+            .unpause(&handle)
+            .await
+            .context("reconnecting torrent stream")?;
+        build_stream_info(&handle, None)
+    }
+
     fn torrent_handle(&self, torrent_id: usize) -> Result<Arc<ManagedTorrent>> {
         self.session
             .get(TorrentIdOrHash::Id(torrent_id))
