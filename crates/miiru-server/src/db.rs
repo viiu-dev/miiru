@@ -1752,7 +1752,7 @@ impl Database {
         let mut query = conn.prepare(
             "SELECT id, is_metric, payload, attempts FROM shinchoku_outbox
              WHERE destination = ?1 AND retry_at <= unixepoch()
-               AND ((is_metric = 1 AND ?2) OR (is_metric = 0 AND ?3))
+               AND ((is_metric = 1 AND (?2 OR external_id LIKE 'miiru-grammar-%')) OR (is_metric = 0 AND ?3))
              ORDER BY retry_at, id LIMIT ?4",
         )?;
         let entries = query.query_map(
@@ -1777,7 +1777,7 @@ impl Database {
     pub fn pending_shinchoku(&self, config: &ShinchokuConfig) -> Result<u64> {
         Ok(self.conn.lock().query_row(
             "SELECT count(*) FROM shinchoku_outbox WHERE destination = ?1
-               AND ((is_metric = 1 AND ?2) OR (is_metric = 0 AND ?3))",
+               AND ((is_metric = 1 AND (?2 OR external_id LIKE 'miiru-grammar-%')) OR (is_metric = 0 AND ?3))",
             params![
                 config.destination(),
                 config.send_watch_time,

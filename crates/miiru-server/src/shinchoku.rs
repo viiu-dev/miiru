@@ -808,32 +808,44 @@ async fn fetch_statistics_upstream(
     })
 }
 
+/// Queues an absolute Miiru grammar percentage snapshot (`0..=100`) to Shinchoku with
+/// `metadata.enabled` so Shinchoku switches between Miiru's auto grammar % (10% viiset weight)
+/// and the user's manual grammar % (5% viiset weight) non-destructively.
 pub fn enqueue_grammar_progress(
     state: &AppState,
     config: &ShinchokuConfig,
-    prev_pct: f64,
-    new_pct: f64,
-    revision: u64,
+    pct: f64,
+    enabled: bool,
+    nonce: u64,
 ) {
-    if !config.is_configured() || !config.use_grammar_trainer_stats {
+    if !config.is_configured() {
         return;
     }
-    let delta = ((new_pct - prev_pct) * 100.0).round() / 100.0;
-    if delta.abs() < 0.01 {
-        return;
-    }
-    let external_id = format!("miiru-grammar-{revision}");
+    let clamped = if enabled {
+        (pct.clamp(0.0, 100.0) * 100.0).round() / 100.0
+    } else {
+        0.0
+    };
+    let tag = if enabled { "on" } else { "off" };
+    let external_id = format!(
+        "miiru-grammar-{tag}-{nonce}-{}",
+        Utc::now().timestamp_millis()
+    );
     let payload = json!({
         "metric": "grammar",
         "language": "ja",
-        "amount": delta,
+        "amount": clamped,
         "source": "miiru",
         "external_id": external_id,
         "occurred_at": Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+        "metadata": {
+            "enabled": enabled,
+            "mode": "absolute",
+        },
     });
     if state
         .db
-        .queue_shinchoku(config, &external_id, &[(false, payload)])
+        .queue_shinchoku(config, &external_id, &[(true, payload)])
         .is_ok()
     {
         state.shinchoku_wake.notify_one();
@@ -2157,7 +2169,7 @@ async fn deliver_next(
     let config = db.get_settings(None)?.shinchoku;
     let uploads_enabled = config.send_telemetry || config.send_watch_time;
     let sync_enabled = config.sync.any_enabled();
-    if !config.is_configured() || (!uploads_enabled && !sync_enabled) {
+    if !config.is_configured() {
         return Ok((IDLE_POLL_INTERVAL, false));
     }
     let destination = config.destination();
@@ -2174,13 +2186,17 @@ async fn deliver_next(
             }
         }
     }
-    if !uploads_enabled {
-        return Ok((SYNC_DEBOUNCE, false));
-    }
     let legacy = legacy_destination.as_deref() == Some(&destination);
     let entries = db.shinchoku_batch(&config, if legacy { 1 } else { 16 })?;
     if entries.is_empty() {
-        return Ok((POLL_INTERVAL, false));
+        let wait = if uploads_enabled {
+            POLL_INTERVAL
+        } else if sync_enabled {
+            SYNC_DEBOUNCE
+        } else {
+            IDLE_POLL_INTERVAL
+        };
+        return Ok((wait, false));
     }
     let connection = match Connection::new(http, &config).await {
         Ok(connection) => connection,
@@ -3401,5 +3417,91 @@ mod tests {
             ep_a.subtitle_track_data.is_some(),
             "Local subtitle track must never be wiped by cross-device sync"
         );
+    }
+
+    #[tokio::test]
+    async fn deliver_next_sends_miiru_grammar_metric_even_when_telemetry_and_watch_time_off() {
+        use axum::{Router, routing::{get, post}};
+        use std::sync::{Arc, Mutex};
+
+        let received = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let received_clone = received.clone();
+        let app = Router::new()
+            .route(
+                "/api/v1/login-mode",
+                get(|| async { axum::Json(json!({ "salt": null })) }),
+            )
+            .route(
+                "/api/v1/me",
+                get(|| async {
+                    axum::Json(json!({
+                        "username": "tester",
+                        "must_change_password": false,
+                        "encryption_key": null,
+                        "encrypt_logs": false,
+                        "encrypt_sync": false,
+                    }))
+                }),
+            )
+            .route(
+                "/api/v1/ingest",
+                post(move |axum::Json(body): axum::Json<Vec<Value>>| {
+                    let received = received_clone.clone();
+                    async move {
+                        let count = body.len();
+                        received.lock().unwrap().extend(body);
+                        axum::Json(json!({ "statuses": vec![200u16; count] }))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let db = Database::open_in_memory().unwrap();
+        let mut settings = db.get_settings(None).unwrap();
+        settings.shinchoku = ShinchokuConfig {
+            url: format!("http://{addr}"),
+            username: "tester".into(),
+            password: "secret".into(),
+            send_telemetry: false,
+            send_watch_time: false,
+            use_grammar_trainer_stats: true,
+            ..Default::default()
+        };
+        db.save_settings(None, settings.clone(), None, None).unwrap();
+
+        let ext_on = "miiru-grammar-on-1-1000";
+        let payload_on = json!({
+            "metric": "grammar",
+            "language": "ja",
+            "amount": 16.73,
+            "source": "miiru",
+            "external_id": ext_on,
+            "occurred_at": "2026-12-08T12:00:00Z",
+            "metadata": { "enabled": true, "mode": "absolute" },
+        });
+        db.queue_shinchoku(&settings.shinchoku, ext_on, &[(true, payload_on)])
+            .unwrap();
+        assert_eq!(db.pending_shinchoku(&settings.shinchoku).unwrap(), 1);
+
+        let http = reqwest::Client::new();
+        let mut blocked = None;
+        let mut legacy = None;
+        let (_, ack) = deliver_next(&db, &http, &mut blocked, &mut legacy)
+            .await
+            .unwrap();
+        assert!(ack);
+        assert_eq!(db.pending_shinchoku(&settings.shinchoku).unwrap(), 0);
+
+        let items = received.lock().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["type"], "metric");
+        assert_eq!(items[0]["data"]["metric"], "grammar");
+        assert_eq!(items[0]["data"]["source"], "miiru");
+        assert_eq!(items[0]["data"]["amount"], 16.73);
+        assert_eq!(items[0]["data"]["metadata"]["enabled"], true);
     }
 }
