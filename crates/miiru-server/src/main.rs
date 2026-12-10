@@ -15,6 +15,7 @@ mod shinchoku_episode;
 mod stats_cache;
 mod stream;
 mod trackers;
+mod updater;
 
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 
@@ -63,6 +64,7 @@ struct AppState {
             std::collections::BTreeMap<String, miiru_shared::episode::EpisodeRelease>,
         >,
     >,
+    updater: updater::UpdateManager,
     player_remote_tx: tokio::sync::broadcast::Sender<miiru_shared::PlayerRemoteCommand>,
 }
 
@@ -142,6 +144,7 @@ async fn main() -> anyhow::Result<()> {
 
     let stats_cache = stats_cache::StatsCache::new(db.clone());
     let shinchoku_wake = Arc::new(tokio::sync::Notify::new());
+    let updater = updater::UpdateManager::new(&data_dir);
     let state = AppState {
         db,
         http: http.clone(),
@@ -157,10 +160,12 @@ async fn main() -> anyhow::Result<()> {
         mining_job: Arc::new(tokio::sync::Mutex::new(())),
         assets_dir: assets_dir.clone(),
         releases: Default::default(),
+        updater,
         player_remote_tx: tokio::sync::broadcast::channel(32).0,
     };
 
     tokio::spawn(releases::monitor(state.clone()));
+    tokio::spawn(updater::monitor(state.clone()));
     tokio::spawn(shinchoku::deliver(
         state.db.clone(),
         state.shinchoku_http.clone(),
@@ -256,6 +261,10 @@ async fn main() -> anyhow::Result<()> {
                     get(episode::chapters),
                 )
                 .route("/api/settings", get(get_settings).put(put_settings))
+                .route("/api/updates/status", get(updater::get_status))
+                .route("/api/updates/check", post(updater::check_updates))
+                .route("/api/updates/install", post(updater::install_update))
+                .route("/api/updates/dismiss", post(updater::dismiss_update))
                 .route("/api/study/kana", get(get_kana_trainer).put(put_kana_trainer))
                 .route("/api/study/kana/reset", post(reset_kana_stats))
                 .route("/api/study/grammar/catalog", get(grammar::get_catalog))

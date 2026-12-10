@@ -829,6 +829,73 @@ pub fn PlayerPage(
     let last_reconnect_ms = StoredValue::new(0.0_f64);
     let stall_polls = StoredValue::new(0_u32);
     let auto_error_retries = StoredValue::new(0_u32);
+    let needs_reconnect_on_play = StoredValue::new(false);
+    let paused_since_ms = StoredValue::new(Option::<f64>::None);
+    let pause_hold_canvas_ref = NodeRef::<html::Canvas>::new();
+    let pause_hold_visible = RwSignal::new(false);
+    let pause_hold_has_frame = StoredValue::new(false);
+    let pause_hold_seq = StoredValue::new(0_u64);
+    let pause_hold_time = StoredValue::new(Option::<f64>::None);
+
+    let capture_pause_frame = move || {
+        let Some(Some(v)) = video_ref.try_get_untracked() else {
+            return;
+        };
+        let Some(Some(canvas)) = pause_hold_canvas_ref.try_get_untracked() else {
+            return;
+        };
+        if v.ready_state() < 2 {
+            return;
+        }
+        let vw = v.video_width();
+        let vh = v.video_height();
+        if vw == 0 || vh == 0 {
+            return;
+        }
+        let scale = if vw > 1280 { 1280.0 / f64::from(vw) } else { 1.0 };
+        let cw = ((f64::from(vw) * scale).round() as u32).max(2);
+        let ch = ((f64::from(vh) * scale).round() as u32).max(2);
+        if canvas.width() != cw {
+            canvas.set_width(cw);
+        }
+        if canvas.height() != ch {
+            canvas.set_height(ch);
+        }
+        if let Ok(Some(ctx_obj)) = canvas.get_context("2d")
+            && let Ok(ctx) = ctx_obj.dyn_into::<web_sys::CanvasRenderingContext2d>()
+            && ctx
+                .draw_image_with_html_video_element_and_dw_and_dh(
+                    &v,
+                    0.0,
+                    0.0,
+                    f64::from(cw),
+                    f64::from(ch),
+                )
+                .is_ok()
+        {
+            pause_hold_has_frame.set_value(true);
+            pause_hold_time.set_value(Some(v.current_time()));
+        }
+    };
+
+    let arm_pause_hold = move || {
+        if !pause_hold_has_frame.get_value() {
+            return;
+        }
+        let seq = pause_hold_seq
+            .try_update_value(|n| {
+                *n = n.wrapping_add(1);
+                *n
+            })
+            .unwrap_or(1);
+        pause_hold_visible.try_set(true);
+        leptos::task::spawn_local(async move {
+            TimeoutFuture::new(450).await;
+            if pause_hold_seq.try_get_value() == Some(seq) {
+                pause_hold_visible.try_set(false);
+            }
+        });
+    };
 
     let stream_url = Memo::new(move |_| {
         let nonce = stream_reconnect_nonce.get();
@@ -845,12 +912,13 @@ pub fn PlayerPage(
             .unwrap_or_default()
     });
 
-    let trigger_reconnect = Callback::new(move |force: bool| {
+    let trigger_reconnect = Callback::new(move |(force, resume_playback): (bool, bool)| {
         let now_ms = js_sys::Date::now();
         if !force && now_ms - last_reconnect_ms.get_value() < 15_000.0 {
             return;
         }
         last_reconnect_ms.set_value(now_ms);
+        needs_reconnect_on_play.set_value(false);
         let cur_time = video_ref
             .try_get_untracked()
             .flatten()
@@ -860,9 +928,12 @@ pub fn PlayerPage(
         if let Some(t) = cur_time {
             pending_seek.try_set(Some(t));
         }
-        should_autoplay.try_set(true);
+        if resume_playback {
+            arm_pause_hold();
+        }
+        should_autoplay.try_set(resume_playback);
         video_error.try_set(None);
-        is_buffering.try_set(true);
+        is_buffering.try_set(resume_playback);
 
         let info = stream_info.try_get_untracked().flatten();
         let launch_snap = launch.try_get_untracked().flatten();
@@ -901,17 +972,30 @@ pub fn PlayerPage(
         });
     });
 
-    // Automatically recover stalled playback when browser network connectivity returns.
+    // Automatically recover stalled playback when browser network connectivity returns,
+    // without ever auto-starting a video that the user left paused.
     {
         let on_online = window_event_listener(leptos::ev::online, move |_| {
+            let wants_play = video_ref
+                .try_get_untracked()
+                .flatten()
+                .is_some_and(|v| !v.paused())
+                || should_autoplay.try_get_untracked() == Some(true);
+            let stream_dropped = stream_info
+                .try_get_untracked()
+                .flatten()
+                .is_some_and(|s| s.connected_peers == 0 && s.download_speed_bps == 0);
+            if !wants_play {
+                if stream_dropped || video_error.try_with_untracked(Option::is_some) == Some(true) {
+                    needs_reconnect_on_play.set_value(true);
+                }
+                return;
+            }
             let needs_recover = is_buffering.try_get_untracked() == Some(true)
                 || video_error.try_with_untracked(Option::is_some) == Some(true)
-                || stream_info
-                    .try_get_untracked()
-                    .flatten()
-                    .is_some_and(|s| s.connected_peers == 0 && s.download_speed_bps == 0);
+                || stream_dropped;
             if needs_recover {
-                trigger_reconnect.run(false);
+                trigger_reconnect.run((false, true));
             }
         });
         on_cleanup(move || on_online.remove());
@@ -2835,19 +2919,24 @@ pub fn PlayerPage(
                             if stream_info.is_disposed() {
                                 break;
                             }
+                            let actively_playing = video_ref
+                                .try_get_untracked()
+                                .flatten()
+                                .is_some_and(|v| !v.paused());
                             let stalled = updated.connected_peers == 0
                                 && updated.download_speed_bps == 0
                                 && updated.state_label.eq_ignore_ascii_case("live")
-                                && (is_buffering.try_get_untracked() == Some(true)
+                                && ((actively_playing
+                                    && is_buffering.try_get_untracked() == Some(true))
                                     || should_autoplay.try_get_untracked() == Some(true));
                             if stalled {
                                 let count = stall_polls.try_update_value(|n| {
                                     *n = n.saturating_add(1);
                                     *n
                                 });
-                                // After ~12s of 0 peers + 0 B/s while buffering, kick the torrent session.
+                                // After ~12s of 0 peers + 0 B/s while actively playing/buffering, kick the torrent session.
                                 if count == Some(6) || count == Some(18) {
-                                    trigger_reconnect.run(false);
+                                    trigger_reconnect.run((false, true));
                                 }
                             } else {
                                 let _ = stall_polls.try_set_value(0);
@@ -2907,6 +2996,18 @@ pub fn PlayerPage(
         if let Some(Some(v)) = video_ref.try_get_untracked() {
             if v.paused() {
                 episode_ended.try_set(false);
+                if needs_reconnect_on_play.get_value() {
+                    trigger_reconnect.run((true, true));
+                    last_wt_sync_ms.try_set(0);
+                    send_heartbeat_now();
+                    return;
+                }
+                let long_pause = paused_since_ms
+                    .get_value()
+                    .is_some_and(|since| js_sys::Date::now() - since >= 15_000.0);
+                if long_pause || v.ready_state() < 3 {
+                    arm_pause_hold();
+                }
                 let _ = v.play();
                 is_playing.try_set(true);
             } else {
@@ -5016,7 +5117,6 @@ pub fn PlayerPage(
                             settings.with(|s| s.general.pitch_black_video_borders).then_some("")
                         }
                         preload="metadata"
-                        autoplay=true
                         playsinline
                         on:loadedmetadata=move |_| {
                             if let Some(Some(v)) = video_ref.try_get_untracked() {
@@ -5056,12 +5156,21 @@ pub fn PlayerPage(
                         on:timeupdate=move |_| {
                             if let Some(Some(v)) = video_ref.try_get_untracked() {
                                 preview::sync_buffered_ranges(&v, buffered_ranges);
+                                if pause_hold_visible.try_get_untracked() == Some(true) {
+                                    let advanced = pause_hold_time
+                                        .get_value()
+                                        .is_none_or(|t0| (v.current_time() - t0).abs() > 0.015);
+                                    if advanced && v.ready_state() >= 2 {
+                                        pause_hold_visible.try_set(false);
+                                    }
+                                }
                             }
                             observe.run(ObservationEvent::Time);
                             let _ = enforce_loop_and_silence_ff_cb.try_run(());
                         }
                         on:playing=move |_| {
                             is_buffering.try_set(false);
+                            paused_since_ms.set_value(None);
                             normalize_audio.run(());
                             observe.run(ObservationEvent::Playing);
                             record_playback.run(PlaybackEvent::Playing);
@@ -5082,6 +5191,12 @@ pub fn PlayerPage(
                             record_playback.run(PlaybackEvent::Finished);
                         }
                         on:play=move |_| {
+                            let long_pause = paused_since_ms
+                                .get_value()
+                                .is_some_and(|since| js_sys::Date::now() - since >= 15_000.0);
+                            if long_pause && pause_hold_visible.try_get_untracked() != Some(true) {
+                                arm_pause_hold();
+                            }
                             record_playback.run(PlaybackEvent::Resuming);
                             is_playing.try_set(true);
                             is_buffering.try_set(false);
@@ -5094,6 +5209,10 @@ pub fn PlayerPage(
                             observe.run(ObservationEvent::Pause);
                             record_playback.run(PlaybackEvent::Pausing);
                             is_playing.try_set(false);
+                            is_buffering.try_set(false);
+                            should_autoplay.try_set(false);
+                            paused_since_ms.set_value(Some(js_sys::Date::now()));
+                            capture_pause_frame();
                             controls_visible.try_set(true);
                             send_heartbeat_now();
                         }
@@ -5114,7 +5233,14 @@ pub fn PlayerPage(
                             is_buffering.try_set(true);
                         }
                         on:stalled=move |_| {
-                            is_buffering.try_set(true);
+                            let wants_play = video_ref
+                                .try_get_untracked()
+                                .flatten()
+                                .is_some_and(|v| !v.paused())
+                                || should_autoplay.try_get_untracked() == Some(true);
+                            if wants_play {
+                                is_buffering.try_set(true);
+                            }
                         }
                         on:canplay=move |_| {
                             is_buffering.try_set(false);
@@ -5130,6 +5256,16 @@ pub fn PlayerPage(
                         }
                         on:error=move |_| {
                             is_buffering.try_set(false);
+                            let wants_play = video_ref
+                                .try_get_untracked()
+                                .flatten()
+                                .is_some_and(|v| !v.paused())
+                                || should_autoplay.try_get_untracked() == Some(true);
+                            if !wants_play {
+                                // Idle HTTP/range drop while paused: defer reconnect until the user presses Play.
+                                needs_reconnect_on_play.set_value(true);
+                                return;
+                            }
                             let retries = auto_error_retries
                                 .try_update_value(|n| {
                                     *n = n.saturating_add(1);
@@ -5137,7 +5273,7 @@ pub fn PlayerPage(
                                 })
                                 .unwrap_or(99);
                             if retries <= 1 {
-                                trigger_reconnect.run(true);
+                                trigger_reconnect.run((true, true));
                                 return;
                             }
                             record_playback.run(PlaybackEvent::Finished);
@@ -5145,6 +5281,12 @@ pub fn PlayerPage(
                                 "Playback interrupted or codec unsupported. Use Reconnect stream to retry without restarting Miiru.".to_string(),
                             ));
                         }
+                    />
+                    <canvas
+                        node_ref=pause_hold_canvas_ref
+                        class="miiru-pause-hold-frame"
+                        class:is-visible=move || pause_hold_visible.get()
+                        aria-hidden="true"
                     />
                 </MediaPlayer>
                 </PlayerLayout>
@@ -5354,7 +5496,7 @@ pub fn PlayerPage(
                                 size=ButtonSize::Small
                                 on_press=Callback::new(move |_| {
                                     let _ = auto_error_retries.try_set_value(0);
-                                    trigger_reconnect.run(true);
+                                    trigger_reconnect.run((true, true));
                                 })
                             >
                                 "Reconnect stream"

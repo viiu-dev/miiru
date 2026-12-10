@@ -130,6 +130,8 @@ pub struct GrammarPoint {
     pub related_ids: Vec<String>,
     #[serde(default)]
     pub sakubi_chapter_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -579,6 +581,8 @@ pub struct GrammarTrainerState {
     pub shinchoku_manual_baseline_pct: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_synced_shinchoku_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_points: Vec<GrammarPoint>,
 }
 
 impl GrammarTrainerState {
@@ -617,6 +621,37 @@ impl GrammarTrainerState {
                 self.last_synced_shinchoku_pct = Some(round_pct(pct.clamp(0.0, 100.0)));
             }
         }
+        let mut seen_custom = BTreeSet::new();
+        let mut cleaned_custom = Vec::with_capacity(self.custom_points.len().min(2000));
+        for mut pt in std::mem::take(&mut self.custom_points) {
+            pt.id = pt.id.trim().to_owned();
+            pt.pattern = pt.pattern.trim().to_owned();
+            pt.meaning = pt.meaning.trim().to_owned();
+            pt.formation = pt.formation.trim().to_owned();
+            pt.notes = pt.notes.trim().chars().take(2000).collect();
+            pt.source = pt
+                .source
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            if pt.pattern.is_empty() {
+                continue;
+            }
+            if pt.id.is_empty() {
+                pt.id = make_custom_grammar_id(pt.source.as_deref().unwrap_or("custom"), &pt.pattern);
+            }
+            if pt.match_patterns.is_empty() {
+                pt.match_patterns = derive_match_patterns(&pt.pattern);
+            }
+            if seen_custom.insert(pt.id.clone()) {
+                cleaned_custom.push(pt);
+                if cleaned_custom.len() >= 2000 {
+                    break;
+                }
+            }
+        }
+        self.custom_points = cleaned_custom;
     }
 
     pub fn reset_points<'a>(&mut self, ids: impl IntoIterator<Item = &'a str>) {
@@ -864,7 +899,12 @@ pub fn compute_progress_summary(
         let mut total = 0_u32;
         let mut known = 0_u32;
         let mut learning = 0_u32;
-        for pt in catalog.grammar_points.iter().filter(|p| p.level == level) {
+        for pt in catalog
+            .grammar_points
+            .iter()
+            .chain(state.custom_points.iter())
+            .filter(|p| p.level == level)
+        {
             total += 1;
             match state.point_status(&pt.id) {
                 GrammarStatus::Known => known += 1,
@@ -882,7 +922,7 @@ pub fn compute_progress_summary(
         });
     }
 
-    let total_points = catalog.grammar_points.len() as u32;
+    let total_points = (catalog.grammar_points.len() + state.custom_points.len()) as u32;
     let mut chapters_done = 0_u32;
     let mut chapters_reading = 0_u32;
     for ch in &catalog.chapters {
@@ -1487,6 +1527,192 @@ fn match_romaji_prefix(s: &str) -> Option<(&'static str, usize)> {
     None
 }
 
+/// Normalizes a Japanese grammar pattern for fuzzy matching across books and catalogs.
+/// Strips wave dashes (`〜`, `～`, `~`), whitespace, and optional parenthetical hints.
+pub fn normalize_grammar_pattern(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut paren_depth: u32 = 0;
+    for ch in raw.chars() {
+        match ch {
+            '(' | '（' | '[' | '［' => paren_depth = paren_depth.saturating_add(1),
+            ')' | '）' | ']' | '］' => paren_depth = paren_depth.saturating_sub(1),
+            _ if paren_depth > 0 => {}
+            '〜' | '～' | '~' | '・' | '　' | ' ' | '\t' | '。' | '、' | '.' | ',' | '!' | '?'
+            | '！' | '？' | '「' | '」' | '『' | '』' => {}
+            _ => {
+                for lower in ch.to_lowercase() {
+                    out.push(lower);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Derives default subtitle match patterns from a grammar pattern string.
+pub fn derive_match_patterns(pattern: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in pattern.split(['/', '／', '・', '、']) {
+        let cleaned = normalize_grammar_pattern(part);
+        if cleaned.chars().count() >= 2 && !out.contains(&cleaned) {
+            out.push(cleaned);
+        }
+    }
+    if out.is_empty() {
+        let fallback = normalize_grammar_pattern(pattern);
+        if !fallback.is_empty() {
+            out.push(fallback);
+        }
+    }
+    out
+}
+
+/// Generates a deterministic, URL-safe custom grammar ID from source + pattern.
+pub fn make_custom_grammar_id(source: &str, pattern: &str) -> String {
+    let norm_src = source.trim().to_ascii_lowercase();
+    let norm_pat = normalize_grammar_pattern(pattern);
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in norm_src.as_bytes().iter().chain(b"|").chain(norm_pat.as_bytes()) {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    let slug: String = norm_src
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect::<String>()
+        .split('-')
+        .filter(|s| !s.is_empty())
+        .take(3)
+        .collect::<Vec<_>>()
+        .join("-");
+    if slug.is_empty() {
+        format!("custom-{hash:012x}")
+    } else {
+        format!("custom-{slug}-{hash:012x}")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParsedBookGrammarEntry {
+    pub pattern: String,
+    pub meaning: String,
+    pub level: Option<GrammarLevel>,
+    pub notes: String,
+}
+
+/// Parses grammar entries from raw textbook / book / markdown / CSV / TSV / bullet text.
+pub fn parse_grammar_book_text(text: &str) -> Vec<ParsedBookGrammarEntry> {
+    let mut entries = Vec::new();
+    let mut seen = BTreeSet::new();
+
+    for raw_line in text.lines() {
+        let mut line = raw_line.trim();
+        if line.is_empty()
+            || line.starts_with('#')
+            || line.starts_with("```")
+            || line.chars().all(|c| matches!(c, '|' | '-' | ':' | '=' | ' '))
+        {
+            continue;
+        }
+        // Strip bullet/numbered list prefix.
+        if let Some(rest) = line
+            .strip_prefix("- ")
+            .or_else(|| line.strip_prefix("* "))
+            .or_else(|| line.strip_prefix("• "))
+            .or_else(|| line.strip_prefix("・"))
+        {
+            line = rest.trim();
+        } else {
+            let bytes = line.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i > 0 && i < bytes.len() && matches!(bytes[i], b'.' | b')') {
+                line = line[i + 1..].trim();
+            }
+        }
+        if line.is_empty() {
+            continue;
+        }
+
+        // Markdown table row: `| pattern | meaning | level | notes |`
+        let (pattern_raw, meaning_raw, level_hint, notes_raw) = if line.contains('|') {
+            let cols: Vec<&str> = line
+                .trim_matches('|')
+                .split('|')
+                .map(str::trim)
+                .collect();
+            if cols.len() >= 2 {
+                let first_lower = cols[0].to_ascii_lowercase();
+                if matches!(first_lower.as_str(), "grammar" | "pattern" | "point" | "expression") {
+                    continue;
+                }
+                let lvl = cols.get(2).and_then(|c| GrammarLevel::from_key(c));
+                let note = if lvl.is_some() {
+                    cols.get(3).copied().unwrap_or("")
+                } else {
+                    cols.get(2).copied().unwrap_or("")
+                };
+                (cols[0], cols[1], lvl, note)
+            } else {
+                (line, "", None, "")
+            }
+        } else if let Some((left, right)) = line.split_once('\t') {
+            let parts: Vec<&str> = right.split('\t').map(str::trim).collect();
+            let lvl = parts.get(1).and_then(|c| GrammarLevel::from_key(c));
+            let note = if lvl.is_some() {
+                parts.get(2).copied().unwrap_or("")
+            } else {
+                parts.get(1).copied().unwrap_or("")
+            };
+            (left.trim(), parts.first().copied().unwrap_or(""), lvl, note)
+        } else if let Some((left, right)) = line
+            .split_once(" — ")
+            .or_else(|| line.split_once(" – "))
+            .or_else(|| line.split_once(" - "))
+            .or_else(|| line.split_once("："))
+            .or_else(|| line.split_once(": "))
+        {
+            (left.trim(), right.trim(), None, "")
+        } else {
+            (line, "", None, "")
+        };
+
+        let pattern = pattern_raw
+            .trim_matches(|c| matches!(c, '`' | '*' | '_' | '"' | '\''))
+            .trim()
+            .to_owned();
+        if pattern.is_empty() || pattern.chars().count() > 64 {
+            continue;
+        }
+        let norm = normalize_grammar_pattern(&pattern);
+        if norm.is_empty() || !seen.insert(norm) {
+            continue;
+        }
+
+        let mut level = level_hint;
+        let mut meaning = meaning_raw.trim().to_owned();
+        if level.is_none() {
+            for tag in ["[N5]", "(N5)", "[N4]", "(N4)", "[N3]", "(N3)", "[N2]", "(N2)", "[N1]", "(N1)"] {
+                if meaning.contains(tag) {
+                    level = GrammarLevel::from_key(&tag[1..3]);
+                    meaning = meaning.replace(tag, "").trim().to_owned();
+                    break;
+                }
+            }
+        }
+
+        entries.push(ParsedBookGrammarEntry {
+            pattern,
+            meaning,
+            level,
+            notes: notes_raw.trim().to_owned(),
+        });
+    }
+    entries
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1618,6 +1844,7 @@ mod tests {
                     match_patterns: vec!["かもしれない".into()],
                     related_ids: Vec::new(),
                     sakubi_chapter_id: None,
+                    source: None,
                 },
                 GrammarPoint {
                     id: "tsumori".into(),
@@ -1634,6 +1861,7 @@ mod tests {
                     match_patterns: vec!["つもり".into()],
                     related_ids: Vec::new(),
                     sakubi_chapter_id: None,
+                    source: None,
                 },
             ],
         };
@@ -1750,6 +1978,7 @@ mod tests {
             match_patterns: Vec::new(),
             related_ids: Vec::new(),
             sakubi_chapter_id: None,
+            source: None,
         };
         let points = vec![
             mk_point("p1"),
@@ -1841,5 +2070,34 @@ mod tests {
             pt_orig.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
             vec!["p1", "p4", "p2", "p3"]
         );
+    }
+
+    #[test]
+    fn parses_grammar_book_text_formats_and_normalizes_patterns() {
+        assert_eq!(normalize_grammar_pattern("〜てはいけない (te-form)"), "てはいけない");
+        assert_eq!(
+            derive_match_patterns("〜ばかり / 〜ばっかり"),
+            vec!["ばかり".to_string(), "ばっかり".to_string()]
+        );
+
+        let sample = r#"
+# Genki II Chapter 15
+| Pattern | Meaning | Level | Notes |
+| --- | --- | --- | --- |
+| 〜ておく | to do something in advance | N4 | Lesson 15 |
+- 〜ようにする — to try to; to make sure that [N4]
+1. 〜ことにする: to decide to (N4)
+〜てみる	to try doing
+"#;
+        let parsed = parse_grammar_book_text(sample);
+        assert_eq!(parsed.len(), 4);
+        assert_eq!(parsed[0].pattern, "〜ておく");
+        assert_eq!(parsed[0].meaning, "to do something in advance");
+        assert_eq!(parsed[0].level, Some(GrammarLevel::N4));
+        assert_eq!(parsed[0].notes, "Lesson 15");
+        assert_eq!(parsed[1].pattern, "〜ようにする");
+        assert_eq!(parsed[1].level, Some(GrammarLevel::N4));
+        assert_eq!(parsed[2].pattern, "〜ことにする");
+        assert_eq!(parsed[3].pattern, "〜てみる");
     }
 }

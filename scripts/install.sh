@@ -268,6 +268,28 @@ EOF
 
     refresh_caches
 
+    # Persist installation metadata for the built-in GitHub auto-updater.
+    INSTALLED_COMMIT="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || true)"
+    INSTALLED_BRANCH="$(git -C "$REPO_ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || printf 'main')"
+    [ "$INSTALLED_BRANCH" = "HEAD" ] && INSTALLED_BRANCH="main"
+    ORIGIN_URL="$(git -C "$REPO_ROOT" remote get-url origin 2>/dev/null || true)"
+    REPO_SLUG="$(printf '%s' "$ORIGIN_URL" | sed -E 's#^(https?://github\.com/|git@github\.com:|ssh://git@github\.com/)##; s#\.git$##')"
+    [ -z "$REPO_SLUG" ] && REPO_SLUG="viiu-dev/miiru"
+    INSTALLED_VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$REPO_ROOT/Cargo.toml" | head -n 1)"
+    [ -z "$INSTALLED_VERSION" ] && INSTALLED_VERSION="0.1.0"
+    INSTALLED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || true)"
+    ESCAPED_REPO_ROOT="$(printf '%s' "$REPO_ROOT" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+    cat > "$APP_DATA_DIR/install-meta.json" <<EOF
+{
+  "repo_dir": "$ESCAPED_REPO_ROOT",
+  "repo_slug": "$REPO_SLUG",
+  "branch": "$INSTALLED_BRANCH",
+  "installed_commit": "$INSTALLED_COMMIT",
+  "installed_version": "$INSTALLED_VERSION",
+  "installed_at": "$INSTALLED_AT"
+}
+EOF
+
     printf '\nMiiru installed successfully!\n'
     printf '  Launcher:      %s\n' "$BIN_DIR/miiru"
     printf '  Server:        %s\n' "$BIN_DIR/miiru-server"

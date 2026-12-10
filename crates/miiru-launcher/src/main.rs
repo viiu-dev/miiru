@@ -257,6 +257,29 @@ async fn main() -> Result<()> {
         server::open_in_browser(&paths.url, token);
     }
 
+    // Periodically notify desktop users when a new Miiru commit or release is pushed to GitHub.
+    {
+        let update_port = paths.port;
+        let update_url = paths.url.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            let mut last_notified_ref = String::new();
+            loop {
+                if let Some((ref_id, summary)) = poll_local_update_status(update_port).await
+                    && ref_id != last_notified_ref
+                {
+                    last_notified_ref = ref_id;
+                    notify::send(
+                        "Miiru update available",
+                        &format!("{summary} Open {update_url} to update."),
+                    )
+                    .await;
+                }
+                tokio::time::sleep(Duration::from_secs(60 * 60)).await;
+            }
+        });
+    }
+
     let mut tray_active = tray_handle.is_some();
     let mut exit_result: Result<()> = Ok(());
 
@@ -397,6 +420,57 @@ async fn main() -> Result<()> {
     managed_server.stop_gracefully().await;
     drop(lock);
     exit_result
+}
+
+async fn poll_local_update_status(port: u16) -> Option<(String, String)> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    let mut stream = tokio::time::timeout(
+        Duration::from_secs(3),
+        TcpStream::connect(("127.0.0.1", port)),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let req = format!(
+        "GET /api/updates/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).await.ok()?;
+    let mut raw = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), stream.read_to_end(&mut raw))
+        .await
+        .ok()?
+        .ok()?;
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let val: serde_json::Value = serde_json::from_slice(&raw[split + 4..]).ok()?;
+    if val.get("update_available").and_then(|v| v.as_bool()) != Some(true) {
+        return None;
+    }
+    if val.get("dismissed").and_then(|v| v.as_bool()) == Some(true) {
+        return None;
+    }
+    let ref_id = val
+        .get("latest_commit")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| val.get("latest_version").and_then(|v| v.as_str()))?
+        .to_string();
+    let summary = if val.get("update_kind").and_then(|v| v.as_str()) == Some("release") {
+        let ver = val.get("latest_version").and_then(|v| v.as_str()).unwrap_or("new");
+        format!("Version v{ver} is now on GitHub.")
+    } else {
+        let short = val
+            .get("latest_commit_short")
+            .and_then(|v| v.as_str())
+            .unwrap_or("new");
+        let msg = val
+            .get("latest_commit_message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("New commits pushed to GitHub.");
+        format!("New commit ({short}): {msg}.")
+    };
+    Some((ref_id, summary))
 }
 
 #[cfg(test)]

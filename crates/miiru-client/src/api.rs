@@ -1047,3 +1047,40 @@ pub async fn create_manual_entry(
         .map_err(|error| format!("Network error: {error}"))?;
     parse_json_response(response).await
 }
+
+pub async fn fetch_update_status() -> Result<miiru_shared::UpdateStatus, String> {
+    let response = Request::get("/api/updates/status")
+        .send()
+        .await
+        .map_err(|error| format!("Network error: {error}"))?;
+    parse_json_response(response).await
+}
+
+pub async fn check_updates_now() -> Result<miiru_shared::UpdateStatus, String> {
+    let response = Request::post("/api/updates/check")
+        .send()
+        .await
+        .map_err(|error| format!("Network error: {error}"))?;
+    parse_json_response(response).await
+}
+
+pub async fn install_update() -> Result<miiru_shared::UpdateStatus, String> {
+    let response = Request::post("/api/updates/install")
+        .send()
+        .await
+        .map_err(|error| format!("Network error: {error}"))?;
+    parse_json_response(response).await
+}
+
+pub async fn dismiss_update(update_ref: &str) -> Result<miiru_shared::UpdateStatus, String> {
+    let req = miiru_shared::DismissUpdateRequest {
+        update_ref: update_ref.to_string(),
+    };
+    let response = Request::post("/api/updates/dismiss")
+        .json(&req)
+        .map_err(|error| format!("Serialize error: {error}"))?
+        .send()
+        .await
+        .map_err(|error| format!("Network error: {error}"))?;
+    parse_json_response(response).await
+}

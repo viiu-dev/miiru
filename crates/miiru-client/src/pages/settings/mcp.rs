@@ -187,6 +187,13 @@ pub(super) fn McpSettingsPanel(
                                     </Button>
                                 </div>
                                 <pre class="grammar-formation" style="margin: 0;"><code>{move || snippet.get()}</code></pre>
+                                <span class="miiru-muted-note">
+                                    "In Read & Write mode, MCP clients can also import grammar directly from books, markdown notes, or external lists using "
+                                    <code>"import_grammar"</code>
+                                    " and "
+                                    <code>"import_grammar_book_text"</code>
+                                    "."
+                                </span>
                             </div>
                         </div>
                     </Show>

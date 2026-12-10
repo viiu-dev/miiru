@@ -605,7 +605,13 @@ pub fn merge_study_sync(local: &StudySyncPayload, remote: &StudySyncPayload) -> 
             .grammar
             .last_synced_shinchoku_pct
             .or(remote.grammar.last_synced_shinchoku_pct),
+        custom_points: local.grammar.custom_points.clone(),
     };
+    for r_pt in &remote.grammar.custom_points {
+        if !grammar.custom_points.iter().any(|l| l.id == r_pt.id) {
+            grammar.custom_points.push(r_pt.clone());
+        }
+    }
     for (id, r_state) in &remote.grammar.points {
         grammar
             .points

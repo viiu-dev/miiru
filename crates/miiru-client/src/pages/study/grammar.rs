@@ -209,6 +209,16 @@ pub(super) fn GrammarTrainer(
     let sync = expect_context::<StudySync>();
     let catalog = RwSignal::new(None::<Arc<GrammarCatalog>>);
     let saved = RwSignal::new(SavedGrammarTrainer::default());
+    let effective_catalog = Memo::new(move |_| {
+        let base = catalog.get()?;
+        let custom = saved.with(|s| s.trainer.custom_points.clone());
+        if custom.is_empty() {
+            return Some(base);
+        }
+        let mut merged = (*base).clone();
+        merged.grammar_points.extend(custom);
+        Some(Arc::new(merged))
+    });
     let loaded = RwSignal::new(false);
     let dirty = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
@@ -407,7 +417,7 @@ pub(super) fn GrammarTrainer(
     });
 
     let mark_level_known = Callback::new(move |level: GrammarLevel| {
-        let Some(cat) = catalog.get_untracked() else {
+        let Some(cat) = effective_catalog.get_untracked() else {
             return;
         };
         saved.update(|s| {
@@ -530,7 +540,7 @@ pub(super) fn GrammarTrainer(
 
             <Show when=move || loaded.get()>
                 {move || {
-                    let Some(cat) = catalog.get() else {
+                    let Some(cat) = effective_catalog.get() else {
                         return ().into_any();
                     };
                     let cat_list = cat.clone();

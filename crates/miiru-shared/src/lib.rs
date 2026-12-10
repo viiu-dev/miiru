@@ -305,6 +305,10 @@ pub struct GeneralPreferences {
     pub ankiconnect_url: String,
     pub mining_audio_padding_ms: u64,
     pub mining_screenshot_format: String,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dismissed_update_ref: Option<String>,
 }
 
 impl Default for GeneralPreferences {
@@ -337,8 +341,51 @@ impl Default for GeneralPreferences {
             ankiconnect_url: "http://127.0.0.1:8765".to_string(),
             mining_audio_padding_ms: 250,
             mining_screenshot_format: "webp".to_string(),
+            auto_check_updates: true,
+            dismissed_update_ref: None,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateState {
+    #[default]
+    Idle,
+    Checking,
+    Updating,
+    RestartRequired,
+    Error,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateStatus {
+    pub current_version: String,
+    pub current_commit: String,
+    pub current_commit_short: String,
+    pub repo: String,
+    pub branch: String,
+    pub is_installed_client: bool,
+    pub can_auto_update: bool,
+    pub update_available: bool,
+    pub update_kind: Option<String>,
+    pub latest_version: Option<String>,
+    pub latest_commit: Option<String>,
+    pub latest_commit_short: Option<String>,
+    pub latest_commit_message: Option<String>,
+    pub latest_commit_date: Option<String>,
+    pub release_url: Option<String>,
+    pub compare_url: Option<String>,
+    pub state: UpdateState,
+    pub dismissed: bool,
+    pub last_checked_at: Option<String>,
+    pub last_error: Option<String>,
+    pub progress_message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DismissUpdateRequest {
+    pub update_ref: String,
 }
 
 fn default_watch_together_display_name() -> String {
@@ -577,6 +624,8 @@ pub struct UiPreferences {
     pub show_episode_difficulty: bool,
     #[serde(default)]
     pub welcome_completed: bool,
+    #[serde(default)]
+    pub snow_effect: bool,
 }
 
 impl Default for UiPreferences {
@@ -588,6 +637,7 @@ impl Default for UiPreferences {
             font_scale: UiFontScale::Default,
             show_episode_difficulty: true,
             welcome_completed: false,
+            snow_effect: false,
         }
     }
 }
