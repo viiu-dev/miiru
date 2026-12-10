@@ -28,6 +28,8 @@ fn main() {
     let client_dir = workspace_root.join("crates/miiru-client");
     let shared_dir = workspace_root.join("crates/miiru-shared");
 
+    emit_git_build_metadata(&workspace_root);
+
     println!(
         "cargo:rerun-if-changed={}",
         client_dir.join("Cargo.toml").display()
@@ -91,4 +93,52 @@ fn main() {
         .out_name("miiru_client")
         .generate(&pkg_out)
         .expect("run wasm-bindgen");
+}
+
+fn git_stdout(workspace_root: &Path, args: &[&str]) -> Option<String> {
+    let out = Command::new("git")
+        .current_dir(workspace_root)
+        .args(args)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(out.stdout).ok()?.trim().to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+fn parse_github_repo_slug(remote: &str) -> Option<String> {
+    let trimmed = remote.trim().trim_end_matches(".git");
+    if let Some(rest) = trimmed.strip_prefix("https://github.com/") {
+        return Some(rest.to_string());
+    }
+    if let Some(rest) = trimmed.strip_prefix("http://github.com/") {
+        return Some(rest.to_string());
+    }
+    if let Some(rest) = trimmed.strip_prefix("git@github.com:") {
+        return Some(rest.to_string());
+    }
+    if let Some(rest) = trimmed.strip_prefix("ssh://git@github.com/") {
+        return Some(rest.to_string());
+    }
+    None
+}
+
+fn emit_git_build_metadata(workspace_root: &Path) {
+    let git_head = workspace_root.join(".git/HEAD");
+    if git_head.exists() {
+        println!("cargo:rerun-if-changed={}", git_head.display());
+    }
+    let commit = git_stdout(workspace_root, &["rev-parse", "HEAD"]).unwrap_or_default();
+    let branch = git_stdout(workspace_root, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .filter(|b| b != "HEAD")
+        .unwrap_or_else(|| "main".to_string());
+    let repo = git_stdout(workspace_root, &["remote", "get-url", "origin"])
+        .and_then(|url| parse_github_repo_slug(&url))
+        .unwrap_or_else(|| "viiu-dev/miiru".to_string());
+
+    println!("cargo:rustc-env=MIIRU_BUILD_COMMIT={commit}");
+    println!("cargo:rustc-env=MIIRU_BUILD_BRANCH={branch}");
+    println!("cargo:rustc-env=MIIRU_BUILD_REPO={repo}");
 }

@@ -74,6 +74,29 @@ pub fn find_point(id: &str) -> Option<&'static GrammarPoint> {
     catalog().grammar_points.iter().find(|p| p.id == id)
 }
 
+pub fn find_point_with_trainer(
+    id: &str,
+    trainer: &miiru_shared::grammar::GrammarTrainerState,
+) -> Option<GrammarPoint> {
+    find_point(id)
+        .cloned()
+        .or_else(|| trainer.custom_points.iter().find(|p| p.id == id).cloned())
+}
+
+pub fn match_catalog_point_by_pattern(pattern: &str) -> Option<&'static GrammarPoint> {
+    let target = miiru_shared::grammar::normalize_grammar_pattern(pattern);
+    if target.is_empty() {
+        return None;
+    }
+    catalog().grammar_points.iter().find(|pt| {
+        miiru_shared::grammar::normalize_grammar_pattern(&pt.pattern) == target
+            || pt
+                .match_patterns
+                .iter()
+                .any(|m| miiru_shared::grammar::normalize_grammar_pattern(m) == target)
+    })
+}
+
 pub fn progress_summary(db: &Database) -> Result<GrammarProgressSummary> {
     let saved = db.get_grammar_trainer()?;
     Ok(compute_progress_summary(catalog(), &saved.trainer))
@@ -88,6 +111,7 @@ pub fn learning_matchers(db: &Database) -> Result<Vec<LearningMatcherItem>> {
     let items = catalog()
         .grammar_points
         .iter()
+        .chain(saved.trainer.custom_points.iter())
         .filter(|pt| learning.contains(&pt.id))
         .map(|pt| LearningMatcherItem {
             id: pt.id.clone(),

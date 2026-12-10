@@ -1,5 +1,5 @@
 use aikyatchi::{
-    Button, ButtonVariant, EmptyState, NavItem, NavList, Notice, Section,
+    Button, ButtonSize, ButtonVariant, EmptyState, NavItem, NavList, Notice, Section,
     ThemeId as AkThemeId, ThemeScope, Tone,
 };
 use leptos::prelude::*;
@@ -15,6 +15,7 @@ pub mod binds;
 pub mod icons;
 pub mod pages;
 pub mod pitch;
+pub mod snow;
 
 use icons::{IconFolder, IconPlay, IconSearch, IconSettings, IconSliders};
 use pages::{
@@ -523,6 +524,33 @@ fn App() -> impl IntoView {
 
     let study_sync = StudySync::new();
     provide_context(study_sync);
+    let update_status = RwSignal::new(Option::<miiru_shared::UpdateStatus>::None);
+    let update_action_busy = RwSignal::new(false);
+    provide_context(update_status);
+
+    // Fetch GitHub update status shortly after boot and poll while updating or periodically.
+    Effect::new(move |_| {
+        leptos::task::spawn_local(async move {
+            if let Ok(st) = api::fetch_update_status().await {
+                update_status.try_set(Some(st));
+            }
+            loop {
+                let polling_fast = update_status
+                    .try_get_untracked()
+                    .flatten()
+                    .is_some_and(|s| s.state == miiru_shared::UpdateState::Updating);
+                let wait_ms = if polling_fast { 2_500 } else { 5 * 60 * 1000 };
+                gloo_timers::future::TimeoutFuture::new(wait_ms).await;
+                if update_status.is_disposed() {
+                    break;
+                }
+                if let Ok(st) = api::fetch_update_status().await {
+                    update_status.try_set(Some(st));
+                }
+            }
+        });
+    });
+
     let study_open = Signal::derive(move || route.get() == ActiveRoute::Study);
     let study_visited = Memo::new(move |previous: Option<&bool>| {
         study_open.get() || previous.copied().unwrap_or(false)
@@ -538,7 +566,13 @@ fn App() -> impl IntoView {
                 class:is-compact=move || settings.with(|s| s.ui.density == UiDensity::Compact)
                 class:is-player-stage=move || is_player_stage.get()
                 class:is-airplane-stage=move || is_airplane_stage.get()
+                class:is-snow-enabled=move || settings.with(|s| s.ui.snow_effect)
             >
+                <snow::SnowOverlay
+                    enabled=Signal::derive(move || {
+                        settings.with(|s| s.ui.snow_effect) && !is_airplane_stage.get()
+                    })
+                />
                 <header class="miiru-topbar">
                     <div class="miiru-topbar-inner">
                         <a
@@ -599,6 +633,122 @@ fn App() -> impl IntoView {
                             {move || source_error.get().unwrap_or_default()}
                         </Notice>
                     </Show>
+
+                    {move || {
+                        let st = update_status.get()?;
+                        let show_popup = (st.update_available && !st.dismissed)
+                            || matches!(
+                                st.state,
+                                miiru_shared::UpdateState::Updating
+                                    | miiru_shared::UpdateState::RestartRequired
+                            );
+                        if !show_popup {
+                            return None;
+                        }
+                        let is_updating = st.state == miiru_shared::UpdateState::Updating;
+                        let is_restart = st.state == miiru_shared::UpdateState::RestartRequired;
+                        let title = if is_restart {
+                            "Miiru update installed".to_string()
+                        } else if is_updating {
+                            "Updating Miiru…".to_string()
+                        } else if st.update_kind.as_deref() == Some("release") {
+                            format!(
+                                "New Miiru version v{} is available on GitHub",
+                                st.latest_version.as_deref().unwrap_or("latest")
+                            )
+                        } else {
+                            format!(
+                                "New commit pushed to GitHub ({})",
+                                st.latest_commit_short.as_deref().unwrap_or("new")
+                            )
+                        };
+                        let detail = if is_updating || is_restart {
+                            st.progress_message.clone().unwrap_or_default()
+                        } else {
+                            st.latest_commit_message.clone().unwrap_or_else(|| {
+                                format!("Updates available on {}/{}", st.repo, st.branch)
+                            })
+                        };
+                        let compare_url = st.compare_url.clone();
+                        let can_auto = st.can_auto_update && !is_updating && !is_restart;
+                        let dismiss_ref = st
+                            .latest_commit
+                            .clone()
+                            .or_else(|| st.latest_version.clone())
+                            .unwrap_or_default();
+                        let tone = if is_restart { Tone::Success } else { Tone::Info };
+                        Some(view! {
+                            <div class="miiru-update-popup" role="status" aria-live="polite">
+                                <Notice tone=tone>
+                                    <div class="miiru-update-popup-inner">
+                                        <div class="miiru-update-popup-copy">
+                                            <strong>{title}</strong>
+                                            {(!detail.is_empty()).then(|| view! {
+                                                <span class="miiru-muted-note">{detail}</span>
+                                            })}
+                                        </div>
+                                        <div class="ak-cluster miiru-update-popup-actions">
+                                            {can_auto.then(|| view! {
+                                                <Button
+                                                    variant=ButtonVariant::Primary
+                                                    size=ButtonSize::Small
+                                                    disabled=Signal::derive(move || update_action_busy.get())
+                                                    on_press=Callback::new(move |_| {
+                                                        update_action_busy.set(true);
+                                                        leptos::task::spawn_local(async move {
+                                                            if let Ok(next) = api::install_update().await {
+                                                                update_status.try_set(Some(next));
+                                                            }
+                                                            update_action_busy.try_set(false);
+                                                        });
+                                                    })
+                                                >
+                                                    "Update Now"
+                                                </Button>
+                                            })}
+                                            {compare_url.map(|href| view! {
+                                                <a
+                                                    href=href
+                                                    target="_blank"
+                                                    rel="noopener noreferrer"
+                                                    class="ak-button ak-button-ghost ak-button-sm"
+                                                >
+                                                    "View on GitHub"
+                                                </a>
+                                            })}
+                                            {(!is_updating).then(|| {
+                                                let dref = dismiss_ref.clone();
+                                                view! {
+                                                    <Button
+                                                        variant=ButtonVariant::Ghost
+                                                        size=ButtonSize::Small
+                                                        on_press=Callback::new(move |_| {
+                                                            let r = dref.clone();
+                                                            update_status.update(|slot| {
+                                                                if let Some(s) = slot.as_mut() {
+                                                                    s.dismissed = true;
+                                                                    if s.state == miiru_shared::UpdateState::RestartRequired {
+                                                                        s.state = miiru_shared::UpdateState::Idle;
+                                                                    }
+                                                                }
+                                                            });
+                                                            if !r.is_empty() {
+                                                                leptos::task::spawn_local(async move {
+                                                                    let _ = api::dismiss_update(&r).await;
+                                                                });
+                                                            }
+                                                        })
+                                                    >
+                                                        "Dismiss"
+                                                    </Button>
+                                                }
+                                            })}
+                                        </div>
+                                    </div>
+                                </Notice>
+                            </div>
+                        })
+                    }}
 
                     <div style:display=move || {
                         if matches!(route.get(), ActiveRoute::Search | ActiveRoute::Library) {

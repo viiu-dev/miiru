@@ -475,6 +475,14 @@ pub fn SettingsPage(
                                     settings.update(|s| s.theme = crate::from_ak_theme(ak));
                                 })
                             />
+                            <Divider />
+                            <Checkbox
+                                label="Snow effect (falling snowflakes and snow caps on panel borders)"
+                                checked=Signal::derive(move || settings.with(|s| s.ui.snow_effect))
+                                on_change=Callback::new(move |checked| {
+                                    settings.update(|s| s.ui.snow_effect = checked);
+                                })
+                            />
                         </Section>
                     </Show>
 
@@ -1605,6 +1613,86 @@ pub fn SettingsPage(
                                             checked=Signal::derive(move || settings.get().general.auto_pause_at_cue_end)
                                             on_change=Callback::new(move |c| settings.update(|s| s.general.auto_pause_at_cue_end = c))
                                         />
+                                    </aikyatchi::PreferenceGroup>
+                                    <aikyatchi::PreferenceGroup label="Updates">
+                                        <Checkbox
+                                            label="Check GitHub for new commits and versions"
+                                            checked=Signal::derive(move || settings.get().general.auto_check_updates)
+                                            on_change=Callback::new(move |c| settings.update(|s| s.general.auto_check_updates = c))
+                                        />
+                                        {move || {
+                                            let upd = use_context::<RwSignal<Option<miiru_shared::UpdateStatus>>>();
+                                            let checking = RwSignal::new(false);
+                                            let st = upd.and_then(|s| s.get());
+                                            let status_line = match st.as_ref() {
+                                                Some(s) if s.state == miiru_shared::UpdateState::Updating => {
+                                                    s.progress_message.clone().unwrap_or_else(|| "Updating…".to_string())
+                                                }
+                                                Some(s) if s.state == miiru_shared::UpdateState::RestartRequired => {
+                                                    "Update installed. Restart Miiru to apply.".to_string()
+                                                }
+                                                Some(s) if s.update_available => {
+                                                    format!(
+                                                        "Update available ({}) — running v{} ({})",
+                                                        s.latest_commit_short.as_deref().or(s.latest_version.as_deref()).unwrap_or("new"),
+                                                        s.current_version,
+                                                        if s.current_commit_short.is_empty() { "dev" } else { &s.current_commit_short }
+                                                    )
+                                                }
+                                                Some(s) if s.last_error.is_some() => {
+                                                    s.last_error.clone().unwrap_or_default()
+                                                }
+                                                Some(s) => format!(
+                                                    "Up to date · v{} ({})",
+                                                    s.current_version,
+                                                    if s.current_commit_short.is_empty() { "dev" } else { &s.current_commit_short }
+                                                ),
+                                                None => "Check GitHub for the latest Miiru version.".to_string(),
+                                            };
+                                            let can_install = st.as_ref().is_some_and(|s| s.update_available && s.can_auto_update && s.state != miiru_shared::UpdateState::Updating);
+                                            view! {
+                                                <div class="ak-stack" style="gap: 6px;">
+                                                    <span class="miiru-muted-note">{status_line}</span>
+                                                    <div class="ak-cluster">
+                                                        <Button
+                                                            variant=ButtonVariant::Secondary
+                                                            size=ButtonSize::Small
+                                                            disabled=Signal::derive(move || checking.get())
+                                                            on_press=Callback::new(move |_| {
+                                                                checking.set(true);
+                                                                leptos::task::spawn_local(async move {
+                                                                    if let Ok(next) = api::check_updates_now().await
+                                                                        && let Some(sig) = upd
+                                                                    {
+                                                                        sig.try_set(Some(next));
+                                                                    }
+                                                                    checking.try_set(false);
+                                                                });
+                                                            })
+                                                        >
+                                                            {move || if checking.get() { "Checking…" } else { "Check Now" }}
+                                                        </Button>
+                                                        {can_install.then(|| view! {
+                                                            <Button
+                                                                variant=ButtonVariant::Primary
+                                                                size=ButtonSize::Small
+                                                                on_press=Callback::new(move |_| {
+                                                                    leptos::task::spawn_local(async move {
+                                                                        if let Ok(next) = api::install_update().await
+                                                                            && let Some(sig) = upd
+                                                                        {
+                                                                            sig.try_set(Some(next));
+                                                                        }
+                                                                    });
+                                                                })
+                                                            >
+                                                                "Install Update"
+                                                            </Button>
+                                                        })}
+                                                    </div>
+                                                </div>
+                                            }
+                                        }}
                                     </aikyatchi::PreferenceGroup>
                                 </aikyatchi::PanelGrid>
 
