@@ -88,11 +88,17 @@ fn suggest_anime_search_query(raw: &str) -> String {
     raw.trim().to_string()
 }
 
+#[wasm_bindgen::prelude::wasm_bindgen(module = "/src/pages/player/frame_hold.js")]
+extern "C" {
+    #[wasm_bindgen::prelude::wasm_bindgen(js_name = bindFrameHold)]
+    fn bind_frame_hold(video: &web_sys::HtmlVideoElement, canvas: &web_sys::HtmlCanvasElement) -> js_sys::Function;
+}
+
 fn short_episode_label(name: &str, len_bytes: u64) -> String {
     let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
     let size = format_bytes(len_bytes);
-    if let Some(ep) = parse_episode_number(base) {
-        format!("Ep {ep:02} · {base} ({size})")
+    if let Some(ep) = miiru_shared::episode::EpisodeLabel::from_file(name, "", None) {
+        format!("{ep} · {base} ({size})")
     } else {
         format!("{base} ({size})")
     }
@@ -492,7 +498,7 @@ pub fn PlayerPage(
     let loop_cue = RwSignal::new(Option::<SubtitleCue>::None);
     let auto_ff_rate = RwSignal::new(Option::<f64>::None);
     let autopause_state = RwSignal::new(AutoPauseCueState::default());
-    let switching_episode = Arc::new(AtomicBool::new(false));
+    let episode_switch = StoredValue::new((0_u64, false));
     let dismissed_op_skip = RwSignal::new(false);
     let dismissed_ed_skip = RwSignal::new(false);
     let download_open = RwSignal::new(false);
@@ -841,72 +847,17 @@ pub fn PlayerPage(
     let stall_polls = StoredValue::new(0_u32);
     let auto_error_retries = StoredValue::new(0_u32);
     let needs_reconnect_on_play = StoredValue::new(false);
-    let paused_since_ms = StoredValue::new(Option::<f64>::None);
     let pause_hold_canvas_ref = NodeRef::<html::Canvas>::new();
-    let pause_hold_visible = RwSignal::new(false);
-    let pause_hold_has_frame = StoredValue::new(false);
-    let pause_hold_seq = StoredValue::new(0_u64);
-    let pause_hold_time = StoredValue::new(Option::<f64>::None);
-
-    let capture_pause_frame = move || {
-        let Some(Some(v)) = video_ref.try_get_untracked() else {
-            return;
-        };
-        let Some(Some(canvas)) = pause_hold_canvas_ref.try_get_untracked() else {
-            return;
-        };
-        if v.ready_state() < 2 {
-            return;
+    Effect::new(move |_| {
+        if let (Some(video), Some(canvas)) = (video_ref.get(), pause_hold_canvas_ref.get()) {
+            let cleanup = StoredValue::new_local(bind_frame_hold(&video, &canvas));
+            on_cleanup(move || {
+                cleanup.try_with_value(|dispose| {
+                    let _ = dispose.call0(&wasm_bindgen::JsValue::NULL);
+                });
+            });
         }
-        let vw = v.video_width();
-        let vh = v.video_height();
-        if vw == 0 || vh == 0 {
-            return;
-        }
-        let scale = if vw > 1280 { 1280.0 / f64::from(vw) } else { 1.0 };
-        let cw = ((f64::from(vw) * scale).round() as u32).max(2);
-        let ch = ((f64::from(vh) * scale).round() as u32).max(2);
-        if canvas.width() != cw {
-            canvas.set_width(cw);
-        }
-        if canvas.height() != ch {
-            canvas.set_height(ch);
-        }
-        if let Ok(Some(ctx_obj)) = canvas.get_context("2d")
-            && let Ok(ctx) = ctx_obj.dyn_into::<web_sys::CanvasRenderingContext2d>()
-            && ctx
-                .draw_image_with_html_video_element_and_dw_and_dh(
-                    &v,
-                    0.0,
-                    0.0,
-                    f64::from(cw),
-                    f64::from(ch),
-                )
-                .is_ok()
-        {
-            pause_hold_has_frame.set_value(true);
-            pause_hold_time.set_value(Some(v.current_time()));
-        }
-    };
-
-    let arm_pause_hold = move || {
-        if !pause_hold_has_frame.get_value() {
-            return;
-        }
-        let seq = pause_hold_seq
-            .try_update_value(|n| {
-                *n = n.wrapping_add(1);
-                *n
-            })
-            .unwrap_or(1);
-        pause_hold_visible.try_set(true);
-        leptos::task::spawn_local(async move {
-            TimeoutFuture::new(450).await;
-            if pause_hold_seq.try_get_value() == Some(seq) {
-                pause_hold_visible.try_set(false);
-            }
-        });
-    };
+    });
 
     let stream_url = Memo::new(move |_| {
         let nonce = stream_reconnect_nonce.get();
@@ -938,9 +889,6 @@ pub fn PlayerPage(
             .or_else(|| current_time.try_get_untracked().filter(|t| *t > 0.5));
         if let Some(t) = cur_time {
             pending_seek.try_set(Some(t));
-        }
-        if resume_playback {
-            arm_pause_hold();
         }
         should_autoplay.try_set(resume_playback);
         video_error.try_set(None);
@@ -1020,6 +968,11 @@ pub fn PlayerPage(
             .unwrap_or_else(|| "video".to_string())
     });
 
+    let active_season = Memo::new(move |_| {
+        active_file_name.with(|name| parse_season_number(name))
+            .or_else(|| stream_info.with(|info| parse_season_number(&info.as_ref()?.name)))
+    });
+
     let telemetry_resource = Memo::new(move |_| {
         let file_id = selected_file_id.get();
         let file_name = active_file_name.get();
@@ -1058,8 +1011,7 @@ pub fn PlayerPage(
             anime_key: normalize_anime_group_key(&stream.name),
             anime_title: miiru_shared::clean_anime_title(&stream.name),
             episode: miiru_shared::parse_episode_number(&active_file_name.get()),
-            season: miiru_shared::parse_season_number(&active_file_name.get())
-                .or_else(|| miiru_shared::parse_season_number(&stream.name)),
+            season: active_season.get(),
         })
     });
     let episode_observation = RwSignal::new(None);
@@ -1453,6 +1405,11 @@ pub fn PlayerPage(
         Some(format!("{:032x}", u128::from_be_bytes(bytes)))
     });
     let send_heartbeat_now = move || {
+        if !matches!(episode_switch.try_get_value(), Some((_, false)))
+            || pending_seek.try_get_untracked().flatten().is_some()
+        {
+            return;
+        }
         sync_launch_snapshot();
         let Some(fid) = selected_file_id.try_get_untracked() else {
             return;
@@ -1605,7 +1562,7 @@ pub fn PlayerPage(
                 .map(|f| f.name.clone())
                 .unwrap_or_else(|| info.name.clone());
             let target_ep = parse_episode_number(&fname);
-            let target_season = parse_season_number(&fname);
+            let target_season = active_season.get_untracked();
             let search_queries = suggest_anime_search_queries(&info.name, Some(&fname));
             let context_name = format!("{} {}", info.name, fname);
             let video_dur_sec = duration.try_get_untracked().unwrap_or(0.0);
@@ -1707,7 +1664,7 @@ pub fn PlayerPage(
                 .map(|f| f.name.clone())
                 .unwrap_or_else(|| info.name.clone());
             let target_ep = parse_episode_number(&fname);
-            let target_season = parse_season_number(&fname);
+            let target_season = active_season.get_untracked();
             let search_queries = suggest_anime_search_queries(&info.name, Some(&fname));
             let context_name = format!("{} {}", info.name, fname);
             let bad_id = track.id;
@@ -2315,7 +2272,6 @@ pub fn PlayerPage(
         let anki_baseline_bg = anki_baseline.clone();
         let enqueued_auto_notes_bg = enqueued_auto_notes.clone();
         let recent_cues_bg = recent_cues.clone();
-        let switching_ep_bg = switching_episode.clone();
         let anki_backoff_until_ms = Arc::new(AtomicU64::new(0));
         let anki_fail_streak = Arc::new(AtomicU64::new(0));
         leptos::task::spawn_local(async move {
@@ -2980,9 +2936,7 @@ pub fn PlayerPage(
                             }
                             is_playing.try_set(!v.paused());
                         }
-                        if !switching_ep_bg.load(Ordering::Relaxed) {
-                            send_heartbeat_now();
-                        }
+                        send_heartbeat_now();
                     }
                 }
             }
@@ -3012,12 +2966,6 @@ pub fn PlayerPage(
                     last_wt_sync_ms.try_set(0);
                     send_heartbeat_now();
                     return;
-                }
-                let long_pause = paused_since_ms
-                    .get_value()
-                    .is_some_and(|since| js_sys::Date::now() - since >= 15_000.0);
-                if long_pause || v.ready_state() < 3 {
-                    arm_pause_hold();
                 }
                 let _ = v.play();
                 is_playing.try_set(true);
@@ -3259,7 +3207,6 @@ pub fn PlayerPage(
     let switch_ep_cb = {
         let last_auto_fetched_fid = last_auto_fetched_fid.clone();
         let recent_cues = recent_cues.clone();
-        let switching_episode = switching_episode.clone();
         Callback::new(move |(fid, explicit_seek): (usize, Option<f64>)| {
             if selected_file_id.try_get_untracked() == Some(fid) {
                 if let Some(sec) = explicit_seek {
@@ -3269,7 +3216,8 @@ pub fn PlayerPage(
                 return;
             }
             send_heartbeat_now();
-            switching_episode.store(true, Ordering::Relaxed);
+            let generation = episode_switch.get_value().0.wrapping_add(1);
+            episode_switch.set_value((generation, true));
             let info_hash = stream_info
                 .try_get_untracked()
                 .flatten()
@@ -3314,17 +3262,16 @@ pub fn PlayerPage(
                 guard.clear();
             }
 
-            let switching_done = switching_episode.clone();
+            let is_current = move || episode_switch.try_get_value() == Some((generation, true));
             leptos::task::spawn_local(async move {
                 // Allow Leptos to apply the updated `src` attribute to `<video>` first, then nudge playback.
                 TimeoutFuture::new(40).await;
-                if video_ref.is_disposed() {
-                    switching_done.store(false, Ordering::Relaxed);
+                if !is_current() {
                     return;
                 }
                 if !info_hash.is_empty() {
                     if let Ok(Some(saved)) = api::fetch_episode_session(&info_hash, fid).await {
-                        if selected_file_id.try_get_untracked() == Some(fid) {
+                        if is_current() {
                             if explicit_seek.is_none() {
                                 let near_end = saved.duration_sec > 10.0
                                     && saved.position_sec >= (saved.duration_sec - 5.0).max(0.0);
@@ -3353,7 +3300,7 @@ pub fn PlayerPage(
                     }
                 }
                 if let Some((torrent, file)) = episode.try_get_untracked().flatten() {
-                    if file == fid
+                    if is_current() && file == fid
                         && (subtitle_track
                             .try_with_untracked(Option::is_none)
                             .unwrap_or(true)
@@ -3366,7 +3313,7 @@ pub fn PlayerPage(
                             "offline-subs",
                         )
                         .await
-                        && selected_file_id.try_get_untracked() == Some(fid)
+                        && is_current()
                     {
                         if subtitle_track
                             .try_with_untracked(Option::is_none)
@@ -3387,7 +3334,10 @@ pub fn PlayerPage(
                         }
                     }
                 }
-                switching_done.store(false, Ordering::Relaxed);
+                if !is_current() {
+                    return;
+                }
+                episode_switch.set_value((generation, false));
                 if selected_file_id.try_get_untracked() == Some(fid)
                     && should_autoplay.try_get_untracked() == Some(true)
                 {
@@ -4211,6 +4161,11 @@ pub fn PlayerPage(
                 _ => {}
             }
         }
+        out.push(PlayerSettingToggle::new(
+            "stream-info",
+            "Show stream info",
+            settings.with(|s| s.general.show_stream_info),
+        ));
         out
     });
 
@@ -4804,7 +4759,7 @@ pub fn PlayerPage(
                                                     let n = fname.clone();
                                                     let ep = jimaku_episode.get_untracked().trim().parse::<u32>().ok();
                                                     let cur_fname = active_file_name.get_untracked();
-                                                    let cur_season = parse_season_number(&cur_fname);
+                                                    let cur_season = active_season.get_untracked();
                                                     jimaku_busy.set(true);
                                                     leptos::task::spawn_local(async move {
                                                         match api::download_jimaku_subtitle_with_opts(
@@ -4846,7 +4801,7 @@ pub fn PlayerPage(
                                                     let n = fname_sec.clone();
                                                     let ep = jimaku_episode.get_untracked().trim().parse::<u32>().ok();
                                                     let cur_fname = active_file_name.get_untracked();
-                                                    let cur_season = parse_season_number(&cur_fname);
+                                                    let cur_season = active_season.get_untracked();
                                                     jimaku_busy.set(true);
                                                     leptos::task::spawn_local(async move {
                                                         match api::download_jimaku_subtitle_with_opts(
@@ -5173,22 +5128,6 @@ pub fn PlayerPage(
                 seek_to(sec);
             })
         />
-        <details class="player-stream-details">
-            <summary>"Stream details"</summary>
-            {move || stream_info.get().map(|stream| view! {
-                <div class="ak-cluster">
-                    {if stream.state_label == "Offline" {
-                        view! { <Badge tone=Tone::Success>"Offline playback"</Badge> }.into_any()
-                    } else {
-                        view! {
-                            <Badge tone=Tone::Neutral>{format!("{} peers", stream.connected_peers)}</Badge>
-                            <Badge tone=Tone::Neutral>{format!("{}/s", format_bytes(stream.download_speed_bps))}</Badge>
-                            <Badge tone=Tone::Neutral>{format!("{} buffered", format_bytes(stream.downloaded_bytes))}</Badge>
-                        }.into_any()
-                    }}
-                </div>
-            })}
-        </details>
     }.into_any()));
 
     view! {
@@ -5227,66 +5166,18 @@ pub fn PlayerPage(
                                     {move || active_file_name.get()}
                                 </div>
                             </div>
-                            <div class="player-action-group player-episode-selectors" role="group" aria-label="Episode selection">
-                                <Show when=move || video_groups.with(|groups| groups.len() > 1)>
-                                    <select
-                                        class="ak-input season-select"
-                                        aria-label="Season" title="Season"
-                                        prop:value=move || active_group_key.get()
-                                        on:change=move |ev| {
-                                            let next_key = event_target_value(&ev);
-                                            if let Some(group) = video_groups.get_untracked().into_iter().find(|g| g.key == next_key)
-                                                && let Some(first) = group.files.first()
-                                            {
-                                                switch_episode(first.file_id);
-                                            }
-                                        }
-                                    >
-                                        <For
-                                            each=move || video_groups.get()
-                                            key=|g| g.key.clone()
-                                            children=move |group| {
-                                                let label = format!("{} ({})", group.label, group.files.len());
-                                                let key = group.key;
-                                                view! {
-                                                    <option value=key.clone() prop:selected=move || active_group_key.with(|active| active == &key)>
-                                                        {label}
-                                                    </option>
-                                                }
-                                            }
-                                        />
-                                    </select>
-                                </Show>
-
-                                <Show when=move || {
-                                    active_group_files.get().len() > 1
-                                        || stream_info.get().map(|s| s.files.len() > 1).unwrap_or(false)
-                                }>
-                                    <select
-                                        class="ak-input file-select"
-                                        aria-label="Episode" title="Episode"
-                                        prop:value=move || selected_file_id.get().to_string()
-                                        on:change=move |ev| {
-                                            if let Ok(fid) = event_target_value(&ev).parse::<usize>() {
-                                                switch_episode(fid);
-                                            }
-                                        }
-                                    >
-                                        <For
-                                            each=move || active_group_files.get()
-                                            key=|f| f.file_id
-                                            children=move |file| {
-                                                let label = short_episode_label(&file.name, file.length);
-                                                let id = file.file_id;
-                                                view! {
-                                                    <option value=id.to_string() prop:selected=move || selected_file_id.get() == id>
-                                                        {label}
-                                                    </option>
-                                                }
-                                            }
-                                        />
-                                    </select>
-                                </Show>
+                            <div class="player-action-group player-stream-info" hidden=move || !settings.with(|s| s.general.show_stream_info) role="group" aria-label="Stream details">
+                                {move || stream_info.with(|info| info.as_ref().map(|stream| {
+                                    if stream.state_label == "Offline" {
+                                        view! { <Badge tone=Tone::Success>"Offline playback"</Badge> }.into_any()
+                                    } else {
+                                        view! {
+                                            <Badge tone=Tone::Neutral>{format!("{} peers", stream.connected_peers)}</Badge>
+                                            <Badge tone=Tone::Neutral>{format!("{}/s", format_bytes(stream.download_speed_bps))}</Badge>
+                                            <Badge tone=Tone::Neutral>{format!("{} buffered", format_bytes(stream.downloaded_bytes))}</Badge>
+                                        }.into_any()
+                                    }
+                                }))}
                             </div>
                         </header>
                 <PlayerLayout
@@ -5728,7 +5619,7 @@ pub fn PlayerPage(
                                         }}
                                         <PlayerControlSeparator />
                                         <PlayerControlButton
-                                            label="Quick settings"
+                                            label="Player tools"
                                             class="player-quick-settings-trigger"
                                             priority=PlayerControlPriority::Primary
                                             icon=|| view! { <IconSliders size=15 /> }.into_any()
@@ -5771,6 +5662,13 @@ pub fn PlayerPage(
                                                         if settings.with_untracked(|s| s.subtitles.blur_subtitles) != checked {
                                                             toggle_blur_subtitles();
                                                         }
+                                                    }
+                                                    "stream-info" => {
+                                                        settings.update(|s| s.general.show_stream_info = checked);
+                                                        let mut updated = saved_settings.get_untracked();
+                                                        updated.general.show_stream_info = checked;
+                                                        let message = if checked { "Stream info shown" } else { "Stream info hidden" };
+                                                        persist_player_settings_cb.run((updated, message.to_string()));
                                                     }
                                                     "pitch-black-borders" => {
                                                         if settings.with_untracked(|s| s.general.pitch_black_video_borders) != checked {
@@ -5879,21 +5777,12 @@ pub fn PlayerPage(
                         on:timeupdate=move |_| {
                             if let Some(Some(v)) = video_ref.try_get_untracked() {
                                 preview::sync_buffered_ranges(&v, buffered_ranges);
-                                if pause_hold_visible.try_get_untracked() == Some(true) {
-                                    let advanced = pause_hold_time
-                                        .get_value()
-                                        .is_none_or(|t0| (v.current_time() - t0).abs() > 0.015);
-                                    if advanced && v.ready_state() >= 2 {
-                                        pause_hold_visible.try_set(false);
-                                    }
-                                }
                             }
                             observe.run(ObservationEvent::Time);
                             let _ = enforce_loop_and_silence_ff_cb.try_run(());
                         }
                         on:playing=move |_| {
                             is_buffering.try_set(false);
-                            paused_since_ms.set_value(None);
                             normalize_audio.run(());
                             observe.run(ObservationEvent::Playing);
                             record_playback.run(PlaybackEvent::Playing);
@@ -5914,12 +5803,6 @@ pub fn PlayerPage(
                             record_playback.run(PlaybackEvent::Finished);
                         }
                         on:play=move |_| {
-                            let long_pause = paused_since_ms
-                                .get_value()
-                                .is_some_and(|since| js_sys::Date::now() - since >= 15_000.0);
-                            if long_pause && pause_hold_visible.try_get_untracked() != Some(true) {
-                                arm_pause_hold();
-                            }
                             record_playback.run(PlaybackEvent::Resuming);
                             is_playing.try_set(true);
                             is_buffering.try_set(false);
@@ -5934,8 +5817,6 @@ pub fn PlayerPage(
                             is_playing.try_set(false);
                             is_buffering.try_set(false);
                             should_autoplay.try_set(false);
-                            paused_since_ms.set_value(Some(js_sys::Date::now()));
-                            capture_pause_frame();
                             controls_visible.try_set(true);
                             send_heartbeat_now();
                         }
@@ -6008,7 +5889,6 @@ pub fn PlayerPage(
                     <canvas
                         node_ref=pause_hold_canvas_ref
                         class="miiru-pause-hold-frame"
-                        class:is-visible=move || pause_hold_visible.get()
                         aria-hidden="true"
                     />
                 </MediaPlayer>
@@ -6084,6 +5964,67 @@ pub fn PlayerPage(
                                 <IconHeart size=14 filled=is_current_favourited />
                             </Button>
 
+                            </div>
+                            <div class="player-action-group player-episode-selectors" role="group" aria-label="Episode selection">
+                                <Show when=move || video_groups.with(|groups| groups.len() > 1)>
+                                    <select
+                                        class="ak-input season-select"
+                                        aria-label="Season" title="Season"
+                                        prop:value=move || active_group_key.get()
+                                        on:change=move |ev| {
+                                            let next_key = event_target_value(&ev);
+                                            if let Some(group) = video_groups.get_untracked().into_iter().find(|g| g.key == next_key)
+                                                && let Some(first) = group.files.first()
+                                            {
+                                                switch_episode(first.file_id);
+                                            }
+                                        }
+                                    >
+                                        <For
+                                            each=move || video_groups.get()
+                                            key=|g| g.key.clone()
+                                            children=move |group| {
+                                                let label = format!("{} ({})", group.label, group.files.len());
+                                                let key = group.key;
+                                                view! {
+                                                    <option value=key.clone() prop:selected=move || active_group_key.with(|active| active == &key)>
+                                                        {label}
+                                                    </option>
+                                                }
+                                            }
+                                        />
+                                    </select>
+                                </Show>
+
+                                <Show when=move || {
+                                    active_group_files.get().len() > 1
+                                        || stream_info.get().map(|s| s.files.len() > 1).unwrap_or(false)
+                                }>
+                                    <select
+                                        class="ak-input file-select"
+                                        aria-label="Episode" title="Episode"
+                                        prop:value=move || selected_file_id.get().to_string()
+                                        on:change=move |ev| {
+                                            if let Ok(fid) = event_target_value(&ev).parse::<usize>() {
+                                                switch_episode(fid);
+                                            }
+                                        }
+                                    >
+                                        <For
+                                            each=move || active_group_files.get()
+                                            key=|f| f.file_id
+                                            children=move |file| {
+                                                let label = short_episode_label(&file.name, file.length);
+                                                let id = file.file_id;
+                                                view! {
+                                                    <option value=id.to_string() prop:selected=move || selected_file_id.get() == id>
+                                                        {label}
+                                                    </option>
+                                                }
+                                            }
+                                        />
+                                    </select>
+                                </Show>
                             </div>
                             <div class="player-action-group player-session-actions" role="group" aria-label="Playback session">
                             <Show when=move || settings.with(|s| s.watch_together_configured()) || wt_room_id.get().is_some()>
@@ -6210,8 +6151,8 @@ pub fn PlayerPage(
                                 .collect::<Vec<_>>();
                             match sort_mode.as_str() {
                                 "oldest" => list.sort_by_key(|w| w.id),
-                                "episode" => list.sort_by_key(|w| {
-                                    (w.episode_number.unwrap_or(u32::MAX), w.file_id, w.timestamp_ms)
+                                "episode" => list.sort_by_cached_key(|w| {
+                                    (w.episode_label(), w.file_id, w.timestamp_ms)
                                 }),
                                 "alpha" => list.sort_by(|a, b| a.word.cmp(&b.word)),
                                 _ => list.sort_by(|a, b| b.id.cmp(&a.id)),
@@ -6305,9 +6246,7 @@ pub fn PlayerPage(
                                                             let can_jump = item_hash == cur_hash;
                                                             let seek_sec = item.timestamp_ms as f64 / 1000.0;
                                                             let ts = format_duration_sec(seek_sec);
-                                                            let ep_tag = item
-                                                                .episode_number
-                                                                .map(|ep| format!("Ep {ep}"))
+                                                            let ep_tag = item.episode_label().map(|ep| ep.to_string())
                                                                 .unwrap_or_else(|| "Episode".to_string());
                                                             view! {
                                                                 <div class="mined-word-item">
@@ -6406,8 +6345,8 @@ pub fn PlayerPage(
                                 .collect::<Vec<_>>();
                             match sort_mode.as_str() {
                                 "oldest" => list.sort_by_key(|b| b.id),
-                                "episode" => list.sort_by_key(|b| {
-                                    (b.episode_number.unwrap_or(u32::MAX), b.file_id, b.start_ms)
+                                "episode" => list.sort_by_cached_key(|b| {
+                                    (b.episode_label(), b.file_id, b.start_ms)
                                 }),
                                 _ => list.sort_by(|a, b| b.id.cmp(&a.id)),
                             }
@@ -6500,9 +6439,7 @@ pub fn PlayerPage(
                                                             let can_jump = item_hash == cur_hash;
                                                             let seek_sec = item.start_ms as f64 / 1000.0;
                                                             let ts = format_duration_sec(seek_sec);
-                                                            let ep_tag = item
-                                                                .episode_number
-                                                                .map(|ep| format!("Ep {ep}"))
+                                                            let ep_tag = item.episode_label().map(|ep| ep.to_string())
                                                                 .unwrap_or_else(|| "Episode".to_string());
                                                             let mine_req = MiningCaptureRequest {
                                                                 torrent_id: cur_tid,

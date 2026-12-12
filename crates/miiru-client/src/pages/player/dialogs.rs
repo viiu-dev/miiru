@@ -81,11 +81,11 @@ pub(super) fn PlayerQuickSettings(
                 let subtitles = subtitles.clone();
                 let statistics = statistics.clone();
                 view! {
-                    <PlayerDialog title="Quick settings" on_close=on_close open=open>
+                    <PlayerDialog title="Player tools" on_close=on_close open=open>
                         <div class="ak-stack">
                             <SegmentedPicker
                                 name="player-quick-settings"
-                                label="Quick settings section"
+                                label="Player tools section"
                                 size=ButtonSize::Small
                                 items=vec![
                                     PickerItem::new("subtitles", "Subtitles"),

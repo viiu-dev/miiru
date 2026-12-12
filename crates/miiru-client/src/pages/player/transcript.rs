@@ -608,7 +608,7 @@ pub fn Transcript(
                     }
                 }>
                 <Show when=move || count.get() == 0>
-                    <div class="ak-player-sidebar-empty">"Open Quick settings to load a subtitle track."</div>
+                    <div class="ak-player-sidebar-empty">"Open Player tools to load a subtitle track."</div>
                 </Show>
                 <div class="miiru-transcript-canvas" role="list"
                     style:height=move || format!("{}px", count.get() * ROW_HEIGHT)>

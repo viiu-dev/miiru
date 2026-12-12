@@ -11,7 +11,7 @@ use miiru_shared::{
     JoinWatchTogetherRoomRequest, MinedWordRecord, StartStreamRequest, TorrentSearchResult,
     UpsertFavouriteRequest, WatchSessionRecord, clean_anime_title,
     episode::{EpisodeRelease, EpisodeSubtitles, OfflineEpisode},
-    format_bytes, normalize_anime_group_key, parse_episode_number,
+    format_bytes, normalize_anime_group_key, episode::EpisodeLabel,
     subtitles::SubtitleTrack,
 };
 use wasm_bindgen::JsCast;
@@ -604,8 +604,8 @@ pub fn HomePage(
                                 } else {
                                     0.0
                                 };
-                                let ep_label = parse_episode_number(&room.file_name)
-                                    .map(|ep| format!("Episode {ep}"))
+                                let ep_label = EpisodeLabel::from_file(&room.file_name, &room.torrent_title, None)
+                                    .map(|ep| ep.to_string())
                                     .unwrap_or_else(|| "Episode".to_string());
                                 let room_pos = format_duration_sec(room.position_sec);
                                 let room_dur = if room.duration_sec > 0.0 {
@@ -727,8 +727,8 @@ pub fn HomePage(
                                 let is_fav = Signal::derive(move || {
                                     favourite_keys.with(|keys| keys.contains(&fav_key))
                                 });
-                                let ep_label = parse_episode_number(&s.file_name)
-                                    .map(|ep| format!("Episode {ep}"))
+                                let ep_label = EpisodeLabel::from_file(&s.file_name, &s.torrent_title, None)
+                                    .map(|ep| ep.to_string())
                                     .unwrap_or_else(|| "Recent episode".to_string());
                                 let status_label = if s.is_playing { "Playing" } else { "Paused" };
                                 let readiness_key = (s.info_hash.clone(), s.file_id);
@@ -1412,8 +1412,8 @@ pub fn HomePage(
                                                     <span class="miiru-media-sub">
                                                         {move || {
                                                             if let Some(s) = matched_session.get() {
-                                                                parse_episode_number(&s.file_name)
-                                                                    .map(|ep| format!("Ep {ep} · {}", format_duration_sec(s.position_sec)))
+                                                                EpisodeLabel::from_file(&s.file_name, &s.torrent_title, None)
+                                                                    .map(|ep| format!("{ep} · {}", format_duration_sec(s.position_sec)))
                                                                     .unwrap_or_else(|| "Ready to resume".to_string())
                                                             } else {
                                                                 "Saved for later".to_string()
@@ -1556,13 +1556,13 @@ pub fn HomePage(
                         let mut eps = BTreeSet::new();
                         if show_bookmarks_tab.get() {
                             for b in all_bookmarks_for_title.get() {
-                                if let Some(ep) = b.episode_number {
+                                if let Some(ep) = b.episode_label() {
                                     eps.insert(ep);
                                 }
                             }
                         } else {
                             for w in all_words_for_title.get() {
-                                if let Some(ep) = w.episode_number {
+                                if let Some(ep) = w.episode_label() {
                                     eps.insert(ep);
                                 }
                             }
@@ -1578,8 +1578,7 @@ pub fn HomePage(
                             .get()
                             .into_iter()
                             .filter(|w| {
-                                let matches_ep = w
-                                    .episode_number
+                                let matches_ep = w.episode_label()
                                     .map(|e| e.to_string())
                                     .as_deref()
                                     == Some(ep_f.as_str())
@@ -1597,8 +1596,8 @@ pub fn HomePage(
                             .collect::<Vec<_>>();
                         match sort_mode.as_str() {
                             "oldest" => list.sort_by_key(|w| w.id),
-                            "episode" => list.sort_by_key(|w| {
-                                (w.episode_number.unwrap_or(u32::MAX), w.timestamp_ms, w.id)
+                            "episode" => list.sort_by_cached_key(|w| {
+                                (w.episode_label(), w.timestamp_ms, w.id)
                             }),
                             _ => list.sort_by_key(|w| std::cmp::Reverse(w.id)),
                         }
@@ -1613,8 +1612,7 @@ pub fn HomePage(
                             .get()
                             .into_iter()
                             .filter(|b| {
-                                let matches_ep = b
-                                    .episode_number
+                                let matches_ep = b.episode_label()
                                     .map(|e| e.to_string())
                                     .as_deref()
                                     == Some(ep_f.as_str())
@@ -1631,8 +1629,8 @@ pub fn HomePage(
                             .collect::<Vec<_>>();
                         match sort_mode.as_str() {
                             "oldest" => list.sort_by_key(|b| b.id),
-                            "episode" => list.sort_by_key(|b| {
-                                (b.episode_number.unwrap_or(u32::MAX), b.start_ms, b.id)
+                            "episode" => list.sort_by_cached_key(|b| {
+                                (b.episode_label(), b.start_ms, b.id)
                             }),
                             _ => list.sort_by_key(|b| std::cmp::Reverse(b.id)),
                         }
@@ -1697,7 +1695,7 @@ pub fn HomePage(
                                                             .map(|ep| {
                                                                 view! {
                                                                     <option value={ep.to_string()}>
-                                                                        {format!("Episode {ep}")}
+                                                                        {ep.to_string()}
                                                                     </option>
                                                                 }
                                                             })
@@ -1738,9 +1736,7 @@ pub fn HomePage(
                                                             let play_fid = item.file_id;
                                                             let play_ts_ms = item.timestamp_ms;
                                                             let play_title = title_for_play.clone();
-                                                            let ep_tag = item
-                                                                .episode_number
-                                                                .map(|e| format!("Ep {e}"))
+                                                            let ep_tag = item.episode_label().map(|ep| ep.to_string())
                                                                 .unwrap_or_else(|| "Episode".to_string());
                                                             let ts = format_duration_sec(item.timestamp_ms as f64 / 1000.0);
                                                                             let word_pitch_key = item.word.clone();
@@ -1846,9 +1842,7 @@ pub fn HomePage(
                                                             let play_fid = item.file_id;
                                                             let play_ts_ms = item.start_ms;
                                                             let play_title = title_for_play.clone();
-                                                            let ep_tag = item
-                                                                .episode_number
-                                                                .map(|e| format!("Ep {e}"))
+                                                            let ep_tag = item.episode_label().map(|ep| ep.to_string())
                                                                 .unwrap_or_else(|| "Episode".to_string());
                                                             let ts = format_duration_sec(item.start_ms as f64 / 1000.0);
                                                             view! {

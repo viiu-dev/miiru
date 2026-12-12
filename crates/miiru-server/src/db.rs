@@ -1284,6 +1284,15 @@ impl Database {
     ) -> Result<Option<WatchSessionRecord>> {
         let uid = user_id.unwrap_or(DEFAULT_USER_ID);
         let conn = self.conn.lock();
+        Self::episode_session(&conn, uid, info_hash, file_id)
+    }
+
+    fn episode_session(
+        conn: &Connection,
+        uid: &str,
+        info_hash: &str,
+        file_id: usize,
+    ) -> Result<Option<WatchSessionRecord>> {
         let mut rec = conn
             .query_row(
                 r#"
@@ -1300,13 +1309,39 @@ impl Database {
             )
             .optional()?;
         if let Some(ref mut r) = rec {
-            attach_session_metadata(&conn, r)?;
+            attach_session_metadata(conn, r)?;
         }
         Ok(rec)
     }
 
-    /// Lists recent animes grouped by both `info_hash` and normalized anime title,
-    /// keeping only the most recently watched episode per anime.
+    fn resume_episode(
+        conn: &Connection,
+        uid: &str,
+        row: &rusqlite::Row<'_>,
+    ) -> Result<WatchSessionRecord> {
+        if miiru_shared::is_bonus_video(row.get_ref(5)?.as_str()?) {
+            let hash = row.get_ref(2)?.as_str()?;
+            let mut stmt = conn.prepare_cached(
+                "SELECT file_id, file_name FROM watch_sessions
+                 WHERE user_id = ?1 AND info_hash = ?2 AND position_sec > 0
+                   AND updated_at >= datetime('now', '-14 days')
+                 ORDER BY updated_at DESC, id DESC",
+            )?;
+            let mut candidates = stmt.query(params![uid, hash])?;
+            while let Some(candidate) = candidates.next()? {
+                let file_id = candidate.get::<_, i64>(0)?.try_into()?;
+                if !miiru_shared::is_bonus_video(candidate.get_ref(1)?.as_str()?)
+                    && let Some(main) = Self::episode_session(conn, uid, hash, file_id)?
+                {
+                    return Ok(main);
+                }
+            }
+        }
+        let mut rec = row_to_watch_session(row)?;
+        attach_session_metadata(conn, &mut rec)?;
+        Ok(rec)
+    }
+
     pub fn list_watch_sessions(&self, user_id: Option<&str>) -> Result<Vec<WatchSessionRecord>> {
         let uid = user_id.unwrap_or(DEFAULT_USER_ID);
         let conn = self.conn.lock();
@@ -1331,9 +1366,7 @@ impl Database {
             let title = row.get_ref(3)?.as_str()?;
             let name_ok = seen_names.insert(normalize_anime_group_key(title));
             if hash_ok && name_ok {
-                let mut rec = row_to_watch_session(row)?;
-                attach_session_metadata(&conn, &mut rec)?;
-                grouped.push(rec);
+                grouped.push(Self::resume_episode(&conn, uid, row)?);
                 if grouped.len() >= 24 {
                     break;
                 }
@@ -2718,6 +2751,38 @@ mod tests {
 
         db.delete_watch_session(None, list[0].id).unwrap();
         assert!(db.list_watch_sessions(None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn series_resume_prefers_recent_regular_episode_and_preserves_special_progress() {
+        let db = Database::open_in_memory().unwrap();
+        db.conn.lock().execute_batch(
+            "INSERT INTO watch_sessions
+                (user_id, info_hash, torrent_title, file_id, file_name, magnet_or_url,
+                 position_sec, duration_sec, updated_at)
+             VALUES
+                ('local-default','pack','Series',40,'Season 2/Series S02E08.mkv','url',
+                 1334,1452,datetime('now','-4 days')),
+                ('local-default','pack','Series',2,'OVAs/Series S00E13.mkv','url',
+                 48,1438,datetime('now'))",
+        ).unwrap();
+        let resume = db.list_watch_sessions(None).unwrap();
+        assert_eq!(resume.len(), 1);
+        assert_eq!(resume[0].file_id, 40);
+        assert_eq!(resume[0].position_sec, 1334.0);
+        assert_eq!(db.get_watch_session(None, "pack", 2).unwrap().unwrap().position_sec, 48.0);
+
+        let synced = Database::open_in_memory().unwrap();
+        synced.apply_library_sync(&db.export_library_sync().unwrap()).unwrap();
+        assert_eq!(synced.list_watch_sessions(None).unwrap()[0].file_id, 40);
+        db.conn.lock().execute("UPDATE watch_sessions SET position_sec = 108 WHERE file_id = 2", []).unwrap();
+        assert_eq!(db.list_watch_sessions(None).unwrap()[0].file_id, 40);
+        db.conn.lock().execute("UPDATE watch_sessions SET position_sec = 900 WHERE file_id = 2", []).unwrap();
+        assert_eq!(db.list_watch_sessions(None).unwrap()[0].file_id, 40);
+        db.conn.lock().execute("UPDATE watch_sessions SET updated_at = datetime('now','-15 days') WHERE file_id = 40", []).unwrap();
+        assert_eq!(db.list_watch_sessions(None).unwrap()[0].file_id, 2);
+        synced.conn.lock().execute("DELETE FROM watch_sessions WHERE file_id = 40", []).unwrap();
+        assert_eq!(synced.list_watch_sessions(None).unwrap()[0].file_id, 2);
     }
 
     #[test]

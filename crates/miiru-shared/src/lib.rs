@@ -277,6 +277,8 @@ pub struct GeneralPreferences {
     pub transparent_control_bar: bool,
     #[serde(default)]
     pub pitch_black_video_borders: bool,
+    #[serde(default = "default_true")]
+    pub show_stream_info: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub player_bar_layout: Option<PlayerBarLayoutConfig>,
     pub step_seconds: f64,
@@ -325,6 +327,7 @@ impl Default for GeneralPreferences {
             controls_hide_timeout_sec: default_hide_timeout(),
             transparent_control_bar: true,
             pitch_black_video_borders: false,
+            show_stream_info: true,
             player_bar_layout: None,
             step_seconds: 5.0,
             auto_fast_forward_silence: false,
@@ -1436,53 +1439,51 @@ pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
 /// Extracts a season number from folder names, torrent filenames, or subtitle titles
 /// (e.g. `S01E01`, `Season 2`, `2nd Season`, `S2`, `第2期`).
 pub fn parse_season_number(raw: &str) -> Option<u32> {
+    raw.rsplit(['/', '\\']).find_map(season_in_component)
+}
+
+fn season_in_component(raw: &str) -> Option<u32> {
     let lower = raw.to_ascii_lowercase();
     let bytes = lower.as_bytes();
 
-    // 1. SxxEyy or standalone Sxx token
-    for i in 0..bytes.len() {
-        let at_boundary = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
-        if bytes[i] == b's' && at_boundary {
-            let mut j = i + 1;
-            let mut digits = String::new();
-            while j < bytes.len() && bytes[j].is_ascii_digit() && digits.len() < 3 {
-                digits.push(bytes[j] as char);
-                j += 1;
-            }
-            if !digits.is_empty() {
-                let next_ok = j == bytes.len()
-                    || bytes[j] == b'e'
-                    || !bytes[j].is_ascii_alphanumeric();
-                if next_ok {
-                    if let Ok(s) = digits.parse::<u32>() {
-                        if s <= 30 {
-                            return Some(s);
-                        }
-                    }
-                }
-            }
+    let mut standalone = None;
+    for (i, &byte) in bytes.iter().enumerate() {
+        if byte != b's' || (i > 0 && bytes[i - 1].is_ascii_alphanumeric()) {
+            continue;
+        }
+        let start = i + 1;
+        let end = start + bytes[start..].iter().take_while(|b| b.is_ascii_digit()).count();
+        if !(1..=3).contains(&(end - start)) {
+            continue;
+        }
+        let Ok(season @ 0..=30) = lower[start..end].parse::<u32>() else {
+            continue;
+        };
+        if bytes.get(end) == Some(&b'e') && bytes.get(end + 1).is_some_and(u8::is_ascii_digit) {
+            return Some(season);
+        }
+        if !bytes.get(end).is_some_and(u8::is_ascii_alphanumeric) {
+            standalone.get_or_insert(season);
         }
     }
+    if standalone.is_some() {
+        return standalone;
+    }
 
-    // 2. "Season N" / "Season.02"
-    let norm = lower.replace(['.', '_', '-', '[', ']', '(', ')', '/', '\\'], " ");
-    let words: Vec<&str> = norm.split_whitespace().collect();
-    for pair in words.windows(2) {
-        if pair[0] == "season" {
-            if let Ok(n) = pair[1].parse::<u32>() {
-                if n <= 30 {
+    let mut previous = "";
+    let mut words = lower.split(|ch: char| !ch.is_alphanumeric()).filter(|w| !w.is_empty()).peekable();
+    while let Some(word) = words.next() {
+        if word == "season" {
+            if let Some(n @ 0..=30) = words.peek().and_then(|w| w.parse::<u32>().ok()) {
+                return Some(n);
+            }
+            for suffix in ["st", "nd", "rd", "th"] {
+                if let Some(n @ 1..=30) = previous.strip_suffix(suffix).and_then(|w| w.parse::<u32>().ok()) {
                     return Some(n);
                 }
             }
         }
-        if pair[1] == "season" {
-            let num_part = pair[0].trim_end_matches(|c: char| c.is_ascii_alphabetic());
-            if let Ok(n) = num_part.parse::<u32>() {
-                if (1..=30).contains(&n) {
-                    return Some(n);
-                }
-            }
-        }
+        previous = word;
     }
 
     // 3. Japanese `第2期` / `2期`
@@ -1574,6 +1575,11 @@ pub fn classify_video_group(path: &str) -> (String, String, (u8, u32, String)) {
         "Episodes".to_string(),
         (0, 1, String::new()),
     )
+}
+
+pub fn is_bonus_video(path: &str) -> bool {
+    let (key, _, _) = classify_video_group(path);
+    matches!(key.as_str(), "specials" | "extras")
 }
 
 /// Groups torrent video files by season/specials and sorts episodes within each group.
@@ -2789,6 +2795,22 @@ mod tests {
             assert!(!key.is_empty());
         }
         assert_eq!(clean_anime_title("日本語の物語.mkv"), "日本語の物語");
+    }
+
+    #[test]
+    fn season_prefers_the_playing_episode_over_pack_and_folder_markers() {
+        for (path, season) in [
+            ("Show S01-S04/Season 3/Show - 01.mkv", 3),
+            (r"Show S01\Season 3\Show S02E04.mkv", 2),
+            ("Show S01-S03 - S03E05.mkv", 3),
+            ("Show 12 Season 2/01.mkv", 2),
+            ("Show 2nd Season/05.mkv", 2),
+            ("Show S02/Show S00E01.mkv", 0),
+            ("Show S01/第3期/02.mkv", 3),
+        ] {
+            assert_eq!(parse_season_number(path), Some(season), "{path}");
+        }
+        assert_eq!(parse_season_number("Show S2Edition - 03.mkv"), None);
     }
 
     #[test]
