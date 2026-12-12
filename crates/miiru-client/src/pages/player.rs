@@ -2,6 +2,7 @@ mod airplane;
 mod analysis;
 pub(crate) mod audio;
 pub mod controls_config;
+mod dialogs;
 mod downloads;
 mod heartbeat;
 mod notice;
@@ -43,6 +44,7 @@ use miiru_shared::{
     suggest_anime_search_queries,
 };
 use analysis::{EpisodeStatistics, WordSegmenter, highlight_index};
+use dialogs::{PlayerDialog, PlayerQuickSettings, QuickSettingsTab};
 use downloads::EpisodeDownload;
 use notice::{Notice, NoticeAction, Notices};
 use wasm_bindgen::{JsCast, closure::Closure};
@@ -65,7 +67,7 @@ use crate::{
         IconBookOpen, IconBookmark, IconCaptions, IconChevronLeft,
         IconChevronRight, IconEye, IconEyeOff, IconHeart, IconLanguages, IconList, IconLock,
         IconMaximize, IconMinimize, IconPause, IconPictureInPicture, IconPlay,
-        IconRepeat, IconRotateCcw, IconSkipBack, IconSkipForward, IconSparkles, IconSquare,
+        IconRepeat, IconRotateCcw, IconSkipBack, IconSkipForward, IconSliders, IconSparkles, IconSquare,
         IconStepForward, IconTrash2, IconUsers,
     },
     pages::home::{format_duration_sec, PlayerLaunchState},
@@ -326,6 +328,7 @@ fn selected_subtitle_text() -> Option<String> {
 
 #[component]
 pub fn PlayerPage(
+    active: Signal<bool>,
     launch: RwSignal<Option<PlayerLaunchState>>,
     settings: RwSignal<AppSettings>,
     saved_settings: RwSignal<AppSettings>,
@@ -348,6 +351,14 @@ pub fn PlayerPage(
     let airplane_feedback = RwSignal::new(None::<(u64, bool, String)>);
     let airplane_feedback_seq = RwSignal::new(0u64);
     let airplane_active = Signal::derive(move || airplane_requested.get() && !airplane_failed.get());
+    let standard_player_active = Signal::derive(move || active.get() && !airplane_active.get());
+    let quick_settings_open = RwSignal::new(false);
+    let quick_settings_tab = RwSignal::new(QuickSettingsTab::default());
+    Effect::new(move |_| {
+        if !standard_player_active.get() {
+            quick_settings_open.set(false);
+        }
+    });
     airplane::bind(airplane_host, video_ref, airplane_active);
 
 
@@ -3563,14 +3574,25 @@ pub fn PlayerPage(
         let toggle_autopause_key = toggle_auto_pause_at_cue_end.clone();
         let bookmark_key = bookmark_current_cue.clone();
         Callback::new(move |ev: web_sys::KeyboardEvent| {
+            let target = ev.target().and_then(|target| target.dyn_into::<web_sys::Element>().ok());
+            if target.as_ref().is_some_and(|target| {
+                target.closest(".miiru-topbar, .player-episode-selectors").ok().flatten().is_some()
+                    || (matches!(ev.key().as_str(), " " | "Enter")
+                        && target.matches(".player-quick-settings-trigger").unwrap_or(false))
+            }) {
+                return;
+            }
             if matches!(ev.key().as_str(), "ArrowUp" | "ArrowDown" | "Escape" | "Home" | "End")
-                && ev.target()
-                    .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
-                    .is_some_and(|target| target.closest(".miiru-transcript").ok().flatten().is_some())
+                && target.is_some_and(|target| target.closest(".miiru-transcript").ok().flatten().is_some())
             {
                 return;
             }
             if shortcuts_enabled.try_get_untracked() != Some(true) {
+                return;
+            }
+            if standard_player_active.get_untracked()
+                && (quick_settings_open.get_untracked() || episode_ended.get_untracked())
+            {
                 return;
             }
             if airplane_active.get_untracked() {
@@ -4513,6 +4535,662 @@ pub fn PlayerPage(
         }
     };
 
+    let subtitle_settings = StoredValue::new(ViewFn::from(move || view! {
+        <Section class="subtitle-drawer">
+            <div class="miiru-section-toolbar">
+                <div>
+                    <p class="miiru-muted-note">
+                        {move || {
+                            subtitle_track
+                                .get()
+                                .map(|t| format!("Primary: {} ({} cues)", t.label, t.cues.len()))
+                                .unwrap_or_else(|| "No subtitle track selected.".to_string())
+                        }}
+                    </p>
+                    {move || {
+                        secondary_subtitle_track.get().map(|t| view! {
+                            <p class="miiru-muted-note secondary-sub-summary">
+                                {format!("Secondary: {} ({} cues) · {}", t.label, t.cues.len(), key_hint(Action::Peek))}
+                            </p>
+                        })
+                    }}
+                </div>
+
+                <div class="sub-drawer-controls">
+                    <div class="sub-offset-box">
+                        <span class="ak-field-label">"Timing"</span>
+                        <Button
+                            variant=ButtonVariant::Secondary
+                            size=ButtonSize::Small
+                            accessible_label="Delay subtitles -0.5s"
+                            on_press=Callback::new(move |_| {
+                                subtitle_offset_ms.update(|o| *o -= 500);
+                                send_heartbeat_now();
+                            })
+                        >
+                            "-0.5s"
+                        </Button>
+                        <Badge tone=Tone::Neutral>
+                            {move || format!("{:+.1}s", subtitle_offset_ms.get() as f64 / 1000.0)}
+                        </Badge>
+                        <Button
+                            variant=ButtonVariant::Secondary
+                            size=ButtonSize::Small
+                            accessible_label="Advance subtitles +0.5s"
+                            on_press=Callback::new(move |_| {
+                                subtitle_offset_ms.update(|o| *o += 500);
+                                send_heartbeat_now();
+                            })
+                        >
+                            "+0.5s"
+                        </Button>
+                        <Show when=move || subtitle_track.with(Option::is_some)>
+                            <Button
+                                variant=ButtonVariant::Secondary
+                                size=ButtonSize::Small
+                                accessible_label="Align subtitle cue to current playback time"
+                                on_press=Callback::new(move |_| sync_current_or_nearest_cue())
+                            >
+                                "Sync to playback"
+                            </Button>
+                        </Show>
+                        <Show when=move || subtitle_offset_ms.get() != 0>
+                            <Button
+                                variant=ButtonVariant::Ghost
+                                size=ButtonSize::Small
+                                on_press=Callback::new(move |_| {
+                                    subtitle_offset_ms.set(0);
+                                    send_heartbeat_now();
+                                })
+                            >
+                                "Reset"
+                            </Button>
+                        </Show>
+                    </div>
+
+                    <Show when=move || secondary_subtitle_track.with(Option::is_some)>
+                        <div class="sub-offset-box">
+                            <span class="ak-field-label">"Secondary timing"</span>
+                            <Button
+                                variant=ButtonVariant::Secondary
+                                size=ButtonSize::Small
+                                accessible_label="Delay secondary subtitle -0.5s"
+                                on_press=Callback::new(move |_| {
+                                    secondary_subtitle_offset_ms.update(|o| *o -= 500);
+                                    send_heartbeat_now();
+                                })
+                            >
+                                "-0.5s"
+                            </Button>
+                            <Badge tone=Tone::Neutral>
+                                {move || format!("{:+.1}s", secondary_subtitle_offset_ms.get() as f64 / 1000.0)}
+                            </Badge>
+                            <Button
+                                variant=ButtonVariant::Secondary
+                                size=ButtonSize::Small
+                                accessible_label="Advance secondary subtitle +0.5s"
+                                on_press=Callback::new(move |_| {
+                                    secondary_subtitle_offset_ms.update(|o| *o += 500);
+                                    send_heartbeat_now();
+                                })
+                            >
+                                "+0.5s"
+                            </Button>
+                            <Show when=move || secondary_subtitle_offset_ms.get() != 0>
+                                <Button
+                                    variant=ButtonVariant::Ghost
+                                    size=ButtonSize::Small
+                                    on_press=Callback::new(move |_| {
+                                        secondary_subtitle_offset_ms.set(0);
+                                        send_heartbeat_now();
+                                    })
+                                >
+                                    "Reset"
+                                </Button>
+                            </Show>
+                            <Button
+                                variant=ButtonVariant::Ghost
+                                size=ButtonSize::Small
+                                on_press=Callback::new(move |_| {
+                                    secondary_subtitle_track.set(None);
+                                    secondary_subtitle_offset_ms.set(0);
+                                    secondary_pinned.set(false);
+                                    send_heartbeat_now();
+                                })
+                            >
+                                "Clear secondary"
+                            </Button>
+                        </div>
+                    </Show>
+                </div>
+            </div>
+            <Show when=move || !is_youtube.get()>
+                <SegmentedPicker
+                    name="player-sub-source"
+                    label="Subtitle source"
+                    size=ButtonSize::Small
+                    items=vec![
+                        PickerItem::new("jimaku", "Jimaku.cc"),
+                        PickerItem::new("embedded", "Embedded"),
+                        PickerItem::new("local", "Local file"),
+                    ]
+                    selected=Signal::derive(move || match sub_drawer_tab.get() {
+                        SubtitleDrawerTab::Jimaku => "jimaku".to_string(),
+                        SubtitleDrawerTab::Embedded => "embedded".to_string(),
+                        SubtitleDrawerTab::LocalFile => "local".to_string(),
+                    })
+                    on_change=Callback::new(move |val: String| {
+                        sub_drawer_tab.set(match val.as_str() {
+                            "embedded" => SubtitleDrawerTab::Embedded,
+                            "local" => SubtitleDrawerTab::LocalFile,
+                            _ => SubtitleDrawerTab::Jimaku,
+                        });
+                    })
+                />
+            </Show>
+
+            <Show when=move || !is_youtube.get() && sub_drawer_tab.get() == SubtitleDrawerTab::Jimaku>
+                <div class="jimaku-panel">
+                    <div class="jimaku-search-row">
+                        <input
+                            class="ak-input miiru-flex-1"
+                            type="text"
+                            placeholder="Title on Jimaku.cc..."
+                            prop:value=move || jimaku_query.get()
+                            on:input=move |ev| jimaku_query.set(event_target_value(&ev))
+                        />
+                        <input
+                            class="ak-input episode-input"
+                            type="number"
+                            min="1"
+                            placeholder="Episode #"
+                            prop:value=move || jimaku_episode.get()
+                            on:input=move |ev| jimaku_episode.set(event_target_value(&ev))
+                        />
+                        <Button
+                            variant=ButtonVariant::Primary
+                            disabled=Signal::derive(move || jimaku_busy.get())
+                            on_press=Callback::new(move |_| do_jimaku_search())
+                        >
+                            {move || if jimaku_busy.get() { "Searching..." } else { "Search Jimaku" }}
+                        </Button>
+                    </div>
+
+                    <Show when=move || jimaku_status.get().is_some()>
+                        <AkNotice tone=Tone::Info announce=true>
+                            {move || jimaku_status.get().unwrap_or_default()}
+                        </AkNotice>
+                    </Show>
+
+                    <div class="jimaku-columns">
+                        <div class="jimaku-list" hidden=move || jimaku_entries.with(Vec::is_empty)>
+                            <h4>"Matches"</h4>
+                            <For
+                                each=move || jimaku_entries.get()
+                                key=|e| e.id
+                                children=move |entry| {
+                                    let e_clone = entry.clone();
+                                    let eid = entry.id;
+                                    let is_sel = move || {
+                                        jimaku_selected_entry.get().map(|s| s.id) == Some(eid)
+                                    };
+                                    view! {
+                                        <button
+                                            type="button"
+                                            class=move || if is_sel() { "list-item-btn active" } else { "list-item-btn" }
+                                            on:click=move |_| load_jimaku_entry(e_clone.clone())
+                                        >
+                                            <strong>{entry.name.clone()}</strong>
+                                            {entry.japanese_name.clone().map(|ja| view! { <span class="text-sub">{ja}</span> })}
+                                        </button>
+                                    }
+                                }
+                            />
+                        </div>
+
+                        <div class="jimaku-list" hidden=move || jimaku_files.with(Vec::is_empty)>
+                            <h4>"Subtitle files"</h4>
+                            <For
+                                each=move || jimaku_files.get()
+                                key=|f| f.url.clone()
+                                children=move |file| {
+                                    let file_browse = file.clone();
+                                    let furl = file.url.clone();
+                                    let fname = file.name.clone();
+                                    let furl_sec = file.url.clone();
+                                    let fname_sec = file.name.clone();
+                                    let is_zip = is_archive_filename(&fname);
+                                    view! {
+                                        <div class="jimaku-file-row">
+                                            <span class="jimaku-file-name">{file.name.clone()}</span>
+                                            <span class="text-sub">{format_bytes(file.size)}</span>
+                                            {is_zip.then(|| {
+                                                let zip_file = file_browse.clone();
+                                                view! {
+                                                    <Button
+                                                        variant=ButtonVariant::Secondary
+                                                        size=ButtonSize::Small
+                                                        accessible_label="Open and choose any subtitle file inside this archive"
+                                                        disabled=Signal::derive(move || jimaku_archive_busy.get())
+                                                        on_press=Callback::new(move |_| {
+                                                            let zf = zip_file.clone();
+                                                            jimaku_archive_source.set(Some(zf.clone()));
+                                                            jimaku_archive_entries.set(Vec::new());
+                                                            jimaku_archive_filter.set(String::new());
+                                                            jimaku_archive_busy.set(true);
+                                                            jimaku_status.set(None);
+                                                            leptos::task::spawn_local(async move {
+                                                                match api::fetch_jimaku_archive_files(&zf.url, &zf.name).await {
+                                                                    Ok(entries) => {
+                                                                        jimaku_archive_entries.try_set(entries);
+                                                                    }
+                                                                    Err(e) => {
+                                                                        jimaku_status.try_set(Some(e));
+                                                                    }
+                                                                }
+                                                                jimaku_archive_busy.try_set(false);
+                                                            });
+                                                        })
+                                                    >
+                                                        "Browse Pack"
+                                                    </Button>
+                                                }
+                                            })}
+                                            <Button
+                                                variant=ButtonVariant::Primary
+                                                size=ButtonSize::Small
+                                                on_press=Callback::new(move |_| {
+                                                    let u = furl.clone();
+                                                    let n = fname.clone();
+                                                    let ep = jimaku_episode.get_untracked().trim().parse::<u32>().ok();
+                                                    let cur_fname = active_file_name.get_untracked();
+                                                    let cur_season = parse_season_number(&cur_fname);
+                                                    jimaku_busy.set(true);
+                                                    leptos::task::spawn_local(async move {
+                                                        match api::download_jimaku_subtitle_with_opts(
+                                                            &u,
+                                                            &n,
+                                                            None,
+                                                            ep,
+                                                            cur_season,
+                                                            Some(&cur_fname),
+                                                        )
+                                                        .await
+                                                        {
+                                                            Ok(track) => {
+                                                                jimaku_status.try_set(Some(format!(
+                                                                    "Loaded {} ({} cues)",
+                                                                    track.label,
+                                                                    track.cues.len()
+                                                                )));
+                                                                subtitle_track.try_set(Some(track));
+                                                                subtitles_enabled.try_set(true);
+                                                                send_heartbeat_now();
+                                                            }
+                                                            Err(e) => {
+                                                                jimaku_status.try_set(Some(e));
+                                                            }
+                                                        }
+                                                        jimaku_busy.try_set(false);
+                                                    });
+                                                })
+                                            >
+                                                {if is_zip { "Auto-Load Ep" } else { "Load" }}
+                                            </Button>
+                                            <Button
+                                                variant=ButtonVariant::Secondary
+                                                size=ButtonSize::Small
+                                                accessible_label="Load as hidden secondary translation"
+                                                on_press=Callback::new(move |_| {
+                                                    let u = furl_sec.clone();
+                                                    let n = fname_sec.clone();
+                                                    let ep = jimaku_episode.get_untracked().trim().parse::<u32>().ok();
+                                                    let cur_fname = active_file_name.get_untracked();
+                                                    let cur_season = parse_season_number(&cur_fname);
+                                                    jimaku_busy.set(true);
+                                                    leptos::task::spawn_local(async move {
+                                                        match api::download_jimaku_subtitle_with_opts(
+                                                            &u,
+                                                            &n,
+                                                            None,
+                                                            ep,
+                                                            cur_season,
+                                                            Some(&cur_fname),
+                                                        )
+                                                        .await
+                                                        {
+                                                            Ok(track) => {
+                                                                jimaku_status.try_set(Some(format!(
+                                                                    "Loaded secondary {} ({} cues)",
+                                                                    track.label,
+                                                                    track.cues.len()
+                                                                )));
+                                                                secondary_subtitle_track.try_set(Some(track));
+                                                                subtitles_enabled.try_set(true);
+                                                                send_heartbeat_now();
+                                                            }
+                                                            Err(e) => {
+                                                                jimaku_status.try_set(Some(e));
+                                                            }
+                                                        }
+                                                        jimaku_busy.try_set(false);
+                                                    });
+                                                })
+                                            >
+                                                "Load 2nd"
+                                            </Button>
+                                        </div>
+                                    }
+                                }
+                            />
+                        </div>
+                    </div>
+
+                    {move || {
+                        jimaku_archive_source.get().map(|zip_src| {
+                            let zip_url = zip_src.url.clone();
+                            let zip_name = zip_src.name.clone();
+                            view! {
+                                <div class="archive-browser">
+                                    <Section>
+                                        <div class="miiru-section-toolbar">
+                                            <div>
+                                                <h4>{format!("Archive Contents: {}", zip_name)}</h4>
+                                                <p class="miiru-muted-note">
+                                                    {move || {
+                                                        if jimaku_archive_busy.get() {
+                                                            "Extracting subtitle list from archive...".to_string()
+                                                        } else {
+                                                            format!("{} subtitle files inside pack — choose any file to load", jimaku_archive_entries.get().len())
+                                                        }
+                                                    }}
+                                                </p>
+                                            </div>
+                                            <Button
+                                                variant=ButtonVariant::Ghost
+                                                size=ButtonSize::Small
+                                                on_press=Callback::new(move |_| {
+                                                    jimaku_archive_source.set(None);
+                                                    jimaku_archive_entries.set(Vec::new());
+                                                })
+                                            >
+                                                "Close"
+                                            </Button>
+                                        </div>
+
+                                        <input
+                                            class="ak-input"
+                                            type="text"
+                                            placeholder="Filter inside pack (e.g. S02, 05, WebRip)..."
+                                            prop:value=move || jimaku_archive_filter.get()
+                                            on:input=move |ev| jimaku_archive_filter.set(event_target_value(&ev))
+                                        />
+
+                                    <div class="archive-entry-list">
+                                        <For
+                                            each=move || {
+                                                let needle = jimaku_archive_filter.get().trim().to_ascii_lowercase();
+                                                jimaku_archive_entries
+                                                    .get()
+                                                    .into_iter()
+                                                    .filter(|e| needle.is_empty() || e.path.to_ascii_lowercase().contains(&needle))
+                                                    .collect::<Vec<_>>()
+                                            }
+                                            key=|e| e.path.clone()
+                                            children=move |entry| {
+                                                let e_path = entry.path.clone();
+                                                let u = zip_url.clone();
+                                                let n = zip_name.clone();
+                                                let e_path_sec = entry.path.clone();
+                                                let u_sec = zip_url.clone();
+                                                let n_sec = zip_name.clone();
+                                                let tag = match (entry.season, entry.episode) {
+                                                    (Some(s), Some(ep)) => Some(format!("S{s:02} · Ep {ep:02}")),
+                                                    (None, Some(ep)) => Some(format!("Ep {ep:02}")),
+                                                    (Some(s), None) => Some(format!("Season {s}")),
+                                                    (None, None) => None,
+                                                };
+                                                view! {
+                                                    <div class="jimaku-file-row">
+                                                        {tag.map(|t| view! { <Badge tone=Tone::Info>{t}</Badge> })}
+                                                        <span class="jimaku-file-name">{entry.path.clone()}</span>
+                                                        <span class="miiru-muted-note">{format_bytes(entry.size)}</span>
+                                                        <Button
+                                                            variant=ButtonVariant::Primary
+                                                            size=ButtonSize::Small
+                                                            disabled=Signal::derive(move || jimaku_busy.get())
+                                                            on_press=Callback::new(move |_| {
+                                                                let u2 = u.clone();
+                                                                let n2 = n.clone();
+                                                                let p2 = e_path.clone();
+                                                                jimaku_busy.set(true);
+                                                                leptos::task::spawn_local(async move {
+                                                                    match api::download_jimaku_subtitle_with_opts(
+                                                                        &u2,
+                                                                        &n2,
+                                                                        Some(&p2),
+                                                                        None,
+                                                                        None,
+                                                                        None,
+                                                                    )
+                                                                    .await
+                                                                    {
+                                                                        Ok(track) => {
+                                                                            jimaku_status.try_set(Some(format!(
+                                                                                "Loaded {} ({} cues)",
+                                                                                track.label,
+                                                                                track.cues.len()
+                                                                            )));
+                                                                            subtitle_track.try_set(Some(track));
+                                                                            subtitles_enabled.try_set(true);
+                                                                            send_heartbeat_now();
+                                                                        }
+                                                                        Err(e) => {
+                                                                            jimaku_status.try_set(Some(e));
+                                                                        }
+                                                                    }
+                                                                    jimaku_busy.try_set(false);
+                                                                });
+                                                            })
+                                                        >
+                                                            "Load"
+                                                        </Button>
+                                                        <Button
+                                                            variant=ButtonVariant::Secondary
+                                                            size=ButtonSize::Small
+                                                            accessible_label="Load as hidden secondary translation"
+                                                            disabled=Signal::derive(move || jimaku_busy.get())
+                                                            on_press=Callback::new(move |_| {
+                                                                let u2 = u_sec.clone();
+                                                                let n2 = n_sec.clone();
+                                                                let p2 = e_path_sec.clone();
+                                                                jimaku_busy.set(true);
+                                                                leptos::task::spawn_local(async move {
+                                                                    match api::download_jimaku_subtitle_with_opts(
+                                                                        &u2,
+                                                                        &n2,
+                                                                        Some(&p2),
+                                                                        None,
+                                                                        None,
+                                                                        None,
+                                                                    )
+                                                                    .await
+                                                                    {
+                                                                        Ok(track) => {
+                                                                            jimaku_status.try_set(Some(format!(
+                                                                                "Loaded secondary {} ({} cues)",
+                                                                                track.label,
+                                                                                track.cues.len()
+                                                                            )));
+                                                                            secondary_subtitle_track.try_set(Some(track));
+                                                                            subtitles_enabled.try_set(true);
+                                                                            send_heartbeat_now();
+                                                                        }
+                                                                        Err(e) => {
+                                                                            jimaku_status.try_set(Some(e));
+                                                                        }
+                                                                    }
+                                                                    jimaku_busy.try_set(false);
+                                                                });
+                                                            })
+                                                        >
+                                                            "Load 2nd"
+                                                        </Button>
+                                                    </div>
+                                                }
+                                            }
+                                        />
+                                    </div>
+                                </Section>
+                                </div>
+                            }
+                        })
+                    }}
+                </div>
+            </Show>
+
+            <Show when=move || is_youtube.get() || sub_drawer_tab.get() == SubtitleDrawerTab::Embedded>
+                <div class="embedded-panel">
+                    <Show when=move || !is_youtube.get()>
+                        <div class="ak-cluster">
+                            <Button
+                                variant=ButtonVariant::Primary
+                                disabled=Signal::derive(move || embedded_busy.get())
+                                on_press=Callback::new(move |_| load_embedded_subs(None, false))
+                            >
+                                {move || if embedded_busy.get() { "Scanning MKV..." } else { "Scan & Auto-Extract Japanese Track" }}
+                            </Button>
+                            <Button
+                                variant=ButtonVariant::Secondary
+                                disabled=Signal::derive(move || embedded_busy.get())
+                                on_press=Callback::new(move |_| auto_extract_secondary_embedded())
+                            >
+                                "Scan & Auto-Extract Secondary Track"
+                            </Button>
+                        </div>
+                    </Show>
+
+                    <Show when=move || is_youtube.get() && embedded_busy.get() && embedded_list.with(|l| l.is_empty())>
+                        <p class="miiru-muted-note">"Loading YouTube subtitles..."</p>
+                    </Show>
+
+                    <Show when=move || is_youtube.get() && !embedded_busy.get() && embedded_list.with(|l| l.is_empty())>
+                        <p class="miiru-muted-note">"No subtitles or automatic captions found for this YouTube video."</p>
+                    </Show>
+
+                    <Show when=move || embedded_status.get().is_some()>
+                        <AkNotice tone=Tone::Info announce=true>
+                            {move || embedded_status.get().unwrap_or_default()}
+                        </AkNotice>
+                    </Show>
+
+                    <div class="embedded-list">
+                        <For
+                            each=move || embedded_list.get()
+                            key=|t| t.stream_index
+                            children=move |t| {
+                                let sidx = t.stream_index;
+                                let is_yt_track = t.codec.starts_with("youtube");
+                                let label = if is_yt_track {
+                                    format!(
+                                        "[{}] {}",
+                                        t.language.clone().unwrap_or_else(|| "und".into()),
+                                        t.title.clone().unwrap_or_else(|| "Subtitle".into())
+                                    )
+                                } else {
+                                    format!(
+                                        "#{} [{}] {} ({})",
+                                        t.stream_index,
+                                        t.language.clone().unwrap_or_else(|| "und".into()),
+                                        t.title.clone().unwrap_or_else(|| "Untitled".into()),
+                                        t.codec
+                                    )
+                                };
+                                view! {
+                                    <div class="embedded-track-chip">
+                                        <span class="embedded-track-label">{label}</span>
+                                        <Button
+                                            variant=ButtonVariant::Primary
+                                            size=ButtonSize::Small
+                                            disabled=Signal::derive(move || embedded_busy.get())
+                                            on_press=Callback::new(move |_| load_embedded_subs(Some(sidx), false))
+                                        >
+                                            {if is_yt_track { "Load" } else { "Primary" }}
+                                        </Button>
+                                        <Button
+                                            variant=ButtonVariant::Secondary
+                                            size=ButtonSize::Small
+                                            accessible_label="Load as hidden translation"
+                                            disabled=Signal::derive(move || embedded_busy.get())
+                                            on_press=Callback::new(move |_| load_embedded_subs(Some(sidx), true))
+                                        >
+                                            {if is_yt_track { "Load 2nd" } else { "2nd" }}
+                                        </Button>
+                                    </div>
+                                }
+                            }
+                        />
+                    </div>
+                </div>
+            </Show>
+
+            <Show when=move || !is_youtube.get() && sub_drawer_tab.get() == SubtitleDrawerTab::LocalFile>
+                <div class="local-sub-grid">
+                    <div class="local-sub-panel">
+                        <strong>"Primary Subtitle File"</strong>
+                        <p class="miiru-muted-note">
+                            "Select a .srt, .ass, .ssa, or .vtt file for your main subtitles."
+                        </p>
+                        <input
+                            class="ak-input"
+                            type="file"
+                            accept=".srt,.ass,.ssa,.vtt"
+                            on:change=move |ev| load_local_file(ev, false)
+                        />
+                    </div>
+                    <div class="local-sub-panel">
+                        <strong>"Secondary Translation File (Hidden until T)"</strong>
+                        <p class="miiru-muted-note">
+                            "Load a translated .srt, .ass, .ssa, or .vtt file. Use the translation button to reveal it."
+                        </p>
+                        <input
+                            class="ak-input"
+                            type="file"
+                            accept=".srt,.ass,.ssa,.vtt"
+                            on:change=move |ev| load_local_file(ev, true)
+                        />
+                    </div>
+                </div>
+            </Show>
+        </Section>
+    }.into_any()));
+    let episode_statistics = StoredValue::new(ViewFn::from(move || view! {
+        <EpisodeStatistics
+            track=subtitle_track offset_ms=subtitle_offset_ms deck_words=anki_words
+            seek=Callback::new(move |sec| {
+                quick_settings_open.set(false);
+                episode_ended.set(false);
+                seek_to(sec);
+            })
+        />
+        <details class="player-stream-details">
+            <summary>"Stream details"</summary>
+            {move || stream_info.get().map(|stream| view! {
+                <div class="ak-cluster">
+                    {if stream.state_label == "Offline" {
+                        view! { <Badge tone=Tone::Success>"Offline playback"</Badge> }.into_any()
+                    } else {
+                        view! {
+                            <Badge tone=Tone::Neutral>{format!("{} peers", stream.connected_peers)}</Badge>
+                            <Badge tone=Tone::Neutral>{format!("{}/s", format_bytes(stream.download_speed_bps))}</Badge>
+                            <Badge tone=Tone::Neutral>{format!("{} buffered", format_bytes(stream.downloaded_bytes))}</Badge>
+                        }.into_any()
+                    }}
+                </div>
+            })}
+        </details>
+    }.into_any()));
+
     view! {
         <div class="page-container player-page" class:airplane-mode=move || airplane_active.get()>
             <Show
@@ -4549,26 +5227,67 @@ pub fn PlayerPage(
                                     {move || active_file_name.get()}
                                 </div>
                             </div>
-                            {move || {
-                                stream_info.get().map(|s| {
-                                    let speed = format_bytes(s.download_speed_bps);
-                                    let dl = format_bytes(s.downloaded_bytes);
-                                    view! {
-                                        <div class="swarm-stats">
-                                            {if s.state_label == "Offline" {
-                                                view! { <Badge tone=Tone::Success>"Offline playback"</Badge> }.into_any()
-                                            } else {
+                            <div class="player-action-group player-episode-selectors" role="group" aria-label="Episode selection">
+                                <Show when=move || video_groups.with(|groups| groups.len() > 1)>
+                                    <select
+                                        class="ak-input season-select"
+                                        aria-label="Season" title="Season"
+                                        prop:value=move || active_group_key.get()
+                                        on:change=move |ev| {
+                                            let next_key = event_target_value(&ev);
+                                            if let Some(group) = video_groups.get_untracked().into_iter().find(|g| g.key == next_key)
+                                                && let Some(first) = group.files.first()
+                                            {
+                                                switch_episode(first.file_id);
+                                            }
+                                        }
+                                    >
+                                        <For
+                                            each=move || video_groups.get()
+                                            key=|g| g.key.clone()
+                                            children=move |group| {
+                                                let label = format!("{} ({})", group.label, group.files.len());
+                                                let key = group.key;
                                                 view! {
-                                                    <Badge tone=Tone::Neutral>{format!("{} peers", s.connected_peers)}</Badge>
-                                                    <Badge tone=Tone::Neutral>{format!("{speed}/s")}</Badge>
-                                                    <Badge tone=Tone::Neutral>{format!("{dl} buffered")}</Badge>
-                                                }.into_any()
-                                            }}
-                                        </div>
-                                    }
-                                })
-                            }}
+                                                    <option value=key.clone() prop:selected=move || active_group_key.with(|active| active == &key)>
+                                                        {label}
+                                                    </option>
+                                                }
+                                            }
+                                        />
+                                    </select>
+                                </Show>
 
+                                <Show when=move || {
+                                    active_group_files.get().len() > 1
+                                        || stream_info.get().map(|s| s.files.len() > 1).unwrap_or(false)
+                                }>
+                                    <select
+                                        class="ak-input file-select"
+                                        aria-label="Episode" title="Episode"
+                                        prop:value=move || selected_file_id.get().to_string()
+                                        on:change=move |ev| {
+                                            if let Ok(fid) = event_target_value(&ev).parse::<usize>() {
+                                                switch_episode(fid);
+                                            }
+                                        }
+                                    >
+                                        <For
+                                            each=move || active_group_files.get()
+                                            key=|f| f.file_id
+                                            children=move |file| {
+                                                let label = short_episode_label(&file.name, file.length);
+                                                let id = file.file_id;
+                                                view! {
+                                                    <option value=id.to_string() prop:selected=move || selected_file_id.get() == id>
+                                                        {label}
+                                                    </option>
+                                                }
+                                            }
+                                        />
+                                    </select>
+                                </Show>
+                            </div>
                         </header>
                 <PlayerLayout
                     sidebar_open=show_transcript
@@ -4831,123 +5550,117 @@ pub fn PlayerPage(
                         />
                     }
                     modal=move || view! {
-                        <Show when=move || episode_ended.get()>
-                            <div
-                                class="episode-end-overlay"
-                                on:click:capture=move |ev| ev.stop_propagation()
+                        <Show when=move || standard_player_active.get()>
+                            <PlayerQuickSettings
+                                open=quick_settings_open
+                                tab=quick_settings_tab
+                                subtitles=subtitle_settings.get_value()
+                                statistics=episode_statistics.get_value()
+                                on_close=Callback::new(move |_| quick_settings_open.set(false))
+                            />
+                        </Show>
+                        <Show when=move || standard_player_active.get() && episode_ended.get() && !quick_settings_open.get()>
+                            <PlayerDialog
+                                title="Episode complete"
+                                on_close=Callback::new(move |_| episode_ended.set(false))
                             >
-                                <div class="episode-end-card">
-                                    <Section>
-                                        <div class="episode-end-header">
-                                            <div>
-                                                <Badge tone=Tone::Info>"Episode Complete"</Badge>
-                                                <h3>{move || active_file_name.get()}</h3>
-                                            </div>
-                                            <Button
-                                                variant=ButtonVariant::Ghost
-                                                size=ButtonSize::Small
-                                                on_press=Callback::new(move |_| episode_ended.set(false))
-                                            >
-                                                "Close"
-                                            </Button>
-                                        </div>
-
-                                        {move || episode_observation.get().map(|(words, uninterrupted, viewed)| view! {
-                                            <p class="miiru-muted-note">
-                                                {if words > 0 { format!("{words} subtitle words") } else { "Subtitle word count unavailable".into() }}
-                                                {(viewed > 0).then(|| format!(" · {:.0}% free-flow ({uninterrupted}/{viewed} lines)", 100.0 * f64::from(uninterrupted) / f64::from(viewed)))}
-                                            </p>
-                                        })}
-                                        <Show when=move || next_timer.get().is_some()>
-                                            <AkNotice tone=Tone::Info>
-                                                "Autoplaying the next episode · Close to cancel"
-                                            </AkNotice>
-                                        </Show>
-                                        <div class="episode-end-actions">
-                                            {move || {
-                                                next_episode_fid.get().map(|next_fid| {
-                                                    view! {
-                                                        <Button
-                                                            variant=ButtonVariant::Primary
-                                                            on_press=Callback::new(move |_| switch_episode(next_fid))
-                                                        >
-                                                            <IconSkipForward size=15 />
-                                                            <span>"Next Episode"</span>
-                                                        </Button>
-                                                    }
-                                                })
-                                            }}
-                                            <Button
-                                                variant=ButtonVariant::Secondary
-                                                on_press=Callback::new(move |_| {
-                                                    episode_ended.set(false);
-                                                    seek_to(0.0);
-                                                    if let Some(Some(v)) = video_ref.try_get_untracked() {
-                                                        let _ = v.play();
-                                                    }
-                                                })
-                                            >
-                                                <IconRotateCcw size=15 />
-                                                <span>"Replay Episode"</span>
-                                            </Button>
-                                        </div>
-
-                                        <div class="episode-end-mined">
-                                            <h4>
-                                                {move || format!("Words Mined in This Episode ({})", episode_mined_words.get().len())}
-                                            </h4>
-                                            <Show
-                                                when=move || !episode_mined_words.get().is_empty()
-                                                fallback=move || view! {
-                                                    <p class="miiru-muted-note">
-                                                        "No words mined during this episode yet."
-                                                    </p>
+                                <div class="ak-stack">
+                                    <p class="episode-end-title"><strong>{move || active_file_name.get()}</strong></p>
+                                    {move || episode_observation.get().map(|(words, uninterrupted, viewed)| view! {
+                                        <p class="miiru-muted-note">
+                                            {if words > 0 { format!("{words} subtitle words") } else { "Subtitle word count unavailable".into() }}
+                                            {(viewed > 0).then(|| format!(" · {:.0}% free-flow ({uninterrupted}/{viewed} lines)", 100.0 * f64::from(uninterrupted) / f64::from(viewed)))}
+                                        </p>
+                                    })}
+                                    <Show when=move || next_timer.get().is_some()>
+                                        <AkNotice tone=Tone::Info>
+                                            "Autoplaying the next episode · Close to cancel"
+                                        </AkNotice>
+                                    </Show>
+                                    <div class="episode-end-actions">
+                                        {move || {
+                                            next_episode_fid.get().map(|next_fid| {
+                                                view! {
+                                                    <Button
+                                                        variant=ButtonVariant::Primary
+                                                        on_press=Callback::new(move |_| switch_episode(next_fid))
+                                                    >
+                                                        <IconSkipForward size=15 />
+                                                        <span>"Next Episode"</span>
+                                                    </Button>
                                                 }
-                                            >
-                                                <div class="mined-words-list">
-                                                    <For
-                                                        each=move || episode_mined_words.get()
-                                                        key=|w| w.id
-                                                        children=move |item| {
-                                                            let seek_sec = item.timestamp_ms as f64 / 1000.0;
-                                                            let ts = format_duration_sec(seek_sec);
-                                                            view! {
-                                                                <div class="mined-word-item">
-                                                                    <div class="mined-word-top">
-                                                                        <Button
-                                                                            variant=ButtonVariant::Ghost
-                                                                            size=ButtonSize::Small
-                                                                            accessible_label="Jump to this line in the video"
-                                                                            on_press=Callback::new(move |_| {
-                                                                                episode_ended.set(false);
-                                                                                seek_to(seek_sec);
-                                                                                if let Some(Some(v)) = video_ref.try_get_untracked() {
-                                                                                    let _ = v.play();
-                                                                                }
-                                                                            })
-                                                                        >
-                                                                            {ts}
-                                                                        </Button>
-                                                                        <div class="mined-word-head">
-                                                                            <strong>{item.word.clone()}</strong>
-                                                                            {item.reading.clone().map(|r| view! {
-                                                                                <span class="mined-word-reading">{format!(" ({r})")}</span>
-                                                                            })}
-                                                                        </div>
+                                            })
+                                        }}
+                                        <Button
+                                            variant=ButtonVariant::Secondary
+                                            on_press=Callback::new(move |_| {
+                                                episode_ended.set(false);
+                                                seek_to(0.0);
+                                                if let Some(Some(v)) = video_ref.try_get_untracked() {
+                                                    let _ = v.play();
+                                                }
+                                            })
+                                        >
+                                            <IconRotateCcw size=15 />
+                                            <span>"Replay Episode"</span>
+                                        </Button>
+                                    </div>
+
+                                    <div class="episode-end-mined">
+                                        <h4>
+                                            {move || format!("Words Mined in This Episode ({})", episode_mined_words.get().len())}
+                                        </h4>
+                                        <Show
+                                            when=move || !episode_mined_words.get().is_empty()
+                                            fallback=move || view! {
+                                                <p class="miiru-muted-note">
+                                                    "No words mined during this episode yet."
+                                                </p>
+                                            }
+                                        >
+                                            <div class="mined-words-list">
+                                                <For
+                                                    each=move || episode_mined_words.get()
+                                                    key=|w| w.id
+                                                    children=move |item| {
+                                                        let seek_sec = item.timestamp_ms as f64 / 1000.0;
+                                                        let ts = format_duration_sec(seek_sec);
+                                                        view! {
+                                                            <div class="mined-word-item">
+                                                                <div class="mined-word-top">
+                                                                    <Button
+                                                                        variant=ButtonVariant::Ghost
+                                                                        size=ButtonSize::Small
+                                                                        accessible_label="Jump to this line in the video"
+                                                                        on_press=Callback::new(move |_| {
+                                                                            episode_ended.set(false);
+                                                                            seek_to(seek_sec);
+                                                                            if let Some(Some(v)) = video_ref.try_get_untracked() {
+                                                                                let _ = v.play();
+                                                                            }
+                                                                        })
+                                                                    >
+                                                                        {ts}
+                                                                    </Button>
+                                                                    <div class="mined-word-head">
+                                                                        <strong>{item.word.clone()}</strong>
+                                                                        {item.reading.clone().map(|r| view! {
+                                                                            <span class="mined-word-reading">{format!(" ({r})")}</span>
+                                                                        })}
                                                                     </div>
-                                                                    {(!item.sentence.trim().is_empty()).then(|| view! {
-                                                                        <div class="mined-word-sentence">{item.sentence.clone()}</div>
-                                                                    })}
                                                                 </div>
-                                                            }
+                                                                {(!item.sentence.trim().is_empty()).then(|| view! {
+                                                                    <div class="mined-word-sentence">{item.sentence.clone()}</div>
+                                                                })}
+                                                            </div>
                                                         }
-                                                    />
-                                                </div>
-                                            </Show>
-                                        </div>
-                                    </Section>
+                                                    }
+                                                />
+                                            </div>
+                                        </Show>
+                                    </div>
                                 </div>
-                            </div>
+                            </PlayerDialog>
                         </Show>
                     }
                     controls=move || {
@@ -5014,6 +5727,16 @@ pub fn PlayerPage(
                                                 .collect_view()
                                         }}
                                         <PlayerControlSeparator />
+                                        <PlayerControlButton
+                                            label="Quick settings"
+                                            class="player-quick-settings-trigger"
+                                            priority=PlayerControlPriority::Primary
+                                            icon=|| view! { <IconSliders size=15 /> }.into_any()
+                                            on_press=Callback::new(move |_| {
+                                                settings_open.set(false);
+                                                quick_settings_open.set(true);
+                                            })
+                                        />
                                         <PlayerControlButton
                                             label="Settings"
                                             active=settings_open
@@ -5291,66 +6014,6 @@ pub fn PlayerPage(
                 </MediaPlayer>
                 </PlayerLayout>
                         <div class="player-actions" role="group" aria-label="Episode actions">
-                            <div class="player-action-group player-episode-selectors" role="group" aria-label="Episode selection">
-                            <Show when=move || { video_groups.get().len() > 1 }>
-                                <select
-                                    class="ak-input season-select"
-                                    aria-label="Season" title="Season"
-                                    prop:value=move || active_group_key.get()
-                                    on:change=move |ev| {
-                                        let el: HtmlElement = event_target(&ev);
-                                        let _ = el.blur();
-                                        let next_key = event_target_value(&ev);
-                                        if let Some(group) = video_groups.get_untracked().into_iter().find(|g| g.key == next_key)
-                                            && let Some(first) = group.files.first()
-                                        {
-                                            switch_episode(first.file_id);
-                                        }
-                                    }
-                                >
-                                    <For
-                                        each=move || video_groups.get()
-                                        key=|g| g.key.clone()
-                                        children=move |group| {
-                                            let label = format!("{} ({})", group.label, group.files.len());
-                                            view! {
-                                                <option value=group.key>{label}</option>
-                                            }
-                                        }
-                                    />
-                                </select>
-                            </Show>
-
-                            <Show when=move || {
-                                active_group_files.get().len() > 1
-                                    || stream_info.get().map(|s| s.files.len() > 1).unwrap_or(false)
-                            }>
-                                <select
-                                    class="ak-input file-select"
-                                    aria-label="Episode" title="Episode"
-                                    prop:value=move || selected_file_id.get().to_string()
-                                    on:change=move |ev| {
-                                        let el: HtmlElement = event_target(&ev);
-                                        let _ = el.blur();
-                                        if let Ok(fid) = event_target_value(&ev).parse::<usize>() {
-                                            switch_episode(fid);
-                                        }
-                                    }
-                                >
-                                    <For
-                                        each=move || active_group_files.get()
-                                        key=|f| f.file_id
-                                        children=move |file| {
-                                            let label = short_episode_label(&file.name, file.length);
-                                            view! {
-                                                <option value=file.file_id.to_string()>{label}</option>
-                                            }
-                                        }
-                                    />
-                                </select>
-                            </Show>
-
-                            </div>
                             <div class="player-action-group player-study-actions" role="group" aria-label="Study and library">
                             <Button
                                 variant=ButtonVariant::Ghost
@@ -5505,652 +6168,17 @@ pub fn PlayerPage(
                     </AkNotice>
                 </Show>
 
-                <EpisodeStatistics
-                    track=subtitle_track offset_ms=subtitle_offset_ms deck_words=anki_words
-                    seek=Callback::new(move |sec| { episode_ended.try_set(false); seek_to(sec); })
-                />
-
-                <div class="airplane-subtitle-tools"
-                    hidden=move || airplane_active.get() && !airplane_tracks_open.get()
-                    role=move || airplane_active.get().then_some("dialog")
-                    aria-modal=move || airplane_active.get().then_some("true")
-                    aria-label=move || airplane_active.get().then_some("Miiru subtitle sources")
-                >
-                <Show when=move || airplane_active.get()>
-                    <button type="button" class="airplane-subtitle-close" node_ref=airplane_subtitle_close
-                        on:click=move |_| close_airplane_tracks()>"Return to cockpit"</button>
-                </Show>
-                <Section
-                    title="Subtitles"
-                    class="subtitle-drawer"
-                >
-                    <div class="miiru-section-toolbar">
-                        <div>
-                            <p class="miiru-muted-note">
-                                {move || {
-                                    subtitle_track
-                                        .get()
-                                        .map(|t| format!("Primary: {} ({} cues)", t.label, t.cues.len()))
-                                        .unwrap_or_else(|| "No subtitle track selected.".to_string())
-                                }}
-                            </p>
-                            {move || {
-                                secondary_subtitle_track.get().map(|t| view! {
-                                    <p class="miiru-muted-note secondary-sub-summary">
-                                        {format!("Secondary: {} ({} cues) · {}", t.label, t.cues.len(), key_hint(Action::Peek))}
-                                    </p>
-                                })
-                            }}
-                        </div>
-
-                        <div class="sub-drawer-controls">
-                            <div class="sub-offset-box">
-                                <span class="ak-field-label">"Timing"</span>
-                                <Button
-                                    variant=ButtonVariant::Secondary
-                                    size=ButtonSize::Small
-                                    accessible_label="Delay subtitles -0.5s"
-                                    on_press=Callback::new(move |_| {
-                                        subtitle_offset_ms.update(|o| *o -= 500);
-                                        send_heartbeat_now();
-                                    })
-                                >
-                                    "-0.5s"
-                                </Button>
-                                <Badge tone=Tone::Neutral>
-                                    {move || format!("{:+.1}s", subtitle_offset_ms.get() as f64 / 1000.0)}
-                                </Badge>
-                                <Button
-                                    variant=ButtonVariant::Secondary
-                                    size=ButtonSize::Small
-                                    accessible_label="Advance subtitles +0.5s"
-                                    on_press=Callback::new(move |_| {
-                                        subtitle_offset_ms.update(|o| *o += 500);
-                                        send_heartbeat_now();
-                                    })
-                                >
-                                    "+0.5s"
-                                </Button>
-                                <Show when=move || subtitle_track.with(Option::is_some)>
-                                    <Button
-                                        variant=ButtonVariant::Secondary
-                                        size=ButtonSize::Small
-                                        accessible_label="Align subtitle cue to current playback time"
-                                        on_press=Callback::new(move |_| sync_current_or_nearest_cue())
-                                    >
-                                        "Sync to playback"
-                                    </Button>
-                                </Show>
-                                <Show when=move || subtitle_offset_ms.get() != 0>
-                                    <Button
-                                        variant=ButtonVariant::Ghost
-                                        size=ButtonSize::Small
-                                        on_press=Callback::new(move |_| {
-                                            subtitle_offset_ms.set(0);
-                                            send_heartbeat_now();
-                                        })
-                                    >
-                                        "Reset"
-                                    </Button>
-                                </Show>
-                            </div>
-
-                            <Show when=move || secondary_subtitle_track.with(Option::is_some)>
-                                <div class="sub-offset-box">
-                                    <span class="ak-field-label">"Secondary timing"</span>
-                                    <Button
-                                        variant=ButtonVariant::Secondary
-                                        size=ButtonSize::Small
-                                        accessible_label="Delay secondary subtitle -0.5s"
-                                        on_press=Callback::new(move |_| {
-                                            secondary_subtitle_offset_ms.update(|o| *o -= 500);
-                                            send_heartbeat_now();
-                                        })
-                                    >
-                                        "-0.5s"
-                                    </Button>
-                                    <Badge tone=Tone::Neutral>
-                                        {move || format!("{:+.1}s", secondary_subtitle_offset_ms.get() as f64 / 1000.0)}
-                                    </Badge>
-                                    <Button
-                                        variant=ButtonVariant::Secondary
-                                        size=ButtonSize::Small
-                                        accessible_label="Advance secondary subtitle +0.5s"
-                                        on_press=Callback::new(move |_| {
-                                            secondary_subtitle_offset_ms.update(|o| *o += 500);
-                                            send_heartbeat_now();
-                                        })
-                                    >
-                                        "+0.5s"
-                                    </Button>
-                                    <Show when=move || secondary_subtitle_offset_ms.get() != 0>
-                                        <Button
-                                            variant=ButtonVariant::Ghost
-                                            size=ButtonSize::Small
-                                            on_press=Callback::new(move |_| {
-                                                secondary_subtitle_offset_ms.set(0);
-                                                send_heartbeat_now();
-                                            })
-                                        >
-                                            "Reset"
-                                        </Button>
-                                    </Show>
-                                    <Button
-                                        variant=ButtonVariant::Ghost
-                                        size=ButtonSize::Small
-                                        on_press=Callback::new(move |_| {
-                                            secondary_subtitle_track.set(None);
-                                            secondary_subtitle_offset_ms.set(0);
-                                            secondary_pinned.set(false);
-                                            send_heartbeat_now();
-                                        })
-                                    >
-                                        "Clear secondary"
-                                    </Button>
-                                </div>
-                            </Show>
-                        </div>
+                <Show when=move || airplane_active.get() && airplane_tracks_open.get()>
+                    <div class="airplane-subtitle-tools"
+                        role="dialog"
+                        aria-modal="true"
+                        aria-label="Miiru subtitle sources"
+                    >
+                        <button type="button" class="airplane-subtitle-close" node_ref=airplane_subtitle_close
+                            on:click=move |_| close_airplane_tracks()>"Return to cockpit"</button>
+                        {subtitle_settings.get_value().run()}
                     </div>
-                    <Show when=move || !is_youtube.get()>
-                        <SegmentedPicker
-                            name="player-sub-source"
-                            label="Subtitle source"
-                            size=ButtonSize::Small
-                            items=vec![
-                                PickerItem::new("jimaku", "Jimaku.cc"),
-                                PickerItem::new("embedded", "Embedded"),
-                                PickerItem::new("local", "Local file"),
-                            ]
-                            selected=Signal::derive(move || match sub_drawer_tab.get() {
-                                SubtitleDrawerTab::Jimaku => "jimaku".to_string(),
-                                SubtitleDrawerTab::Embedded => "embedded".to_string(),
-                                SubtitleDrawerTab::LocalFile => "local".to_string(),
-                            })
-                            on_change=Callback::new(move |val: String| {
-                                sub_drawer_tab.set(match val.as_str() {
-                                    "embedded" => SubtitleDrawerTab::Embedded,
-                                    "local" => SubtitleDrawerTab::LocalFile,
-                                    _ => SubtitleDrawerTab::Jimaku,
-                                });
-                            })
-                        />
-                    </Show>
-
-                    <Show when=move || !is_youtube.get() && sub_drawer_tab.get() == SubtitleDrawerTab::Jimaku>
-                        <div class="jimaku-panel">
-                            <div class="jimaku-search-row">
-                                <input
-                                    class="ak-input miiru-flex-1"
-                                    type="text"
-                                    placeholder="Title on Jimaku.cc..."
-                                    prop:value=move || jimaku_query.get()
-                                    on:input=move |ev| jimaku_query.set(event_target_value(&ev))
-                                />
-                                <input
-                                    class="ak-input episode-input"
-                                    type="number"
-                                    min="1"
-                                    placeholder="Episode #"
-                                    prop:value=move || jimaku_episode.get()
-                                    on:input=move |ev| jimaku_episode.set(event_target_value(&ev))
-                                />
-                                <Button
-                                    variant=ButtonVariant::Primary
-                                    disabled=Signal::derive(move || jimaku_busy.get())
-                                    on_press=Callback::new(move |_| do_jimaku_search())
-                                >
-                                    {move || if jimaku_busy.get() { "Searching..." } else { "Search Jimaku" }}
-                                </Button>
-                            </div>
-
-                            <Show when=move || jimaku_status.get().is_some()>
-                                <AkNotice tone=Tone::Info announce=true>
-                                    {move || jimaku_status.get().unwrap_or_default()}
-                                </AkNotice>
-                            </Show>
-
-                            <div class="jimaku-columns">
-                                <div class="jimaku-list" hidden=move || jimaku_entries.with(Vec::is_empty)>
-                                    <h4>"Matches"</h4>
-                                    <For
-                                        each=move || jimaku_entries.get()
-                                        key=|e| e.id
-                                        children=move |entry| {
-                                            let e_clone = entry.clone();
-                                            let eid = entry.id;
-                                            let is_sel = move || {
-                                                jimaku_selected_entry.get().map(|s| s.id) == Some(eid)
-                                            };
-                                            view! {
-                                                <button
-                                                    type="button"
-                                                    class=move || if is_sel() { "list-item-btn active" } else { "list-item-btn" }
-                                                    on:click=move |_| load_jimaku_entry(e_clone.clone())
-                                                >
-                                                    <strong>{entry.name.clone()}</strong>
-                                                    {entry.japanese_name.clone().map(|ja| view! { <span class="text-sub">{ja}</span> })}
-                                                </button>
-                                            }
-                                        }
-                                    />
-                                </div>
-
-                                <div class="jimaku-list" hidden=move || jimaku_files.with(Vec::is_empty)>
-                                    <h4>"Subtitle files"</h4>
-                                    <For
-                                        each=move || jimaku_files.get()
-                                        key=|f| f.url.clone()
-                                        children=move |file| {
-                                            let file_browse = file.clone();
-                                            let furl = file.url.clone();
-                                            let fname = file.name.clone();
-                                            let furl_sec = file.url.clone();
-                                            let fname_sec = file.name.clone();
-                                            let is_zip = is_archive_filename(&fname);
-                                            view! {
-                                                <div class="jimaku-file-row">
-                                                    <span class="jimaku-file-name">{file.name.clone()}</span>
-                                                    <span class="text-sub">{format_bytes(file.size)}</span>
-                                                    {is_zip.then(|| {
-                                                        let zip_file = file_browse.clone();
-                                                        view! {
-                                                            <Button
-                                                                variant=ButtonVariant::Secondary
-                                                                size=ButtonSize::Small
-                                                                accessible_label="Open and choose any subtitle file inside this archive"
-                                                                disabled=Signal::derive(move || jimaku_archive_busy.get())
-                                                                on_press=Callback::new(move |_| {
-                                                                    let zf = zip_file.clone();
-                                                                    jimaku_archive_source.set(Some(zf.clone()));
-                                                                    jimaku_archive_entries.set(Vec::new());
-                                                                    jimaku_archive_filter.set(String::new());
-                                                                    jimaku_archive_busy.set(true);
-                                                                    jimaku_status.set(None);
-                                                                    leptos::task::spawn_local(async move {
-                                                                        match api::fetch_jimaku_archive_files(&zf.url, &zf.name).await {
-                                                                            Ok(entries) => {
-                                                                                jimaku_archive_entries.try_set(entries);
-                                                                            }
-                                                                            Err(e) => {
-                                                                                jimaku_status.try_set(Some(e));
-                                                                            }
-                                                                        }
-                                                                        jimaku_archive_busy.try_set(false);
-                                                                    });
-                                                                })
-                                                            >
-                                                                "Browse Pack"
-                                                            </Button>
-                                                        }
-                                                    })}
-                                                    <Button
-                                                        variant=ButtonVariant::Primary
-                                                        size=ButtonSize::Small
-                                                        on_press=Callback::new(move |_| {
-                                                            let u = furl.clone();
-                                                            let n = fname.clone();
-                                                            let ep = jimaku_episode.get_untracked().trim().parse::<u32>().ok();
-                                                            let cur_fname = active_file_name.get_untracked();
-                                                            let cur_season = parse_season_number(&cur_fname);
-                                                            jimaku_busy.set(true);
-                                                            leptos::task::spawn_local(async move {
-                                                                match api::download_jimaku_subtitle_with_opts(
-                                                                    &u,
-                                                                    &n,
-                                                                    None,
-                                                                    ep,
-                                                                    cur_season,
-                                                                    Some(&cur_fname),
-                                                                )
-                                                                .await
-                                                                {
-                                                                    Ok(track) => {
-                                                                        jimaku_status.try_set(Some(format!(
-                                                                            "Loaded {} ({} cues)",
-                                                                            track.label,
-                                                                            track.cues.len()
-                                                                        )));
-                                                                        subtitle_track.try_set(Some(track));
-                                                                        subtitles_enabled.try_set(true);
-                                                                        send_heartbeat_now();
-                                                                    }
-                                                                    Err(e) => {
-                                                                        jimaku_status.try_set(Some(e));
-                                                                    }
-                                                                }
-                                                                jimaku_busy.try_set(false);
-                                                            });
-                                                        })
-                                                    >
-                                                        {if is_zip { "Auto-Load Ep" } else { "Load" }}
-                                                    </Button>
-                                                    <Button
-                                                        variant=ButtonVariant::Secondary
-                                                        size=ButtonSize::Small
-                                                        accessible_label="Load as hidden secondary translation"
-                                                        on_press=Callback::new(move |_| {
-                                                            let u = furl_sec.clone();
-                                                            let n = fname_sec.clone();
-                                                            let ep = jimaku_episode.get_untracked().trim().parse::<u32>().ok();
-                                                            let cur_fname = active_file_name.get_untracked();
-                                                            let cur_season = parse_season_number(&cur_fname);
-                                                            jimaku_busy.set(true);
-                                                            leptos::task::spawn_local(async move {
-                                                                match api::download_jimaku_subtitle_with_opts(
-                                                                    &u,
-                                                                    &n,
-                                                                    None,
-                                                                    ep,
-                                                                    cur_season,
-                                                                    Some(&cur_fname),
-                                                                )
-                                                                .await
-                                                                {
-                                                                    Ok(track) => {
-                                                                        jimaku_status.try_set(Some(format!(
-                                                                            "Loaded secondary {} ({} cues)",
-                                                                            track.label,
-                                                                            track.cues.len()
-                                                                        )));
-                                                                        secondary_subtitle_track.try_set(Some(track));
-                                                                        subtitles_enabled.try_set(true);
-                                                                        send_heartbeat_now();
-                                                                    }
-                                                                    Err(e) => {
-                                                                        jimaku_status.try_set(Some(e));
-                                                                    }
-                                                                }
-                                                                jimaku_busy.try_set(false);
-                                                            });
-                                                        })
-                                                    >
-                                                        "Load 2nd"
-                                                    </Button>
-                                                </div>
-                                            }
-                                        }
-                                    />
-                                </div>
-                            </div>
-
-                            {move || {
-                                jimaku_archive_source.get().map(|zip_src| {
-                                    let zip_url = zip_src.url.clone();
-                                    let zip_name = zip_src.name.clone();
-                                    view! {
-                                        <div class="archive-browser">
-                                            <Section>
-                                                <div class="miiru-section-toolbar">
-                                                    <div>
-                                                        <h4>{format!("Archive Contents: {}", zip_name)}</h4>
-                                                        <p class="miiru-muted-note">
-                                                            {move || {
-                                                                if jimaku_archive_busy.get() {
-                                                                    "Extracting subtitle list from archive...".to_string()
-                                                                } else {
-                                                                    format!("{} subtitle files inside pack — choose any file to load", jimaku_archive_entries.get().len())
-                                                                }
-                                                            }}
-                                                        </p>
-                                                    </div>
-                                                    <Button
-                                                        variant=ButtonVariant::Ghost
-                                                        size=ButtonSize::Small
-                                                        on_press=Callback::new(move |_| {
-                                                            jimaku_archive_source.set(None);
-                                                            jimaku_archive_entries.set(Vec::new());
-                                                        })
-                                                    >
-                                                        "Close"
-                                                    </Button>
-                                                </div>
-
-                                                <input
-                                                    class="ak-input"
-                                                    type="text"
-                                                    placeholder="Filter inside pack (e.g. S02, 05, WebRip)..."
-                                                    prop:value=move || jimaku_archive_filter.get()
-                                                    on:input=move |ev| jimaku_archive_filter.set(event_target_value(&ev))
-                                                />
-
-                                            <div class="archive-entry-list">
-                                                <For
-                                                    each=move || {
-                                                        let needle = jimaku_archive_filter.get().trim().to_ascii_lowercase();
-                                                        jimaku_archive_entries
-                                                            .get()
-                                                            .into_iter()
-                                                            .filter(|e| needle.is_empty() || e.path.to_ascii_lowercase().contains(&needle))
-                                                            .collect::<Vec<_>>()
-                                                    }
-                                                    key=|e| e.path.clone()
-                                                    children=move |entry| {
-                                                        let e_path = entry.path.clone();
-                                                        let u = zip_url.clone();
-                                                        let n = zip_name.clone();
-                                                        let e_path_sec = entry.path.clone();
-                                                        let u_sec = zip_url.clone();
-                                                        let n_sec = zip_name.clone();
-                                                        let tag = match (entry.season, entry.episode) {
-                                                            (Some(s), Some(ep)) => Some(format!("S{s:02} · Ep {ep:02}")),
-                                                            (None, Some(ep)) => Some(format!("Ep {ep:02}")),
-                                                            (Some(s), None) => Some(format!("Season {s}")),
-                                                            (None, None) => None,
-                                                        };
-                                                        view! {
-                                                            <div class="jimaku-file-row">
-                                                                {tag.map(|t| view! { <Badge tone=Tone::Info>{t}</Badge> })}
-                                                                <span class="jimaku-file-name">{entry.path.clone()}</span>
-                                                                <span class="miiru-muted-note">{format_bytes(entry.size)}</span>
-                                                                <Button
-                                                                    variant=ButtonVariant::Primary
-                                                                    size=ButtonSize::Small
-                                                                    disabled=Signal::derive(move || jimaku_busy.get())
-                                                                    on_press=Callback::new(move |_| {
-                                                                        let u2 = u.clone();
-                                                                        let n2 = n.clone();
-                                                                        let p2 = e_path.clone();
-                                                                        jimaku_busy.set(true);
-                                                                        leptos::task::spawn_local(async move {
-                                                                            match api::download_jimaku_subtitle_with_opts(
-                                                                                &u2,
-                                                                                &n2,
-                                                                                Some(&p2),
-                                                                                None,
-                                                                                None,
-                                                                                None,
-                                                                            )
-                                                                            .await
-                                                                            {
-                                                                                Ok(track) => {
-                                                                                    jimaku_status.try_set(Some(format!(
-                                                                                        "Loaded {} ({} cues)",
-                                                                                        track.label,
-                                                                                        track.cues.len()
-                                                                                    )));
-                                                                                    subtitle_track.try_set(Some(track));
-                                                                                    subtitles_enabled.try_set(true);
-                                                                                    send_heartbeat_now();
-                                                                                }
-                                                                                Err(e) => {
-                                                                                    jimaku_status.try_set(Some(e));
-                                                                                }
-                                                                            }
-                                                                            jimaku_busy.try_set(false);
-                                                                        });
-                                                                    })
-                                                                >
-                                                                    "Load"
-                                                                </Button>
-                                                                <Button
-                                                                    variant=ButtonVariant::Secondary
-                                                                    size=ButtonSize::Small
-                                                                    accessible_label="Load as hidden secondary translation"
-                                                                    disabled=Signal::derive(move || jimaku_busy.get())
-                                                                    on_press=Callback::new(move |_| {
-                                                                        let u2 = u_sec.clone();
-                                                                        let n2 = n_sec.clone();
-                                                                        let p2 = e_path_sec.clone();
-                                                                        jimaku_busy.set(true);
-                                                                        leptos::task::spawn_local(async move {
-                                                                            match api::download_jimaku_subtitle_with_opts(
-                                                                                &u2,
-                                                                                &n2,
-                                                                                Some(&p2),
-                                                                                None,
-                                                                                None,
-                                                                                None,
-                                                                            )
-                                                                            .await
-                                                                            {
-                                                                                Ok(track) => {
-                                                                                    jimaku_status.try_set(Some(format!(
-                                                                                        "Loaded secondary {} ({} cues)",
-                                                                                        track.label,
-                                                                                        track.cues.len()
-                                                                                    )));
-                                                                                    secondary_subtitle_track.try_set(Some(track));
-                                                                                    subtitles_enabled.try_set(true);
-                                                                                    send_heartbeat_now();
-                                                                                }
-                                                                                Err(e) => {
-                                                                                    jimaku_status.try_set(Some(e));
-                                                                                }
-                                                                            }
-                                                                            jimaku_busy.try_set(false);
-                                                                        });
-                                                                    })
-                                                                >
-                                                                    "Load 2nd"
-                                                                </Button>
-                                                            </div>
-                                                        }
-                                                    }
-                                                />
-                                            </div>
-                                        </Section>
-                                        </div>
-                                    }
-                                })
-                            }}
-                        </div>
-                    </Show>
-
-                    <Show when=move || is_youtube.get() || sub_drawer_tab.get() == SubtitleDrawerTab::Embedded>
-                        <div class="embedded-panel">
-                            <Show when=move || !is_youtube.get()>
-                                <div class="ak-cluster">
-                                    <Button
-                                        variant=ButtonVariant::Primary
-                                        disabled=Signal::derive(move || embedded_busy.get())
-                                        on_press=Callback::new(move |_| load_embedded_subs(None, false))
-                                    >
-                                        {move || if embedded_busy.get() { "Scanning MKV..." } else { "Scan & Auto-Extract Japanese Track" }}
-                                    </Button>
-                                    <Button
-                                        variant=ButtonVariant::Secondary
-                                        disabled=Signal::derive(move || embedded_busy.get())
-                                        on_press=Callback::new(move |_| auto_extract_secondary_embedded())
-                                    >
-                                        "Scan & Auto-Extract Secondary Track"
-                                    </Button>
-                                </div>
-                            </Show>
-
-                            <Show when=move || is_youtube.get() && embedded_busy.get() && embedded_list.with(|l| l.is_empty())>
-                                <p class="miiru-muted-note">"Loading YouTube subtitles..."</p>
-                            </Show>
-
-                            <Show when=move || is_youtube.get() && !embedded_busy.get() && embedded_list.with(|l| l.is_empty())>
-                                <p class="miiru-muted-note">"No subtitles or automatic captions found for this YouTube video."</p>
-                            </Show>
-
-                            <Show when=move || embedded_status.get().is_some()>
-                                <AkNotice tone=Tone::Info announce=true>
-                                    {move || embedded_status.get().unwrap_or_default()}
-                                </AkNotice>
-                            </Show>
-
-                            <div class="embedded-list">
-                                <For
-                                    each=move || embedded_list.get()
-                                    key=|t| t.stream_index
-                                    children=move |t| {
-                                        let sidx = t.stream_index;
-                                        let is_yt_track = t.codec.starts_with("youtube");
-                                        let label = if is_yt_track {
-                                            format!(
-                                                "[{}] {}",
-                                                t.language.clone().unwrap_or_else(|| "und".into()),
-                                                t.title.clone().unwrap_or_else(|| "Subtitle".into())
-                                            )
-                                        } else {
-                                            format!(
-                                                "#{} [{}] {} ({})",
-                                                t.stream_index,
-                                                t.language.clone().unwrap_or_else(|| "und".into()),
-                                                t.title.clone().unwrap_or_else(|| "Untitled".into()),
-                                                t.codec
-                                            )
-                                        };
-                                        view! {
-                                            <div class="embedded-track-chip">
-                                                <span class="embedded-track-label">{label}</span>
-                                                <Button
-                                                    variant=ButtonVariant::Primary
-                                                    size=ButtonSize::Small
-                                                    disabled=Signal::derive(move || embedded_busy.get())
-                                                    on_press=Callback::new(move |_| load_embedded_subs(Some(sidx), false))
-                                                >
-                                                    {if is_yt_track { "Load" } else { "Primary" }}
-                                                </Button>
-                                                <Button
-                                                    variant=ButtonVariant::Secondary
-                                                    size=ButtonSize::Small
-                                                    accessible_label="Load as hidden translation"
-                                                    disabled=Signal::derive(move || embedded_busy.get())
-                                                    on_press=Callback::new(move |_| load_embedded_subs(Some(sidx), true))
-                                                >
-                                                    {if is_yt_track { "Load 2nd" } else { "2nd" }}
-                                                </Button>
-                                            </div>
-                                        }
-                                    }
-                                />
-                            </div>
-                        </div>
-                    </Show>
-
-                    <Show when=move || !is_youtube.get() && sub_drawer_tab.get() == SubtitleDrawerTab::LocalFile>
-                        <div class="local-sub-grid">
-                            <div class="local-sub-panel">
-                                <strong>"Primary Subtitle File"</strong>
-                                <p class="miiru-muted-note">
-                                    "Select a .srt, .ass, .ssa, or .vtt file for your main subtitles."
-                                </p>
-                                <input
-                                    class="ak-input"
-                                    type="file"
-                                    accept=".srt,.ass,.ssa,.vtt"
-                                    on:change=move |ev| load_local_file(ev, false)
-                                />
-                            </div>
-                            <div class="local-sub-panel">
-                                <strong>"Secondary Translation File (Hidden until T)"</strong>
-                                <p class="miiru-muted-note">
-                                    "Load a translated .srt, .ass, .ssa, or .vtt file. Use the translation button to reveal it."
-                                </p>
-                                <input
-                                    class="ak-input"
-                                    type="file"
-                                    accept=".srt,.ass,.ssa,.vtt"
-                                    on:change=move |ev| load_local_file(ev, true)
-                                />
-                            </div>
-                        </div>
-                    </Show>
-                </Section>
-                </div>
+                </Show>
 
                 <Show when=move || show_mined_modal.get()>
                     {move || {

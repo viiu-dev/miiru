@@ -1,5 +1,5 @@
 use aikyatchi::{
-    Button, ButtonSize, ButtonVariant, EmptyState, NavItem, NavList, Notice, Section,
+    Button, ButtonSize, ButtonVariant, EmptyState, NavItem, NavList, Notice, Reveal, Section,
     ThemeId as AkThemeId, ThemeScope, Tone,
 };
 use leptos::prelude::*;
@@ -507,8 +507,16 @@ fn App() -> impl IntoView {
 
     let ak_theme = Signal::derive(move || to_ak_theme(settings.with(|s| s.theme)));
     let nav_current = Signal::derive(move || route.get().nav_key().to_string());
-    let is_player_stage =
-        Signal::derive(move || route.get() == ActiveRoute::Player && launch_state.get().is_some());
+    let player_nav_open = RwSignal::new(false);
+    let is_player_stage = Signal::derive(move || {
+        route.get() == ActiveRoute::Player && launch_state.with(Option::is_some)
+    });
+
+    Effect::new(move |_| {
+        if !is_player_stage.get() {
+            player_nav_open.set(false);
+        }
+    });
 
     let is_airplane_stage = Signal::derive(move || {
         is_player_stage.get()
@@ -573,46 +581,100 @@ fn App() -> impl IntoView {
                         settings.with(|s| s.ui.snow_effect) && !is_airplane_stage.get()
                     })
                 />
-                <header class="miiru-topbar">
+                <header class="miiru-topbar"
+                    on:pointerenter=move |ev| {
+                        if is_player_stage.get_untracked() && ev.pointer_type() == "mouse" {
+                            player_nav_open.set(true);
+                        }
+                    }
+                    on:pointerleave=move |ev| {
+                        let keyboard_focus = ev.current_target()
+                            .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
+                            .is_some_and(|el| el.query_selector(":focus-visible").ok().flatten().is_some());
+                        if ev.pointer_type() == "mouse" && !keyboard_focus {
+                            player_nav_open.set(false);
+                        }
+                    }
+                    on:focusout=move |ev| {
+                        let remains_inside = ev.related_target()
+                            .and_then(|target| target.dyn_into::<web_sys::Node>().ok())
+                            .zip(ev.current_target().and_then(|target| target.dyn_into::<web_sys::Element>().ok()))
+                            .is_some_and(|(target, header)| header.contains(Some(&target)) || header.matches(":hover").unwrap_or(false));
+                        if !remains_inside {
+                            player_nav_open.set(false);
+                        }
+                    }
+                    on:keydown=move |ev| {
+                        if ev.key() == "Escape" && is_player_stage.get_untracked() && player_nav_open.get_untracked() {
+                            ev.prevent_default();
+                            player_nav_open.set(false);
+                            if let Some(trigger) = document().get_element_by_id("miiru-player-nav-trigger")
+                                .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok())
+                            {
+                                let _ = trigger.focus();
+                            }
+                        }
+                    }
+                >
                     <div class="miiru-topbar-inner">
-                        <a
-                            href=move || format!("#{}", settings.with(|s| s.ui.resolved_landing().key()))
-                            class="miiru-brand"
-                            aria-label="Miiru home"
-                            on:click=move |ev| {
-                                ev.prevent_default();
-                                let landing = ActiveRoute::from_nav_section(
-                                    settings.with_untracked(|s| s.ui.resolved_landing()),
-                                );
-                                navigate_to(landing);
-                            }
-                        >
-                            <span class="miiru-brand-mark" aria-hidden="true">"観"</span>
-                        </a>
+                        <Show when=move || is_player_stage.get() fallback=move || view! {
+                            <a
+                                href=move || format!("#{}", settings.with(|s| s.ui.resolved_landing().key()))
+                                class="miiru-brand"
+                                aria-label="Miiru home"
+                                on:click=move |ev| {
+                                    ev.prevent_default();
+                                    let landing = ActiveRoute::from_nav_section(
+                                        settings.with_untracked(|s| s.ui.resolved_landing()),
+                                    );
+                                    navigate_to(landing);
+                                }
+                            >
+                                <span class="miiru-brand-mark" aria-hidden="true">"観"</span>
+                            </a>
+                        }>
+                            <Button
+                                class="miiru-player-nav-trigger"
+                                variant=ButtonVariant::Ghost
+                                accessible_label="Toggle primary navigation"
+                                on_press=Callback::new(move |_| player_nav_open.update(|open| *open = !*open))
+                                attr:id="miiru-player-nav-trigger"
+                                attr:aria-controls="miiru-primary-navigation"
+                                attr:aria-expanded=move || if player_nav_open.get() { "true" } else { "false" }
+                            >
+                                <span class="miiru-brand-mark" aria-hidden="true">"観"</span>
+                            </Button>
+                        </Show>
 
-                        {move || {
-                            let nav = settings.with(|s| s.ui.nav.clone());
-                            let mut items = Vec::with_capacity(6);
-                            if nav.search {
-                                items.push(make_nav_item("search", "Search", nav_icon_search));
-                            }
-                            if nav.library {
-                                items.push(make_nav_item("library", "Library", nav_icon_library));
-                            }
-                            if nav.player {
-                                items.push(make_nav_item("player", "Player", nav_icon_player));
-                            }
-                            if nav.study {
-                                items.push(make_nav_item("study", "Study", nav_icon_study));
-                            }
-                            if nav.statistics {
-                                items.push(make_nav_item("statistics", "Statistics", nav_icon_statistics));
-                            }
-                            items.push(make_nav_item("settings", "Settings", nav_icon_settings));
-                            view! {
-                                <NavList icons_only=true class="miiru-topbar-nav" label="Primary navigation" items=items current=nav_current />
-                            }
-                        }}
+                        <Reveal
+                            open=Signal::derive(move || !is_player_stage.get() || player_nav_open.get())
+                            attr:id="miiru-primary-navigation"
+                            class:miiru-topbar-menu=true
+                        >
+                            {move || {
+                                let nav = settings.with(|s| s.ui.nav.clone());
+                                let mut items = Vec::with_capacity(6);
+                                if nav.search {
+                                    items.push(make_nav_item("search", "Search", nav_icon_search));
+                                }
+                                if nav.library {
+                                    items.push(make_nav_item("library", "Library", nav_icon_library));
+                                }
+                                if nav.player {
+                                    items.push(make_nav_item("player", "Player", nav_icon_player));
+                                }
+                                if nav.study {
+                                    items.push(make_nav_item("study", "Study", nav_icon_study));
+                                }
+                                if nav.statistics {
+                                    items.push(make_nav_item("statistics", "Statistics", nav_icon_statistics));
+                                }
+                                items.push(make_nav_item("settings", "Settings", nav_icon_settings));
+                                view! {
+                                    <NavList icons_only=true class="miiru-topbar-nav" label="Primary navigation" items=items current=nav_current />
+                                }
+                            }}
+                        </Reveal>
                     </div>
                 </header>
 
@@ -813,6 +875,7 @@ fn App() -> impl IntoView {
                         children=move |_| view! {
                             <div style:display=move || if route.get() == ActiveRoute::Player { "block" } else { "none" }>
                                 <PlayerPage
+                                    active=is_player_stage
                                     launch=launch_state
                                     settings=settings
                                     saved_settings=saved_settings

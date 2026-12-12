@@ -356,9 +356,6 @@ pub fn Transcript(
     });
 
     let rows = Memo::new(move |_| {
-        if !open.get() {
-            return Vec::new();
-        }
         let (scroll, height) = viewport.get();
         let pinned = focused.get().or_else(|| active_match_row.get());
         visible_rows(scroll, height, count.get(), pinned)
@@ -485,6 +482,7 @@ pub fn Transcript(
         <aside class="ak-player-sidebar miiru-transcript" aria-label="Subtitle Cues"
             data-open=move || open.get().then_some("")
             aria-hidden=move || (!open.get()).then_some("true")
+            inert=move || !open.get()
             on:keydown=navigate>
             <header class="ak-player-sidebar-header">
                 <div class="ak-player-sidebar-heading miiru-transcript-tabs">
@@ -609,8 +607,8 @@ pub fn Transcript(
                         });
                     }
                 }>
-                <Show when=move || open.get() && count.get() == 0>
-                    <div class="ak-player-sidebar-empty">"No subtitle track loaded yet. Pick one from the Subtitle Manager below."</div>
+                <Show when=move || count.get() == 0>
+                    <div class="ak-player-sidebar-empty">"Open Quick settings to load a subtitle track."</div>
                 </Show>
                 <div class="miiru-transcript-canvas" role="list"
                     style:height=move || format!("{}px", count.get() * ROW_HEIGHT)>
@@ -683,7 +681,7 @@ pub fn Transcript(
                     }/>
                 </div>
             </div>
-            <Show when=move || open.get() && sidebar_tab.get() == SidebarTab::Grammar>
+            <Show when=move || sidebar_tab.get() == SidebarTab::Grammar>
                 <div class="ak-player-sidebar-list miiru-ep-grammar">
                     <div class="miiru-ep-grammar-bar">
                         <SegmentedPicker
