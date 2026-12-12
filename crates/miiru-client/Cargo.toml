@@ -42,6 +42,7 @@ features = [
     "Selection",
     "Element",
     "HtmlElement",
+    "HtmlDialogElement",
     "HtmlVideoElement",
     "HtmlCanvasElement",
     "CanvasRenderingContext2d",

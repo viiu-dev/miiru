@@ -107,7 +107,19 @@ async fn drain() {
                             previous.secondary_subtitle_track_data;
                     }
                 }
-                list.insert(0, saved);
+                let index = if miiru_shared::is_bonus_video(&saved.file_name) {
+                    list.iter()
+                        .position(|s| {
+                            s.info_hash == saved.info_hash
+                                && s.user_id == saved.user_id
+                                && s.position_sec > 0.0
+                                && !miiru_shared::is_bonus_video(&s.file_name)
+                        })
+                        .map_or(0, |i| i + 1)
+                } else {
+                    0
+                };
+                list.insert(index, saved);
             });
         }
     }

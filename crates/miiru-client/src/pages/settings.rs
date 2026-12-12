@@ -1340,6 +1340,13 @@ pub fn SettingsPage(
                                             })
                                         />
                                         <Checkbox
+                                            label="Show stream info"
+                                            checked=Signal::derive(move || settings.with(|s| s.general.show_stream_info))
+                                            on_change=Callback::new(move |checked| {
+                                                settings.update(|s| s.general.show_stream_info = checked);
+                                            })
+                                        />
+                                        <Checkbox
                                             label="Black video borders"
                                             checked=Signal::derive(move || settings.get().general.pitch_black_video_borders)
                                             on_change=Callback::new(move |checked| {
