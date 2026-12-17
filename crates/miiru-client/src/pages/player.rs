@@ -48,7 +48,8 @@ use dialogs::{PlayerDialog, PlayerQuickSettings, QuickSettingsTab};
 use downloads::EpisodeDownload;
 use notice::{Notice, NoticeAction, Notices};
 use wasm_bindgen::{JsCast, closure::Closure};
-use web_sys::{FileReader, HtmlElement, HtmlInputElement};
+use wasm_bindgen_futures::JsFuture;
+use web_sys::{File, FileReader, HtmlElement, HtmlInputElement};
 
 use aikyatchi::{
     Badge, BufferedRange, Button, ButtonSize, ButtonVariant, Checkbox, EmptyState, LoadingSpinner,
@@ -78,6 +79,22 @@ enum SubtitleDrawerTab {
     Jimaku,
     Embedded,
     LocalFile,
+}
+
+async fn read_local_subtitle(file: &File) -> Option<String> {
+    let reader = FileReader::new().ok()?;
+    // Keep readAsText's encoding/BOM handling. A native Promise resolver can
+    // handle the terminal event without a leaked Rust callback capturing reader.
+    let done = js_sys::Promise::new(&mut |resolve, reject| {
+        reader.set_onloadend(Some(&resolve));
+        if let Err(error) = reader.read_as_text(file) {
+            let _ = reject.call1(&wasm_bindgen::JsValue::UNDEFINED, &error);
+        }
+    });
+    let result = JsFuture::from(done).await;
+    reader.set_onloadend(None);
+    result.ok()?;
+    reader.result().ok()?.as_string()
 }
 
 fn suggest_anime_search_query(raw: &str) -> String {
@@ -3996,44 +4013,36 @@ pub fn PlayerPage(
             return;
         };
         let fname = file.name();
-        let strip = settings.get_untracked().subtitles.strip_ass_tags;
+        let strip = settings.with_untracked(|s| s.subtitles.strip_ass_tags);
 
-        let Ok(reader) = FileReader::new() else {
-            return;
-        };
-        let reader_clone = reader.clone();
-        let onload = Closure::wrap(Box::new(move |_e: web_sys::Event| {
-            if let Ok(result) = reader_clone.result() {
-                if let Some(text) = result.as_string() {
-                    let lang = if as_secondary {
-                        None
-                    } else {
-                        Some("ja".to_string())
-                    };
-                    let id_prefix = if as_secondary { "local-sec" } else { "local" };
-                    let track = parse_subtitle_content(
-                        format!("{id_prefix}-{fname}"),
-                        fname.clone(),
-                        lang,
-                        &fname,
-                        &text,
-                        strip,
-                    );
-                    if as_secondary {
-                        secondary_subtitle_track.set(Some(track));
-                        let _ =
-                            show_mining_toast.try_run((true, "Translation subtitle loaded".into()));
-                    } else {
-                        subtitle_track.set(Some(track));
-                    }
-                    subtitles_enabled.set(true);
-                    send_heartbeat_now();
-                }
+        leptos::task::spawn_local(async move {
+            let Some(text) = read_local_subtitle(&file).await else {
+                return;
+            };
+            let lang = (!as_secondary).then(|| "ja".to_owned());
+            let id_prefix = if as_secondary { "local-sec" } else { "local" };
+            let track = parse_subtitle_content(
+                format!("{id_prefix}-{fname}"),
+                fname.clone(),
+                lang,
+                &fname,
+                &text,
+                strip,
+            );
+            let target_track = if as_secondary {
+                secondary_subtitle_track
+            } else {
+                subtitle_track
+            };
+            if target_track.try_set(Some(track)).is_some() {
+                return;
             }
-        }) as Box<dyn FnMut(web_sys::Event)>);
-        reader.set_onload(Some(onload.as_ref().unchecked_ref()));
-        onload.forget();
-        let _ = reader.read_as_text(&file);
+            if as_secondary {
+                let _ = show_mining_toast.try_run((true, "Translation subtitle loaded".into()));
+            }
+            let _ = subtitles_enabled.try_set(true);
+            send_heartbeat_now();
+        });
     };
 
     // --- Aikyatchi MediaPlayer reactive state & layout bindings ---

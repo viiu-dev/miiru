@@ -1,3 +1,5 @@
+mod audio_clip;
+
 use std::{
     collections::{BTreeMap, HashSet},
     path::PathBuf,
@@ -30,15 +32,9 @@ use serde::Deserialize;
 use crate::{AppState, db::Database, json_error, shinchoku};
 
 const MAX_AUDIO_CLIP_MS: u64 = 25_000;
-const AUDIO_CACHE_LIMIT: usize = 32;
 
-static AUDIO_CLIP_CACHE: OnceLock<Mutex<BTreeMap<String, Vec<u8>>>> = OnceLock::new();
 static SEEN_COUNTS_CACHE: OnceLock<Mutex<Option<((i64, String), BTreeMap<String, u32>)>>> =
     OnceLock::new();
-
-fn audio_cache() -> &'static Mutex<BTreeMap<String, Vec<u8>>> {
-    AUDIO_CLIP_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
-}
 
 fn seen_counts_cache() -> &'static Mutex<Option<((i64, String), BTreeMap<String, u32>)>> {
     SEEN_COUNTS_CACHE.get_or_init(|| Mutex::new(None))
@@ -834,18 +830,8 @@ pub async fn get_grammar_audio_clip(
         "{}:{}:{}:{}",
         query.info_hash, query.file_id, start_ms, dur_ms
     );
-    if let Some(bytes) = audio_cache().lock().get(&cache_key).cloned() {
-        return (
-            [
-                (header::CONTENT_TYPE, HeaderValue::from_static("audio/mpeg")),
-                (
-                    header::CACHE_CONTROL,
-                    HeaderValue::from_static("private, max-age=300"),
-                ),
-            ],
-            bytes,
-        )
-            .into_response();
+    if let Some(response) = audio_clip::cached_response(&cache_key) {
+        return response;
     }
 
     let pad_ms = 150_u64;
@@ -895,27 +881,7 @@ pub async fn get_grammar_audio_clip(
         Err(_) => return json_error(StatusCode::GATEWAY_TIMEOUT, "Audio extraction timed out."),
     };
 
-    {
-        let mut cache = audio_cache().lock();
-        if cache.len() >= AUDIO_CACHE_LIMIT
-            && let Some(oldest) = cache.keys().next().cloned()
-        {
-            cache.remove(&oldest);
-        }
-        cache.insert(cache_key, bytes.clone());
-    }
-
-    (
-        [
-            (header::CONTENT_TYPE, HeaderValue::from_static("audio/mpeg")),
-            (
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("private, max-age=300"),
-            ),
-        ],
-        bytes,
-    )
-        .into_response()
+    audio_clip::store_response(cache_key, bytes)
 }
 
 pub async fn get_grammar_examples(
