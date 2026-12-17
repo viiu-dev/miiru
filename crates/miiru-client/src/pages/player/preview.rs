@@ -281,6 +281,14 @@ impl ThumbCache {
     }
 }
 
+impl Drop for ThumbCache {
+    fn drop(&mut self) {
+        // Object URLs outlive their Rust strings; revoke them when the last
+        // thumbnailer owner goes away, even if the source never changed.
+        self.clear();
+    }
+}
+
 /// Server-backed, abort-aware, LRU-cached hover preview thumbnailer.
 /// Fetches JPEG frames from `/api/stream/{torrent_id}/{file_id}/thumbnail?t={sec}` without
 /// opening a competing `<video>` element or interfering with active playback/audio.

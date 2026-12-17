@@ -1,9 +1,12 @@
+mod archive_cache;
+
 use std::{
     io::{Cursor, Read},
     sync::Arc,
 };
 
 use anyhow::{Context, Result, bail};
+use archive_cache::ArchiveCache;
 use bytes::Bytes;
 use miiru_shared::{
     is_archive_filename, is_subtitle_filename, natural_cmp, parse_episode_number,
@@ -16,14 +19,14 @@ use tokio::sync::Mutex;
 #[derive(Clone)]
 pub struct JimakuClient {
     http: reqwest::Client,
-    zip_cache: Arc<Mutex<Vec<(String, Bytes)>>>,
+    zip_cache: Arc<Mutex<ArchiveCache>>,
 }
 
 impl JimakuClient {
     pub fn new(http: reqwest::Client) -> Self {
         Self {
             http,
-            zip_cache: Arc::new(Mutex::new(Vec::new())),
+            zip_cache: Arc::new(Mutex::new(ArchiveCache::default())),
         }
     }
 
@@ -100,9 +103,8 @@ impl JimakuClient {
         use_cache: bool,
     ) -> Result<Bytes> {
         if use_cache {
-            let guard = self.zip_cache.lock().await;
-            if let Some((_, bytes)) = guard.iter().find(|(u, _)| u == file_url) {
-                return Ok(bytes.clone());
+            if let Some(bytes) = self.zip_cache.lock().await.get(file_url) {
+                return Ok(bytes);
             }
         }
 
@@ -126,13 +128,8 @@ impl JimakuClient {
         }
 
         let bytes = resp.bytes().await.context("reading subtitle bytes")?;
-        if use_cache && bytes.len() <= 25 * 1024 * 1024 {
-            let mut guard = self.zip_cache.lock().await;
-            guard.retain(|(u, _)| u != file_url);
-            guard.push((file_url.to_string(), bytes.clone()));
-            if guard.len() > 4 {
-                guard.remove(0);
-            }
+        if use_cache {
+            self.zip_cache.lock().await.insert(file_url, &bytes);
         }
         Ok(bytes)
     }
@@ -326,11 +323,7 @@ mod tests {
         let client = JimakuClient::new(reqwest::Client::new());
         let bytes = Bytes::from(vec![1; 1024]);
         let url = "https://jimaku.cc/subtitles.zip";
-        client
-            .zip_cache
-            .lock()
-            .await
-            .push((url.into(), bytes.clone()));
+        client.zip_cache.lock().await.insert(url, &bytes);
         let cached = client
             .fetch_file_bytes(&Default::default(), url, true)
             .await
