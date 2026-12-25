@@ -1560,6 +1560,35 @@ body {
   color: var(--ak-text);
 }
 .ak-collection-dialog::backdrop { background: rgb(5 7 11 / 75%); }
+/* Keep the paused frame and transcript out of sight until the listener returns. */
+dialog.miiru-listen {
+  --ak-dialog-width: 32rem;
+  overscroll-behavior: contain;
+}
+.ak-ui dialog.miiru-listen::backdrop {
+  background: var(--ak-bg, #08090e);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+.miiru-listen .player-dialog-body { padding: clamp(1rem, 4vw, 1.5rem); }
+.miiru-listen .miiru-listen-line {
+  margin: 0;
+  min-block-size: 5rem;
+  display: grid;
+  align-items: center;
+  text-align: center;
+  text-wrap: balance;
+  overflow-wrap: anywhere;
+  white-space: pre-line;
+  line-height: 1.7;
+}
+.miiru-listen-line[lang="ja"] { font-size: clamp(1.15rem, 4vw, 1.5rem); }
+.ak-ui .miiru-listen .ak-cluster { justify-content: center; flex-wrap: wrap; gap: .55rem; }
+@media (max-width: 26rem) {
+  .ak-ui .miiru-listen .ak-cluster { display: grid; justify-content: stretch; }
+}
+.miiru-listen .miiru-cue-position { text-align: center; }
+
 .miiru-study-content { padding: clamp(1rem, 3vw, 1.65rem); }
 .miiru-study-content header { margin-bottom: 1rem; flex-wrap: nowrap; }
 .miiru-study-content h2 { margin: 0; overflow-wrap: anywhere; }
