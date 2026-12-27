@@ -5,6 +5,7 @@ pub mod controls_config;
 mod dialogs;
 mod downloads;
 mod heartbeat;
+mod listen_again;
 mod notice;
 mod observation;
 mod preview;
@@ -344,7 +345,9 @@ fn selected_subtitle_text() -> Option<String> {
         .dyn_ref::<web_sys::Element>()
         .cloned()
         .or_else(|| ancestor.parent_element())?;
-    element.closest(".miiru-subtitle-overlay, .cue-text").ok()??;
+    element.closest(
+        ".miiru-subtitle-overlay, .cue-text, .miiru-airplane-stage .ap-video-text, .miiru-airplane-stage .ap-cue-text",
+    ).ok()??;
     let text = range.clone_contents().ok()?.text_content()?.trim().to_string();
     (!text.is_empty()).then_some(text)
 }
@@ -374,7 +377,12 @@ pub fn PlayerPage(
     let airplane_feedback = RwSignal::new(None::<(u64, bool, String)>);
     let airplane_feedback_seq = RwSignal::new(0u64);
     let airplane_active = Signal::derive(move || airplane_requested.get() && !airplane_failed.get());
-    let standard_player_active = Signal::derive(move || active.get() && !airplane_active.get());
+    // Keep one video, stream and plugin instance while borrowing the standard controls.
+    let airplane_controls_ready = RwSignal::new(false);
+    let airplane_controls_open = RwSignal::new(false);
+    let airplane_return = NodeRef::<html::Button>::new();
+    let cockpit_visible = Signal::derive(move || airplane_active.get() && !airplane_controls_open.get());
+    let standard_player_active = Signal::derive(move || active.get() && !cockpit_visible.get());
     let quick_settings_open = RwSignal::new(false);
     let quick_settings_tab = RwSignal::new(QuickSettingsTab::default());
     Effect::new(move |_| {
@@ -428,6 +436,7 @@ pub fn PlayerPage(
     let should_autoplay = RwSignal::new(true);
     let episode_ended = RwSignal::new(false);
     let show_mined_modal = RwSignal::new(false);
+    let listening = RwSignal::new(false);
     let show_bookmarks_modal = RwSignal::new(false);
 
     // Watch Together state
@@ -1017,7 +1026,7 @@ pub fn PlayerPage(
     );
     let use_normalization = Memo::new(move |_| settings.with(|s| s.general.audio_normalization));
     let focus_gain = Signal::derive(move || {
-        if airplane_active.get() && !airplane_focused.get() { 0.67 } else { 1.0 }
+        if cockpit_visible.get() && !airplane_focused.get() { 0.67 } else { 1.0 }
     });
     let normalize_audio = audio::normalization(video_ref, use_normalization, focus_gain);
     let observed_episode = Memo::new(move |_| {
@@ -1822,7 +1831,7 @@ pub fn PlayerPage(
                                     });
                                 }
                             }
-                            if airplane_active.try_get_untracked() == Some(true) {
+                            if cockpit_visible.try_get_untracked() == Some(true) {
                                 airplane_feedback_seq.try_update(|seq| *seq += 1);
                                 if let Some(seq) = airplane_feedback_seq.try_get_untracked() {
                                     airplane_feedback.try_set(Some((seq, result.updated_fields > 0,
@@ -1838,7 +1847,7 @@ pub fn PlayerPage(
                             }
                         }
                         Err(message) => {
-                            if airplane_active.try_get_untracked() == Some(true) {
+                            if cockpit_visible.try_get_untracked() == Some(true) {
                                 airplane_feedback_seq.try_update(|seq| *seq += 1);
                                 if let Some(seq) = airplane_feedback_seq.try_get_untracked() {
                                     airplane_feedback.try_set(Some((seq, false, message.clone())));
@@ -3442,12 +3451,43 @@ pub fn PlayerPage(
         }
     });
     Effect::new(move |_| {
+        let Some(host) = airplane_host.get() else { return; };
+        if !airplane_active.get() { return; }
+        airplane::sync(&host, "preferences", &serde_json::json!({
+            "blur": settings.with(|s| s.subtitles.blur_subtitles),
+            "step": settings.with(|s| s.general.step_seconds),
+        }));
+    });
+    Effect::new(move |_| {
+        let Some(host) = airplane_host.get() else { return; };
+        if !airplane_active.get() { return; }
+        airplane::sync(&host, "suspended", &serde_json::json!(
+            airplane_controls_open.get() || airplane_tracks_open.get()
+        ));
+    });
+    Effect::new(move |_| {
         if !airplane_active.get() {
+            airplane_controls_ready.set(false);
+            airplane_controls_open.set(false);
             airplane_tracks_open.set(false);
             airplane_focused.set(false);
             return;
         }
         if airplane_tracks_open.get() && let Some(button) = airplane_subtitle_close.get() {
+            let _ = button.focus();
+        }
+    });
+    Effect::new(move |_| {
+        // An invisible end dialog would give no way to cancel the host's next-episode timer.
+        if airplane_controls_ready.get() && (episode_ended.get() || video_error.with(Option::is_some)) {
+            airplane_tracks_open.set(false);
+            airplane_controls_open.set(true);
+        }
+    });
+    Effect::new(move |_| {
+        if airplane_controls_open.get() && !episode_ended.get_untracked()
+            && let Some(button) = airplane_return.get()
+        {
             let _ = button.focus();
         }
     });
@@ -3463,6 +3503,24 @@ pub fn PlayerPage(
             }
         })
     };
+    let saved_hold_speed = RwSignal::new(Option::<f64>::None);
+    let on_hold_speed = Callback::new(move |active: bool| {
+        if active {
+            if saved_hold_speed.get_untracked().is_none() {
+                saved_hold_speed.set(Some(playback_rate.get_untracked()));
+            }
+            playback_rate.set(2.0);
+            if let Some(Some(v)) = video_ref.try_get_untracked() {
+                v.set_playback_rate(2.0);
+            }
+        } else if let Some(prev) = saved_hold_speed.get_untracked() {
+            saved_hold_speed.set(None);
+            playback_rate.set(prev);
+            if let Some(Some(v)) = video_ref.try_get_untracked() {
+                v.set_playback_rate(prev);
+            }
+        }
+    });
     let cockpit_action = move |event| {
         let Some(action) = airplane::action(event) else { return; };
         match action["action"].as_str() {
@@ -3501,6 +3559,23 @@ pub fn PlayerPage(
             Some("secondary") => secondary_pinned.update(|pinned| *pinned = !*pinned),
             Some("focus") => airplane_focused.set(action["focused"].as_bool().unwrap_or(false)),
             Some("browse") => airplane_tracks_open.set(true),
+            Some("controls-ready") => airplane_controls_ready.set(true),
+            Some("controls") if airplane_controls_ready.get_untracked() => {
+                airplane_tracks_open.set(false);
+                airplane_controls_open.set(true);
+            }
+            Some("hold") => {
+                if let Some(active) = action["active"].as_bool() {
+                    on_hold_speed.run(active);
+                }
+            }
+            Some("rate") => {
+                // Only a deliberate speed selection changes the baseline, not auto-speed.
+                if let Some(rate) = action["rate"].as_f64().filter(|v| (0.25..=4.0).contains(v)) {
+                    playback_rate.set(rate);
+                    send_heartbeat_now();
+                }
+            }
             Some("exit") => {
                 if let Some(video) = video_ref.get_untracked() { let _ = video.pause(); }
                 send_heartbeat_now();
@@ -3542,10 +3617,17 @@ pub fn PlayerPage(
         let bookmark_key = bookmark_current_cue.clone();
         Callback::new(move |ev: web_sys::KeyboardEvent| {
             let target = ev.target().and_then(|target| target.dyn_into::<web_sys::Element>().ok());
+            // Do not let global player shortcuts intercept the native dialog or its trigger.
+            if listening.get_untracked() || target.as_ref().is_some_and(|el| {
+                el.closest(".miiru-listen-trigger").ok().flatten().is_some()
+                    && matches!(ev.key().as_str(), " " | "Enter")
+            }) {
+                return;
+            }
             if target.as_ref().is_some_and(|target| {
                 target.closest(".miiru-topbar, .player-episode-selectors").ok().flatten().is_some()
                     || (matches!(ev.key().as_str(), " " | "Enter")
-                        && target.matches(".player-quick-settings-trigger").unwrap_or(false))
+                        && target.matches(".player-quick-settings-trigger, .airplane-return").unwrap_or(false))
             }) {
                 return;
             }
@@ -3562,7 +3644,7 @@ pub fn PlayerPage(
             {
                 return;
             }
-            if airplane_active.get_untracked() {
+            if cockpit_visible.get_untracked() {
                 if airplane_tracks_open.get_untracked() {
                     if ev.key() == "Escape" {
                         ev.prevent_default();
@@ -3571,12 +3653,16 @@ pub fn PlayerPage(
                     }
                     return;
                 }
-                if matches!(ev.key().to_ascii_lowercase().as_str(),
-                    "escape" | "enter" | " " | "arrowleft" | "arrowright" | "arrowup" | "arrowdown"
-                    | "j" | "l" | "m" | "c" | "s" | "e" | "u" | "v" | "o")
-                    && !ev.ctrl_key() && !ev.alt_key() && !ev.meta_key()
-                {
-                    return;
+                if !ev.ctrl_key() && !ev.alt_key() && !ev.meta_key() {
+                    let modern = airplane_controls_ready.get_untracked();
+                    match ev.key().to_ascii_lowercase().as_str() {
+                        "escape" | "enter" | " " | "arrowleft" | "arrowright" | "arrowup"
+                        | "arrowdown" | "j" | "m" | "c" | "s" | "e" | "v" | "o" => return,
+                        "f" if modern => return,
+                        "l" if !modern => return,
+                        "u" if !modern || ev.shift_key() => return,
+                        _ => {}
+                    }
                 }
             }
             if ev.is_composing() || download_open.get_untracked() || wt_modal_open.get_untracked() {
@@ -3784,7 +3870,8 @@ pub fn PlayerPage(
                     .and_then(|w| w.document())
                     .and_then(|d| d.fullscreen_element())
                     .is_some();
-                is_fullscreen.try_set(in_fs);
+                // Fullscreen belongs to the cockpit in this mode, not the hidden video.
+                is_fullscreen.try_set(in_fs && cockpit_visible.try_get_untracked() == Some(false));
             }) as Box<dyn FnMut(web_sys::Event)>);
             let doc_target: &web_sys::EventTarget = doc.as_ref();
             let _ = doc_target
@@ -4051,7 +4138,6 @@ pub fn PlayerPage(
     let thumbnailer = preview::HoverThumbnailer::new();
     let settings_open = RwSignal::new(false);
     let pip_active = RwSignal::new(false);
-    let saved_hold_speed = RwSignal::new(Option::<f64>::None);
 
     let is_offline_or_local = Memo::new(move |_| {
         stream_info.with(|info| {
@@ -5140,7 +5226,7 @@ pub fn PlayerPage(
     }.into_any()));
 
     view! {
-        <div class="page-container player-page" class:airplane-mode=move || airplane_active.get()>
+        <div class="page-container player-page" class:airplane-mode=move || cockpit_visible.get()>
             <Show
                 when=move || stream_info.get().is_some()
                 fallback=move || view! {
@@ -5160,13 +5246,26 @@ pub fn PlayerPage(
                 }
             >
                 <div class="miiru-airplane-stage"
-                    hidden=move || !airplane_active.get()
+                    hidden=move || !cockpit_visible.get()
                     node_ref=airplane_host
-                    inert=move || airplane_tracks_open.get()
+                    inert=move || !cockpit_visible.get() || airplane_tracks_open.get()
                     on:change=cockpit_action
                 ></div>
-                <div class="player-stage" inert=move || airplane_active.get()>
+                <div class="player-stage" inert=move || cockpit_visible.get()>
                         <header class="player-heading">
+                            <Show when=move || airplane_active.get() && airplane_controls_open.get()>
+                                <button type="button" class="ak-button airplane-return" data-variant="secondary"
+                                    data-size="sm" node_ref=airplane_return
+                                    on:click=move |_| {
+                                        settings_open.set(false);
+                                        pip_active.set(false);
+                                        airplane_controls_open.set(false);
+                                        if let Some(host) = airplane_host.get_untracked() {
+                                            airplane::focus_airplane(&host);
+                                        }
+                                    }
+                                >"Return to cockpit"</button>
+                            </Show>
                             <div class="player-title-wrap">
                                 <div class="player-torrent-title">
                                     {move || stream_info.get().map(|s| s.name).unwrap_or_default()}
@@ -5264,23 +5363,7 @@ pub fn PlayerPage(
                     on_surface_seek=Callback::new(move |delta: f64| {
                         seek_by(delta);
                     })
-                    on_hold_speed=Callback::new(move |active| {
-                        if active {
-                            if saved_hold_speed.get_untracked().is_none() {
-                                saved_hold_speed.set(Some(playback_rate.get_untracked()));
-                            }
-                            playback_rate.set(2.0);
-                            if let Some(Some(v)) = video_ref.try_get_untracked() {
-                                v.set_playback_rate(2.0);
-                            }
-                        } else if let Some(prev) = saved_hold_speed.get_untracked() {
-                            saved_hold_speed.set(None);
-                            playback_rate.set(prev);
-                            if let Some(Some(v)) = video_ref.try_get_untracked() {
-                                v.set_playback_rate(prev);
-                            }
-                        }
-                    })
+                    on_hold_speed=on_hold_speed
                     subtitles=move || view! {
                         <Show when=move || active_cues.with(|c| !c.is_empty()) || active_secondary_cues.with(|c| !c.is_empty())>
                             <div
@@ -5924,6 +6007,18 @@ pub fn PlayerPage(
                                 <span>{move || episode_bookmarks.get().len().to_string()}</span>
                             </Button>
 
+                            <listen_again::ListenAgain
+                                video=video_ref
+                                bookmarks=episode_bookmarks
+                                source=stream_url
+                                open=listening
+                                enabled=Signal::derive(move || {
+                                    standard_player_active.get() && wt_room_id.get().is_none()
+                                        && !wt_busy.get() && !pip_active.get() && !episode_ended.get()
+                                })
+                                playing=is_playing
+                            />
+
                             <Button
                                 variant=ButtonVariant::Secondary
                                 size=ButtonSize::Small
@@ -6118,7 +6213,7 @@ pub fn PlayerPage(
                     </AkNotice>
                 </Show>
 
-                <Show when=move || airplane_active.get() && airplane_tracks_open.get()>
+                <Show when=move || cockpit_visible.get() && airplane_tracks_open.get()>
                     <div class="airplane-subtitle-tools"
                         role="dialog"
                         aria-modal="true"

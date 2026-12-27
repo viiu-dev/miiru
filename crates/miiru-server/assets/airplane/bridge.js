@@ -50,6 +50,9 @@ export async function connect(host, video, signal) {
     signal, video, modelUrl: base + 'cockpit.glb',
     onExit: () => send('exit'),
     onBrowseSubtitles: () => send('browse'),
+    onOpenMiiruControls: () => send('controls'),
+    onPlaybackRateChange: (rate) => send('rate', { rate }),
+    onPlaybackHold: (active) => send('hold', { active }),
     onToggleSecondarySubtitles: () => send('secondary'),
     entryTip: 'Click the CRT to focus. Hold Esc from the pilot seat to leave.',
   });
@@ -66,6 +69,12 @@ export async function connect(host, video, signal) {
       player.setSubtitleTracks(data.primary ? [data.primary] : [], data.enabled ? data.primary?.id : '');
       player.setSecondarySubtitleTrack(data.secondary, data.secondaryOffset);
     },
+    preferences() {
+      const { blur, step } = host.airplaneState.preferences;
+      player.setSubtitleBlur?.(blur);
+      player.setSeekStep?.(step);
+    },
+    suspended() { player.setSuspended?.(host.airplaneState.suspended); },
     streamStats() { player.setStreamStats(host.airplaneState.streamStats); },
     offsets() { player.setSubtitleOffset(host.airplaneState.offsets, false); },
     feedback() {
@@ -76,6 +85,8 @@ export async function connect(host, video, signal) {
       if (feedback.message) player.reportStatus(feedback.message);
     },
   };
+  // Older plugin bundles keep their current shortcuts and never open the desk.
+  if (typeof player.setSuspended === 'function') send('controls-ready');
   host.airplaneUpdate = (field) => update[field]?.();
   for (const field of Object.keys(host.airplaneState ?? {})) host.airplaneUpdate(field);
 }
